@@ -25,7 +25,7 @@ The async deadline is cooperative. A real adapter must use cancellable I/O, set 
 ## Required before connecting live AI
 
 1. Configure and live-test the optional OpenAI adapter (or implement another provider) with credentials outside source control/chat and an approved spending limit. The user chose to build the integration before selecting a provider; no model or paid usage is activated by this code.
-2. Add atomic expected-revision checking when converting the intent to a stored proposal. Existing storage proposal creation does not accept that revision yet; a separate read/check followed by propose is race-prone and is not sufficient.
+2. Use the internal handoff to create a revision-bound stored preview. `PostgresPlanner.propose_move` compares `expected_revision` while holding the owner/plan lock; a separate read/check followed by propose is race-prone and is not sufficient. This handoff still is not an HTTP endpoint or browser chat connection.
 3. Connect authenticated chat and clarification state to the UI, render before/after changes, and preserve explicit user confirmation before apply. Refresh/session recovery and cancellation must not apply a stale result.
 4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. Contract tests do not close this gate.
 5. Add grounded outfit/meal context and recommendation validation in their own slices; this service supports calendar moves only.
