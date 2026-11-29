@@ -1,6 +1,6 @@
 """Trusted startup configuration; no request may override these values."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -12,6 +12,9 @@ class Settings:
     issuer: str
     audience: str
     jwks_path: str
+    ai_provider_enabled: bool = False
+    openai_api_key: str = field(default="", repr=False)
+    openai_model: str = ""
 
     def __post_init__(self):
         for name in ("database_url", "issuer", "audience", "jwks_path"):
@@ -23,6 +26,21 @@ class Settings:
             conninfo_to_dict(self.database_url)
         except Exception:
             raise ValueError("Invalid database configuration") from None
+        if type(self.ai_provider_enabled) is not bool:
+            raise ValueError("Invalid AI provider configuration")
+        if type(self.openai_api_key) is not str or type(self.openai_model) is not str:
+            raise ValueError("Invalid AI provider configuration")
+        if self.ai_provider_enabled and (not self.openai_api_key.strip()
+                                         or not self.openai_model.strip()):
+            raise ValueError("Invalid AI provider configuration")
+
+    def __repr__(self):
+        # Database URLs and AI keys are credentials; never expose their values.
+        return ("Settings(database_url=<redacted>, issuer=<configured>, "
+                "audience=<configured>, jwks_path=<configured>, "
+                f"ai_provider_enabled={self.ai_provider_enabled!r}, "
+                f"openai_api_key={'<configured>' if self.openai_api_key else '<unset>'}, "
+                f"openai_model={'<configured>' if self.openai_model else '<unset>'})")
 
     def service_dsn(self) -> str:
         options = conninfo_to_dict(self.database_url).get("options", "")
@@ -31,7 +49,13 @@ class Settings:
 
     @classmethod
     def from_env(cls):
+        enabled = os.environ.get("AI_PROVIDER_ENABLED", "false").strip().lower()
+        if enabled not in ("true", "false"):
+            raise ValueError("Invalid AI provider configuration")
         return cls(database_url=os.environ.get("DATABASE_URL", ""),
                    issuer=os.environ.get("AUTH_ISSUER", ""),
                    audience=os.environ.get("AUTH_AUDIENCE", ""),
-                   jwks_path=os.environ.get("AUTH_JWKS_PATH", ""))
+                   jwks_path=os.environ.get("AUTH_JWKS_PATH", ""),
+                   ai_provider_enabled=(enabled == "true"),
+                   openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
+                   openai_model=os.environ.get("OPENAI_MODEL", ""))

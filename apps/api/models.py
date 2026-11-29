@@ -71,6 +71,7 @@ class MoveRequest(StrictModel):
 class ChatIntentRequest(StrictModel):
     message: Annotated[str, Field(strict=True, min_length=1, max_length=4_000)]
     timezone: Annotated[str, Field(strict=True, min_length=1, max_length=128)]
+    share_plan_with_ai: StrictBool
 
     @field_validator("message")
     @classmethod
@@ -90,6 +91,13 @@ class ChatIntentRequest(StrictModel):
             ZoneInfo(value)
         except (ValueError, ZoneInfoNotFoundError):
             raise ValueError("A valid IANA timezone is required") from None
+        return value
+
+    @field_validator("share_plan_with_ai")
+    @classmethod
+    def explicit_external_sharing_consent(cls, value):
+        if value is not True:
+            raise ValueError("Explicit AI sharing consent is required")
         return value
 
 

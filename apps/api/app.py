@@ -1,20 +1,27 @@
 """Application factory. No database migrations or external identity discovery."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import re
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import HTTPBearer
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from apps.api.auth import InvalidToken, TokenVerifier
 from apps.api.config import Settings
 from apps.api.errors import APIError, error_response, storage_call
 from apps.api.middleware import RequestBoundsMiddleware
-from apps.api.models import (ApplyRequest, ApplyResponse, CreatePlan, ErrorResponse, ID_PATTERN,
+from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationResponse,
+                             ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
+                             ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanListResponse, PlanResponse, ProposalResponse, parse_time)
+from life_planner.intent import IntentContext, IntentFailure, Unsupported, interpret
+from life_planner.intent_handoff import persist_validated_move
+from life_planner.openai_intent import OpenAIIntentProvider
+from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import PostgresPlanner
 
@@ -28,13 +35,22 @@ def _item_response(item):
             "fixed": item.fixed}
 
 
-def create_app(settings: Settings) -> FastAPI:
+def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
     verifier = TokenVerifier(settings)
     storage = PostgresPlanner(settings.service_dsn())
+    if settings.ai_provider_enabled:
+        # Instantiation is gated by trusted server configuration; request bodies
+        # can never select a provider, key, model, or endpoint. Injection is only
+        # available to trusted test/application factories after the same gate.
+        if intent_provider is None:
+            intent_provider = OpenAIIntentProvider(settings.openai_api_key, settings.openai_model)
+    else:
+        intent_provider = None
     app = FastAPI(title="AI Life Planner API", version="0.2.0",
                   responses={status: {"model": ErrorResponse} for status in
                              (400, 401, 404, 408, 409, 413, 415, 500, 503)})
     app.state.planner = storage
+    app.state.intent_provider = intent_provider
     app.add_middleware(RequestBoundsMiddleware)
     bearer = HTTPBearer(auto_error=False)
 
@@ -136,6 +152,57 @@ def create_app(settings: Settings) -> FastAPI:
         revision = storage_call("apply", storage.apply, user_id, plan_id, proposal_id,
                                 idempotency_key=idempotency_key, confirmed=body.confirmed)
         return {"plan_id": plan_id, "proposal_id": proposal_id, "applied_revision": revision}
+
+    @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
+              responses={503: {"model": ErrorResponse}},
+              description="Interprets a request only after explicit consent to share the selected "
+                          "plan with the configured AI provider. It may create a preview proposal, "
+                          "but never applies a change.")
+    async def chat_intent(plan_id: ResourceID, body: ChatIntentRequest,
+                          user_id: str = Depends(owner)):
+        provider = app.state.intent_provider
+        # Fail closed before reading any plan when AI is not configured. No private
+        # calendar data is accessed or sent in this case.
+        if provider is None:
+            raise APIError(503, "ai_unavailable", "AI planning is temporarily unavailable")
+        snapshot = await run_in_threadpool(storage_call, "read", storage.read_plan, user_id, plan_id)
+        try:
+            context = IntentContext(
+                owner_id=user_id,
+                plan_id=plan_id,
+                revision=snapshot.revision,
+                timezone=body.timezone,
+                now=datetime.now(timezone.utc),
+                items=tuple(snapshot.items),
+            )
+        except (TypeError, ValueError, OverflowError):
+            raise APIError(500, "intent_unavailable", "AI planning is temporarily unavailable") from None
+
+        # Provider I/O is asynchronous and deliberately runs after the storage read
+        # transaction has ended. The adapter cannot mutate persistence.
+        try:
+            result = await interpret(provider, body.message, context)
+        except Exception:
+            # Covers invalid stored context/request-size failures without exposing
+            # persisted calendar text, message contents, or adapter errors.
+            raise APIError(503, "ai_unavailable", "AI planning is temporarily unavailable") from None
+        persisted = await run_in_threadpool(
+            storage_call, "propose", persist_validated_move, storage,
+            authenticated_owner=user_id, plan_id=plan_id, result=result,
+        )
+
+        if isinstance(persisted, Clarification):
+            return {"type": "clarification", "question": persisted.question}
+        if isinstance(persisted, Unsupported):
+            return {"type": "unsupported", "reason": persisted.reason}
+        if isinstance(persisted, IntentFailure):
+            raise APIError(503, "ai_unavailable", "AI planning is temporarily unavailable")
+        proposal = persisted
+        return {"type": "proposal", "plan_id": plan_id, "proposal_id": proposal.id,
+                "base_revision": proposal.base_revision,
+                "changes": [{"before": _item_response(change.before),
+                             "after": _item_response(change.after)} for change in proposal.changes],
+                "explanation": proposal.explanation}
 
     # Validation is uniformly 400; remove FastAPI's auto-generated 422 promise.
     original_openapi = app.openapi
