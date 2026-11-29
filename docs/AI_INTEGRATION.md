@@ -1,12 +1,12 @@
 # AI interpretation integration — LP-104A1
 
-The provider-neutral service in `life_planner/intent.py` interprets one request against an immutable, authorized plan snapshot. An optional OpenAI Responses adapter implements the provider protocol; browser chat and live configuration remain disconnected. Controlled providers in tests validate the integration contract; they do not demonstrate language understanding, prompt-injection resistance of a model, or recommendation quality.
+The provider-neutral service in `life_planner/intent.py` interprets one request against an immutable, authorized plan snapshot. The OpenAI Responses adapter is wired to the authenticated API behind an explicit server flag and per-request data-sharing consent. It remains disabled by default; the browser chat is not connected. Controlled providers in tests validate the integration contract; they do not demonstrate language understanding, prompt-injection resistance of a model, or recommendation quality.
 
 ## Caller and provider contract
 
 A trusted caller constructs `IntentContext(owner_id, plan_id, revision, timezone, now, items)` after authenticating and reading the complete authorized plan. Context validates ownership, IDs, revision, timezone, intervals and dependency structure. `interpret(provider, message, context)` calls the asynchronous `IntentProvider.complete(request)` once. No database connection or mutation capability is passed to the provider.
 
-`ProviderRequest` contains the versioned `intent-v1` instructions, user message and serialized calendar context. Context includes event IDs, titles, kinds, intervals, fixed flags and dependencies, plus timezone and current time. Internal owner ID, plan ID and revision are omitted from model context and bound to the returned `IntentResult` by trusted code. Event titles and user messages may themselves contain private information; a future live adapter must honor the approved data-sharing and retention policy.
+`ProviderRequest` contains the versioned `intent-v1` instructions, user message and serialized calendar context. Context includes event IDs, titles, kinds, intervals, fixed flags and dependencies, plus timezone and current time. Internal owner ID, plan ID and revision are omitted from model context and bound to the returned `IntentResult` by trusted code. Event titles and user messages may themselves contain private information; they are sent only on an authenticated request whose body explicitly includes `share_plan_with_ai: true` while the provider has been enabled by trusted server configuration.
 
 The adapter returns exactly one JSON object:
 
@@ -22,13 +22,19 @@ Initial engineering limits: 4,000 message characters, 500 items, 64 KiB serializ
 
 The async deadline is cooperative. A real adapter must use cancellable I/O, set transport deadlines and cap response bytes while reading. This layer cannot forcibly stop an adapter that blocks the event loop or suppresses cancellation. No token spending, distributed rate limiting or measured cost budget is implemented here.
 
-## Required before connecting live AI
+## Authenticated chat-intent endpoint (LP-104A)
 
-1. Obtain explicit approval to transmit private plan context and chat text to the selected external provider, then configure and live-test the optional OpenAI adapter (or implement another provider) with credentials outside source control/chat and an approved spending limit. The user's choice to build the integration first did not itself authorize sending calendar data; no model or paid usage is activated by this code.
-2. Use the internal handoff to create a revision-bound stored preview. `PostgresPlanner.propose_move` compares `expected_revision` while holding the owner/plan lock; a separate read/check followed by propose is race-prone and is not sufficient. This handoff still is not an HTTP endpoint or browser chat connection.
-3. Connect authenticated chat and clarification state to the UI, render before/after changes, and preserve explicit user confirmation before apply. Refresh/session recovery and cancellation must not apply a stale result.
-4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. Contract tests do not close this gate.
-5. Add grounded outfit/meal context and recommendation validation in their own slices; this service supports calendar moves only.
+The API exposes `POST /v1/plans/{plan_id}/chat-intents`. Authentication derives the owner; the request requires a strict `share_plan_with_ai: true` field in addition to a bounded message and valid IANA timezone. The server reads only that owner's selected plan, builds a bounded context, and sends the context and chat message to the configured provider only when `AI_PROVIDER_ENABLED=true` and server-side OpenAI key/model settings are present. The provider is disabled by default, and missing configuration fails before private plan reads. The consent field is an explicit API boundary; the browser is not yet connected and must present a clear disclosure before sending it.
+
+A validated move can create only a revision-bound preview proposal. Clarification and unsupported outcomes do not write a proposal. No result applies a change; the existing separate confirmation/apply endpoint remains required. Provider errors and private values are redacted. Tests use a local fake provider; no live model call, credentials, spending, or deployment is authorized or claimed by this implementation.
+
+## Required before enabling paid/live use
+
+1. Add the visible browser disclosure and consent flow, and connect the authenticated calendar/chat UI with refresh, loading, cancellation and stale-session recovery.
+2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user has authorized building the integration, not paid requests or deployment; secure a spending budget and per-account quotas/rate limits before enabling provider traffic.
+3. Add and review the data retention/deletion policy and account lifecycle controls.
+4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. Contract tests do not demonstrate model quality or prompt-injection resistance.
+5. Add grounded outfit/meal context and recommendation validation in their own slices; this endpoint supports calendar moves only.
 
 ## Optional OpenAI adapter
 
@@ -38,20 +44,12 @@ It targets only the official HTTPS endpoint, requests `store: false`, enables no
 
 Refusals, incomplete responses, unexpected tool output, malformed JSON, duplicate keys and multiple text results fail closed. Errors never return raw provider bodies or credentials. Offline transport tests verify these behaviors; no request has been sent to a live model. Model availability, schema acceptance for the selected model, quality, latency and cost require live evaluation.
 
-A trusted server integration can construct the adapter from securely configured environment values and call `interpret` with an authorized context:
+A trusted server integration can construct the adapter from secure server environment values. The API factory uses these variable names:
 
-```python
-import os
-from life_planner.intent import interpret
-from life_planner.openai_intent import OpenAIIntentProvider
-
-provider = OpenAIIntentProvider(
-    api_key=os.environ["OPENAI_API_KEY"],
-    model=os.environ["PLANNER_AI_MODEL"],
-)
-# Call only after live use and spending are approved.
-# context must be an authorized complete IntentContext, not browser-supplied ownership.
-result = await interpret(provider, message, context)
+```text
+AI_PROVIDER_ENABLED=false  # default; set true only after activation gates
+OPENAI_API_KEY=<server-side secret>
+OPENAI_MODEL=<supported model ID>
 ```
 
-This is an integration example, not a public endpoint. Keep keys server-side. Do not paste them into chat, browser forms or repository files. Connecting this to the planner still requires the revision, session, quota and UI gates above.
+Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until the UI disclosure, approved budget and quotas are ready. The endpoint still does not connect to the browser.

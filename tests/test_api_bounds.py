@@ -2,19 +2,46 @@
 
 import asyncio
 import json
+import os
 from threading import BoundedSemaphore
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import httpx
 import psycopg
 
-from test_auth import SignedIdentityFixture
-from life_planner.storage import PlanPage, PlanSummary, PostgresPlanner
+from test_auth import ISSUER, SignedIdentityFixture
+from life_planner.demo import example_plan
+from life_planner.storage import PlanPage, PlanSnapshot, PlanSummary, PostgresPlanner
 
 from apps.api.middleware import RequestBoundsMiddleware
 from apps.api.models import ChatIntentRequest, ChatIntentResponse, parse_time
 from pydantic import TypeAdapter
+
+
+class LocalASGIClient:
+    """Small local HTTP client; adapts AnyIO's unavailable worker threads inline."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def _request(self, method, url, **kwargs):
+        # This sandbox's AnyIO worker threads hang even for a trivial callback.
+        # Run Starlette's sync-dependency/storage wrappers inline here so route
+        # behavior and RequestBoundsMiddleware can still be tested end-to-end.
+        # CI exercises the real thread-pool behavior with the regular TestClient.
+        async def run_inline(function, *args, **kwargs):
+            return function(*args, **kwargs)
+
+        with patch("anyio.to_thread.run_sync", new=run_inline):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                                         base_url="http://testserver") as client:
+                return await client.request(method, url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return asyncio.run(self._request("POST", url, **kwargs))
 
 
 class PlanDiscoveryBoundsTests(SignedIdentityFixture, unittest.TestCase):
@@ -116,16 +143,21 @@ class TimestampBoundsTests(unittest.TestCase):
 class ChatIntentRequestBoundsTests(unittest.TestCase):
     def test_message_requires_bounded_nonempty_text_and_timezone_is_iana(self):
         valid = ChatIntentRequest.model_validate(
-            {"message": "Move my gym session", "timezone": "America/New_York"})
+            {"message": "Move my gym session", "timezone": "America/New_York",
+             "share_plan_with_ai": True})
         self.assertEqual("America/New_York", valid.timezone)
         for payload in (
-                {"message": "", "timezone": "UTC"},
-                {"message": " \t", "timezone": "UTC"},
-                {"message": "x" * 4_001, "timezone": "UTC"},
-                {"message": 1, "timezone": "UTC"},
-                {"message": "x", "timezone": "Not/A_Timezone"},
-                {"message": "x", "timezone": ""},
-                {"message": "x", "timezone": "UTC", "owner_id": "another-user"},
+                {"message": "", "timezone": "UTC", "share_plan_with_ai": True},
+                {"message": " \t", "timezone": "UTC", "share_plan_with_ai": True},
+                {"message": "x" * 4_001, "timezone": "UTC", "share_plan_with_ai": True},
+                {"message": 1, "timezone": "UTC", "share_plan_with_ai": True},
+                {"message": "x", "timezone": "Not/A_Timezone", "share_plan_with_ai": True},
+                {"message": "x", "timezone": "", "share_plan_with_ai": True},
+                {"message": "x", "timezone": "UTC", "share_plan_with_ai": True,
+                 "owner_id": "another-user"},
+                {"message": "x", "timezone": "UTC"},
+                {"message": "x", "timezone": "UTC", "share_plan_with_ai": False},
+                {"message": "x", "timezone": "UTC", "share_plan_with_ai": "true"},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 ChatIntentRequest.model_validate(payload)
@@ -159,6 +191,190 @@ class ChatIntentRequestBoundsTests(unittest.TestCase):
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 adapter.validate_python(payload)
+
+
+class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
+    """HTTP behavior is exercised with an in-process fake; no provider network calls."""
+
+    def setUp(self):
+        super().setUp()
+        from apps.api.app import create_app
+        from apps.api.auth import derive_owner
+        from life_planner.intent import Unsupported
+
+        class FakeProvider:
+            def __init__(self, answer):
+                self.answer = answer
+                self.requests = []
+
+            async def complete(self, request):
+                self.requests.append(request)
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return self.answer
+
+            def __repr__(self):
+                return "FakeProvider()"
+
+        self.FakeProvider = FakeProvider
+        self.owner = derive_owner(ISSUER, "alice")
+        self.headers = {"Authorization": "Bearer " + self.token()}
+        self.app = create_app(self.settings(ai_provider_enabled=True,
+                                            openai_api_key="fake-secret-never-used",
+                                            openai_model="test-model"),
+                              intent_provider=FakeProvider(
+                                  '{"type":"move","item_id":"gym",'
+                                  '"new_start":"2026-11-27T18:00:00-05:00"}'))
+        self.client = LocalASGIClient(self.app)
+        self.items = tuple(replace(item, user_id=self.owner)
+                           for item in example_plan().read_items("demo-user"))
+        self.snapshot = PlanSnapshot(7, self.items)
+        self.read = self.enterContext(patch.object(self.app.state.planner, "read_plan",
+                                                   return_value=self.snapshot))
+        self.propose = self.enterContext(patch.object(
+            self.app.state.planner, "propose_move", return_value=None))
+        self.apply = self.enterContext(patch.object(self.app.state.planner, "apply"))
+        self.url = "/v1/plans/week/chat-intents"
+        self.body = {"message": "Move gym to Friday at 6 pm", "timezone": "America/New_York",
+                     "share_plan_with_ai": True}
+
+    def test_auth_required_before_plan_or_provider_access(self):
+        for headers in ({}, {"Authorization": "Bearer not-a-token"}):
+            response = self.client.post(self.url, headers=headers, json=self.body)
+            self.assertEqual(401, response.status_code)
+        self.read.assert_not_called()
+        self.assertEqual([], self.app.state.intent_provider.requests)
+
+    def test_default_disabled_provider_returns_503_without_read_or_call(self):
+        from apps.api.app import create_app
+        injected = self.FakeProvider('{"type":"clarification","question":"Should not run"}')
+        disabled = create_app(self.settings(), intent_provider=injected)
+        self.assertIsNone(disabled.state.intent_provider)
+        client = LocalASGIClient(disabled)
+        with patch.object(disabled.state.planner, "read_plan") as read:
+            response = client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(503, response.status_code)
+        self.assertEqual("ai_unavailable", response.json()["error"]["code"])
+        self.assertNotIn("fake-secret", response.text)
+        self.assertEqual("no-store", response.headers.get("cache-control"))
+        read.assert_not_called()
+        self.assertEqual([], injected.requests)
+
+    def test_missing_consent_and_bad_fields_fail_before_private_plan_read(self):
+        cases = (
+            {"message": self.body["message"], "timezone": self.body["timezone"]},
+            {**self.body, "share_plan_with_ai": False},
+            {**self.body, "share_plan_with_ai": "true"},
+            {**self.body, "timezone": "Not/A_Timezone"},
+            {**self.body, "owner_id": "bob"},
+        )
+        for body in cases:
+            with self.subTest(body=body):
+                response = self.client.post(self.url, headers=self.headers, json=body)
+                self.assertEqual(400, response.status_code, response.text)
+        self.read.assert_not_called()
+        self.assertEqual([], self.app.state.intent_provider.requests)
+
+    def test_plan_is_read_in_verified_owner_scope_and_move_creates_preview_only(self):
+        from life_planner.planning import Planner
+        from datetime import datetime
+
+        proposal = Planner(self.owner, list(self.items)).propose_move(
+            self.owner, "gym", datetime.fromisoformat("2026-11-27T18:00:00-05:00"))
+        # A real persisted store result is bound to the same current revision.
+        self.propose.return_value = replace(proposal, base_revision=7)
+        response = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(200, response.status_code, response.text)
+        result = response.json()
+        self.assertEqual("proposal", result["type"])
+        self.assertEqual("week", result["plan_id"])
+        self.assertEqual(7, result["base_revision"])
+        self.assertEqual(proposal.id, result["proposal_id"])
+        self.read.assert_called_once_with(self.owner, "week")
+        self.propose.assert_called_once()
+        self.assertEqual(self.owner, self.propose.call_args.args[0])
+        self.assertEqual("week", self.propose.call_args.args[1])
+        self.assertEqual(7, self.propose.call_args.kwargs["expected_revision"])
+        self.apply.assert_not_called()
+        request = self.app.state.intent_provider.requests[0]
+        self.assertEqual(self.body["message"], request.message)
+        self.assertIn("America/New_York", request.context_json)
+        self.assertNotIn(self.owner, request.context_json)
+        self.assertEqual("no-store", response.headers.get("cache-control"))
+
+    def test_clarification_and_unsupported_return_typed_outcomes_without_writes(self):
+        for answer, expected in (
+                ('{"type":"clarification","question":"Which Friday?"}', "clarification"),
+                ('{"type":"unsupported","reason":"I cannot change that item."}', "unsupported")):
+            self.app.state.intent_provider = self.FakeProvider(answer)
+            self.propose.reset_mock()
+            response = self.client.post(self.url, headers=self.headers, json=self.body)
+            self.assertEqual(200, response.status_code, response.text)
+            self.assertEqual(expected, response.json()["type"])
+            self.propose.assert_not_called()
+            self.apply.assert_not_called()
+
+    def test_unowned_plan_is_indistinguishable_and_provider_failure_is_sanitized(self):
+        self.read.side_effect = KeyError("PRIVATE EVENT TITLE")
+        missing = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(404, missing.status_code)
+        self.assertNotIn("PRIVATE", missing.text)
+        self.assertEqual([], self.app.state.intent_provider.requests)
+        self.read.side_effect = None
+        self.app.state.intent_provider = self.FakeProvider(RuntimeError("PRIVATE API KEY AND MESSAGE"))
+        failed = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(503, failed.status_code)
+        self.assertNotIn("PRIVATE", failed.text)
+        self.assertNotIn("fake-secret", failed.text)
+        self.propose.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_invalid_provider_output_maps_to_sanitized_unavailable(self):
+        self.app.state.intent_provider = self.FakeProvider('{"type":"move","item_id":"private",}')
+        response = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(503, response.status_code)
+        self.assertEqual("ai_unavailable", response.json()["error"]["code"])
+        self.assertNotIn("private", response.text)
+        self.propose.assert_not_called()
+        self.apply.assert_not_called()
+
+    def test_stale_revision_becomes_safe_conflict_and_never_applies(self):
+        self.propose.side_effect = ValueError("Stale proposal; generate a fresh proposal")
+        response = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(409, response.status_code, response.text)
+        self.assertEqual("plan_conflict", response.json()["error"]["code"])
+        self.assertNotIn("gym", response.text.lower())
+        self.apply.assert_not_called()
+
+
+class AIProviderConfigurationTests(SignedIdentityFixture, unittest.TestCase):
+    def test_disabled_by_default_and_secrets_are_redacted_from_settings_repr(self):
+        from apps.api.config import Settings
+        environment = {"DATABASE_URL": "postgresql://user:database-secret@localhost/db",
+                      "AUTH_ISSUER": ISSUER, "AUTH_AUDIENCE": "life-planner-api",
+                      "AUTH_JWKS_PATH": str(self.jwks_path), "OPENAI_API_KEY": "openai-secret",
+                      "OPENAI_MODEL": "test-model"}
+        with patch.dict(os.environ, environment, clear=True):
+            settings = Settings.from_env()
+        self.assertFalse(settings.ai_provider_enabled)
+        self.assertNotIn("openai-secret", repr(settings))
+        self.assertNotIn("database-secret", repr(settings))
+
+    def test_opt_in_requires_key_and_model_and_parses_explicit_flag(self):
+        from apps.api.config import Settings
+        environment = {"DATABASE_URL": "postgresql://user:pw@localhost/db", "AUTH_ISSUER": ISSUER,
+                      "AUTH_AUDIENCE": "life-planner-api", "AUTH_JWKS_PATH": str(self.jwks_path),
+                      "AI_PROVIDER_ENABLED": "true", "OPENAI_API_KEY": "unit-test-key",
+                      "OPENAI_MODEL": "test-model"}
+        with patch.dict(os.environ, environment, clear=True):
+            settings = Settings.from_env()
+        self.assertTrue(settings.ai_provider_enabled)
+        with patch.dict(os.environ, {**environment, "OPENAI_MODEL": ""}, clear=True):
+            with self.assertRaisesRegex(ValueError, "AI provider configuration"):
+                Settings.from_env()
+        with patch.dict(os.environ, {**environment, "AI_PROVIDER_ENABLED": "maybe"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "AI provider configuration"):
+                Settings.from_env()
 
 
 class RequestBoundsTests(unittest.IsolatedAsyncioTestCase):

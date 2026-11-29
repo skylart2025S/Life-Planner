@@ -60,10 +60,19 @@ one `Authorization: Bearer <access token>` header.
 | `GET /v1/plans/{plan_id}?from=...&to=...` | Required aware interval, maximum 31 days | 200 revision plus overlapping items |
 | `POST /v1/plans/{plan_id}/proposals` | `{type:"move_item",item_id,new_start}` | 201 proposal ID, base revision, before/after changes and explanation |
 | `POST /v1/plans/{plan_id}/proposals/{proposal_id}/apply` | `{confirmed:true}` and one `Idempotency-Key` header | 200 original applied revision |
+| `POST /v1/plans/{plan_id}/chat-intents` | `{message,timezone,share_plan_with_ai:true}` | 200 typed clarification, unsupported result, or revision-bound preview proposal |
 
-The AI intent request/response models are validation scaffolding only; there is no
-chat-intent route. Passing a user's plan contents and message to an external AI
-provider requires explicit data-sharing approval and is not enabled by this API.
+The chat-intent route is disabled by default. It reads and shares the selected owned
+plan and message with the configured AI provider only when the request explicitly
+sets `share_plan_with_ai: true` and the server is configured with
+`AI_PROVIDER_ENABLED=true`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Missing provider
+configuration fails closed before the plan is read. Never send an API key from the
+browser or paste it into chat; configure it through server-side secret storage.
+The endpoint can create only a revision-bound preview, never apply it. The browser
+is not connected yet and must show a clear disclosure before sending consent. The
+integration has only offline fake-provider tests; no live model call, paid usage,
+per-account quota, or production deployment is configured or claimed. See
+[`docs/AI_INTEGRATION.md`](../docs/AI_INTEGRATION.md) for provider and release gates.
 
 Discovery returns only the authenticated owner's plan IDs and current revisions, never
 item content, owner IDs or a global total. `limit` defaults to 20 and accepts canonical
