@@ -1,6 +1,6 @@
 # LP-104A prerequisite — AI chat contract scaffold
 
-- Updated: 2026-11-29 UTC. State: schema-only scaffold; authenticated endpoint remains blocked.
+- Updated: 2026-11-29 UTC. State: schema-only scaffold integrated in PR #9; authenticated endpoint remains blocked.
 - Branch: `agent/LP-104A-authenticated-chat-intent`.
 - Authority: commits and reviewed passing merges authorized. No external AI data transfer, purchases, or deployments authorized by this slice.
 
@@ -13,6 +13,8 @@ Acceptance for this bounded scaffold: messages are strict, nonblank, NUL-free UT
 ## Evidence and review
 
 The implementation agent added the models and initial request test; coordinator added response-shape tests and updated API, AI integration, backlog and status documentation. Independent review found no blocking concerns in the final schema and test diff. The reviewer independently ran the focused suite; it passed 2/2. The coordinator also ran `PYTHONPATH=tests .venv/bin/python -m unittest test_api_bounds.ChatIntentRequestBoundsTests -v` (2 passed) and `git diff --check` (passed). An attempt to run the entire preexisting `test_api_bounds` module stalled in its existing authentication/discovery test and was stopped; no broad-suite result is claimed.
+
+Commit `801f603d839ea454c5f415155da5a10ccf24ece1` was independently reviewed and merged through [PR #9](https://github.com/skylart2025S/Life-Planner/pull/9) as `9a969e73c160ff9365f702295f3dd9da0f56d0ca`. Both required PR checks passed on the exact head. The merged-main [foundation workflow](https://github.com/skylart2025S/Life-Planner/actions/runs/46301420310) passed on the merge commit, including the PostgreSQL-backed API tests and browser JavaScript checks.
 
 Files in scope: `apps/api/models.py`, `tests/test_api_bounds.py`, `apps/api/README.md`, `docs/AI_INTEGRATION.md`, `docs/BACKLOG.md`, and `docs/STATUS.md`.
 

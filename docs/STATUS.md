@@ -6,6 +6,7 @@ Updated: 2026-11-29 UTC.
 
 - Foundation and deterministic planning core, PostgreSQL persistence (PR #1), authenticated API (PR #2), and the original sample calendar (PR #3) are integrated.
 - Manual wardrobe and outfit builder is integrated through [PR #4](https://github.com/skylart2025S/Life-Planner/pull/4), merge `149990205eb79088663e7b170afcffdf9f861b41`. [Merged-main checks](https://github.com/skylart2025S/Life-Planner/actions/runs/45691588538) passed: 76 backend and 10 wardrobe tests, no skips.
+- AI chat request/response contracts are integrated through [PR #9](https://github.com/skylart2025S/Life-Planner/pull/9), merge `9a969e73c160ff9365f702295f3dd9da0f56d0ca`. Focused schema tests passed 2/2; [merged-main checks](https://github.com/skylart2025S/Life-Planner/actions/runs/46301420310) passed. This is validation groundwork only: no chat-intent route or live AI is enabled.
 
 ## Current delivery: personal calendar, LP-103A
 
