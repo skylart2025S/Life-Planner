@@ -5,9 +5,10 @@ Provider text is untrusted data, including questions/reasons: render it as text,
 HTML or instructions. Validation cannot prove natural-language intent accuracy.
 
 Before using a move to create a persisted proposal, compare its base_revision
-atomically inside proposal creation. A separate read/check is race-prone. The
-existing storage API needs that separate integration change before connecting this
-service. Interpretation itself never applies or persists a plan.
+atomically inside proposal creation. `PostgresPlanner.propose_move` supports this
+through its optional `expected_revision` argument, and `intent_handoff.py` checks
+trusted caller scope before invoking it. Interpretation itself never applies a
+plan. No HTTP endpoint or browser connection is provided here.
 
 Adapters must use cancellable async I/O and bound response bytes while streaming.
 The service bounds returned text and uses cooperative cancellation; it cannot stop

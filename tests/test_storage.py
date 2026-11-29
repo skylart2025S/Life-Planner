@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 from threading import Barrier
+import time
 import unittest
 from uuid import uuid4
 
@@ -25,6 +26,19 @@ TEST_DSN = os.environ.get("PLAN_TEST_DATABASE_URL")
 OWNER = "demo-user"
 PLAN = "weekly-plan"
 DESTINATION = datetime.fromisoformat("2026-11-26T18:00:00-05:00")
+
+
+class ExpectedRevisionValidationTests(unittest.TestCase):
+    def test_invalid_revisions_are_rejected_before_database_connect(self):
+        from life_planner.storage import PostgresPlanner
+
+        planner = PostgresPlanner("invalid conninfo that must not be parsed")
+        for revision in (None, True, False, -1, 2**63, 1.5, "0", object()):
+            with self.subTest(revision=revision), self.assertRaises(ValueError) as caught:
+                planner.propose_move(OWNER, PLAN, "gym", DESTINATION,
+                                     expected_revision=revision)
+            self.assertEqual(
+                "Expected revision must be an integer from 0 to 2^63-1", str(caught.exception))
 
 
 @unittest.skipUnless(TEST_DSN, "PostgreSQL integration: set PLAN_TEST_DATABASE_URL")
@@ -56,8 +70,8 @@ class PostgresStorageTests(unittest.TestCase):
         with self.psycopg.connect(TEST_DSN) as conn:
             conn.execute(self.sql.SQL("DROP SCHEMA {} CASCADE").format(self.sql.Identifier(self.schema)))
 
-    def propose(self, start=DESTINATION, *, owner=OWNER, plan=PLAN):
-        return self.planner.propose_move(owner, plan, "gym", start)
+    def propose(self, start=DESTINATION, *, owner=OWNER, plan=PLAN, **kwargs):
+        return self.planner.propose_move(owner, plan, "gym", start, **kwargs)
 
     def apply(self, proposal, key="request-one", *, planner=None, owner=OWNER, plan=PLAN, confirmed=True):
         return (planner or self.planner).apply(owner, plan, proposal.id, idempotency_key=key, confirmed=confirmed)
@@ -153,6 +167,115 @@ class PostgresStorageTests(unittest.TestCase):
         self.assertEqual(before, self.Planner(self.dsn).read_plan(OWNER, PLAN))
         self.assert_effect_counts(0)
         self.assertEqual(1, self.apply(proposal, planner=self.Planner(self.dsn)))
+
+    def test_fresh_expected_revision_persists_only_a_proposal(self):
+        tables = ("lp_plans", "lp_items", "lp_proposals", "lp_changes", "lp_receipts", "lp_outbox")
+        before = {table: self.rows(table) for table in tables}
+        proposal = self.propose(expected_revision=0)
+        self.assertEqual(0, proposal.base_revision)
+        after = {table: self.rows(table) for table in tables}
+        self.assertEqual(before["lp_plans"], after["lp_plans"])
+        self.assertEqual(before["lp_items"], after["lp_items"])
+        self.assertEqual(len(before["lp_proposals"]) + 1, len(after["lp_proposals"]))
+        self.assertTrue(all(row in after["lp_proposals"] for row in before["lp_proposals"]))
+        self.assertEqual(before["lp_changes"], after["lp_changes"])
+        self.assertEqual(before["lp_receipts"], after["lp_receipts"])
+        self.assertEqual(before["lp_outbox"], after["lp_outbox"])
+        self.assertEqual(0, self.planner.read_plan(OWNER, PLAN).revision)
+
+    def test_stale_expected_revision_has_no_persistence_effects(self):
+        first = self.propose()
+        self.apply(first)
+        tables = ("lp_plans", "lp_items", "lp_proposals", "lp_changes", "lp_receipts", "lp_outbox")
+        before = {table: self.rows(table) for table in tables}
+        from life_planner.storage import StaleProposalError
+        with self.assertRaisesRegex(StaleProposalError,
+                                    "^Stale proposal; generate a fresh proposal$"):
+            self.propose(expected_revision=0)
+        self.assertEqual(before, {table: self.rows(table) for table in tables})
+
+    def test_expected_revision_is_scoped_to_owner_and_plan(self):
+        other_items = [replace(item, user_id="other-owner") for item in self.original]
+        self.planner.create_plan("other-owner", PLAN, other_items)
+        other_proposal = self.propose(owner="other-owner", expected_revision=0)
+        self.assertEqual(1, self.apply(other_proposal, owner="other-owner"))
+        # The same plan ID has a different revision for OWNER; that owner's
+        # expected revision remains valid and its proposal stays owner-scoped.
+        own_proposal = self.propose(expected_revision=0)
+        self.assertEqual(0, own_proposal.base_revision)
+        own_before = self.planner.read_plan(OWNER, PLAN)
+        other_before = self.planner.read_plan("other-owner", PLAN)
+        from life_planner.storage import StaleProposalError
+        with self.assertRaises(StaleProposalError):
+            self.propose(owner="other-owner", expected_revision=0)
+        self.assertEqual(own_before, self.planner.read_plan(OWNER, PLAN))
+        self.assertEqual(other_before, self.planner.read_plan("other-owner", PLAN))
+
+    def test_proposal_waiting_for_lock_rechecks_revision_after_apply_commits(self):
+        from psycopg.conninfo import make_conninfo
+
+        applied = self.propose()
+        advisory_key = 556677889900
+        with self.psycopg.connect(self.dsn) as conn:
+            conn.execute("""
+                CREATE FUNCTION wait_for_revision_test_release() RETURNS trigger
+                LANGUAGE plpgsql AS $$
+                BEGIN
+                    PERFORM pg_advisory_xact_lock(556677889900);
+                    RETURN NEW;
+                END;
+                $$
+            """)
+            conn.execute("""CREATE TRIGGER wait_for_revision_test_release
+                BEFORE INSERT ON lp_outbox FOR EACH ROW
+                EXECUTE FUNCTION wait_for_revision_test_release()""")
+
+        def wait_for_lock(application_name, query_fragment):
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with self.psycopg.connect(self.dsn) as conn:
+                    activity = conn.execute("""SELECT wait_event_type, query
+                        FROM pg_stat_activity WHERE application_name = %s AND state = 'active'""",
+                        (application_name,)).fetchone()
+                if (activity is not None and activity[0] == "Lock"
+                        and query_fragment.lower() in activity[1].lower()):
+                    return
+                time.sleep(0.02)
+            self.fail(f"{application_name} did not wait on expected PostgreSQL lock")
+
+        apply_name = "lp_revision_apply_" + uuid4().hex
+        proposal_name = "lp_revision_proposal_" + uuid4().hex
+        apply_planner = self.Planner(make_conninfo(self.dsn, application_name=apply_name))
+        proposal_planner = self.Planner(make_conninfo(self.dsn, application_name=proposal_name))
+        with self.psycopg.connect(self.dsn, autocommit=True) as holder:
+            holder.execute("SELECT pg_advisory_lock(%s)", (advisory_key,))
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    try:
+                        apply_future = pool.submit(self.apply, applied, planner=apply_planner)
+                        # The apply transaction owns the plan row lock and has made
+                        # its revision/effect writes before the outbox trigger waits.
+                        wait_for_lock(apply_name, "lp_outbox")
+                        proposal_future = pool.submit(
+                            proposal_planner.propose_move, OWNER, PLAN, "gym", DESTINATION,
+                            expected_revision=0)
+                        wait_for_lock(proposal_name, "select revision from lp_plans")
+                    finally:
+                        # Release even if observing either wait fails so executor
+                        # shutdown cannot strand a worker on this test's lock.
+                        holder.execute("SELECT pg_advisory_unlock(%s)", (advisory_key,))
+                    self.assertEqual(1, apply_future.result(timeout=10))
+                    with self.assertRaisesRegex(ValueError,
+                                                "^Stale proposal; generate a fresh proposal$"):
+                        proposal_future.result(timeout=10)
+            finally:
+                holder.execute("SELECT pg_advisory_unlock(%s)", (advisory_key,))
+        self.assertEqual(1, self.planner.read_plan(OWNER, PLAN).revision)
+        self.assertEqual(1, len(self.rows("lp_proposals")))
+        self.assert_effect_counts(1)
+        with self.psycopg.connect(self.dsn) as conn:
+            conn.execute("DROP TRIGGER wait_for_revision_test_release ON lp_outbox")
+            conn.execute("DROP FUNCTION wait_for_revision_test_release()")
 
     def test_fresh_process_can_apply_persisted_proposal_and_replay(self):
         proposal = self.propose()

@@ -20,6 +20,13 @@ from psycopg.types.json import Jsonb
 from life_planner.planning import Change, PlanItem, Planner, Proposal, utc
 
 
+class StaleProposalError(ValueError):
+    """The caller's view of a plan is older than its current revision."""
+
+
+_EXPECTED_REVISION_OMITTED = object()
+
+
 @dataclass(frozen=True)
 class PlanSnapshot:
     revision: int
@@ -178,11 +185,18 @@ class PostgresPlanner:
             revision = self._lock(connection, scope)
             return PlanSnapshot(revision, self._items(connection, scope))
 
-    def propose_move(self, user_id: str, plan_id: str, item_id: str,
-                     new_start: datetime) -> Proposal:
+    def propose_move(self, user_id: str, plan_id: str, item_id: str, new_start: datetime, *,
+                     expected_revision: object = _EXPECTED_REVISION_OMITTED) -> Proposal:
         scope = self._scope(user_id, plan_id)
+        if expected_revision is not _EXPECTED_REVISION_OMITTED:
+            if (type(expected_revision) is not int
+                    or not 0 <= expected_revision <= 2**63 - 1):
+                raise ValueError("Expected revision must be an integer from 0 to 2^63-1")
         with self._connect() as connection:
             revision = self._lock(connection, scope)
+            if (expected_revision is not _EXPECTED_REVISION_OMITTED
+                    and expected_revision != revision):
+                raise StaleProposalError("Stale proposal; generate a fresh proposal")
             planner = Planner(user_id, list(self._items(connection, scope)))
             proposal = replace(planner.propose_move(user_id, item_id, new_start),
                                base_revision=revision)
@@ -222,7 +236,7 @@ class PostgresPlanner:
                 return applied["applied_revision"]
             proposal = _decode_proposal(row)
             if proposal.base_revision != revision:
-                raise ValueError("Stale proposal; generate a fresh proposal")
+                raise StaleProposalError("Stale proposal; generate a fresh proposal")
             # Rebuild from current state: persisted JSON is never mutation authority.
             roots = [change for change in proposal.changes if change.before.linked_to is None]
             if len(roots) != 1:

@@ -56,6 +56,10 @@ The idempotency key is scoped to **owner + plan + key**. Repeating the same prop
 
 Stored proposal JSON is revalidated against the current plan through the deterministic planner before mutation. Missing or inaccessible plan/proposal IDs raise `KeyError`; invalid confirmation, conflicting/stale proposals, and reused keys raise `ValueError`. The authenticated API maps known domain failures into the public error contract; unknown or corrupt persisted state remains an internal error.
 
+## Revision-bound proposal creation
+
+`propose_move(owner, plan, item_id, new_start, expected_revision=revision)` can bind a preview to a previously read snapshot. The method first validates the supplied revision, then acquires the owner/plan row lock and compares the current revision before loading items or inserting a proposal. A mismatch raises `StaleProposalError` (a `ValueError`) with `Stale proposal; generate a fresh proposal`; the transaction creates no proposal or other effects. Omitting `expected_revision` preserves the existing direct-library behavior. AI integration should pass the trusted `IntentResult.base_revision` only after independently matching its owner and plan to authenticated caller scope. The provider call completes before this storage operation begins.
+
 ## Tables and migrations
 
 | Table | Purpose |
