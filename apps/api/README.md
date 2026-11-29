@@ -61,6 +61,10 @@ one `Authorization: Bearer <access token>` header.
 | `POST /v1/plans/{plan_id}/proposals` | `{type:"move_item",item_id,new_start}` | 201 proposal ID, base revision, before/after changes and explanation |
 | `POST /v1/plans/{plan_id}/proposals/{proposal_id}/apply` | `{confirmed:true}` and one `Idempotency-Key` header | 200 original applied revision |
 
+The AI intent request/response models are validation scaffolding only; there is no
+chat-intent route. Passing a user's plan contents and message to an external AI
+provider requires explicit data-sharing approval and is not enabled by this API.
+
 Discovery returns only the authenticated owner's plan IDs and current revisions, never
 item content, owner IDs or a global total. `limit` defaults to 20 and accepts canonical
 decimal integers 1–100. `after` uses the existing ID format; omit it for the first

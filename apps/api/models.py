@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import re
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, field_validator, model_validator
@@ -67,6 +68,31 @@ class MoveRequest(StrictModel):
     new_start: Timestamp
 
 
+class ChatIntentRequest(StrictModel):
+    message: Annotated[str, Field(strict=True, min_length=1, max_length=4_000)]
+    timezone: Annotated[str, Field(strict=True, min_length=1, max_length=128)]
+
+    @field_validator("message")
+    @classmethod
+    def valid_message(cls, value):
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Message must be non-empty text")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Message must be valid text") from None
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value):
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("A valid IANA timezone is required") from None
+        return value
+
+
 class ApplyRequest(StrictModel):
     confirmed: StrictBool
 
@@ -115,6 +141,31 @@ class ProposalResponse(StrictModel):
     base_revision: int
     changes: list[ChangeResponse]
     explanation: str
+
+
+class ChatClarificationResponse(StrictModel):
+    type: Literal["clarification"]
+    question: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+
+
+class ChatUnsupportedResponse(StrictModel):
+    type: Literal["unsupported"]
+    reason: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+
+
+class ChatProposalResponse(StrictModel):
+    type: Literal["proposal"]
+    plan_id: Identifier
+    proposal_id: Identifier
+    base_revision: Annotated[int, Field(strict=True, ge=0)]
+    changes: Annotated[list[ChangeResponse], Field(max_length=500)]
+    explanation: Annotated[str, Field(strict=True, min_length=1, max_length=1_000)]
+
+
+ChatIntentResponse = Annotated[
+    ChatClarificationResponse | ChatUnsupportedResponse | ChatProposalResponse,
+    Field(discriminator="type"),
+]
 
 
 class ApplyResponse(StrictModel):

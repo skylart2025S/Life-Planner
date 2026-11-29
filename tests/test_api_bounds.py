@@ -13,7 +13,8 @@ from test_auth import SignedIdentityFixture
 from life_planner.storage import PlanPage, PlanSummary, PostgresPlanner
 
 from apps.api.middleware import RequestBoundsMiddleware
-from apps.api.models import parse_time
+from apps.api.models import ChatIntentRequest, ChatIntentResponse, parse_time
+from pydantic import TypeAdapter
 
 
 class PlanDiscoveryBoundsTests(SignedIdentityFixture, unittest.TestCase):
@@ -110,6 +111,54 @@ class TimestampBoundsTests(unittest.TestCase):
                       "2000-01-01T00:00:00+01:00", "2100-12-31T23:59:59-01:00"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 parse_time(value)
+
+
+class ChatIntentRequestBoundsTests(unittest.TestCase):
+    def test_message_requires_bounded_nonempty_text_and_timezone_is_iana(self):
+        valid = ChatIntentRequest.model_validate(
+            {"message": "Move my gym session", "timezone": "America/New_York"})
+        self.assertEqual("America/New_York", valid.timezone)
+        for payload in (
+                {"message": "", "timezone": "UTC"},
+                {"message": " \t", "timezone": "UTC"},
+                {"message": "x" * 4_001, "timezone": "UTC"},
+                {"message": 1, "timezone": "UTC"},
+                {"message": "x", "timezone": "Not/A_Timezone"},
+                {"message": "x", "timezone": ""},
+                {"message": "x", "timezone": "UTC", "owner_id": "another-user"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                ChatIntentRequest.model_validate(payload)
+
+    def test_chat_intent_responses_are_discriminated_and_bounded(self):
+        adapter = TypeAdapter(ChatIntentResponse)
+        item = {
+            "id": "gym", "title": "Gym", "kind": "personal",
+            "start": "2026-11-28T18:00:00Z", "end": "2026-11-28T19:00:00Z",
+            "linked_to": None, "fixed": False,
+        }
+        proposal = {
+            "type": "proposal", "plan_id": "week", "proposal_id": "p1",
+            "base_revision": 4,
+            "changes": [{"before": item, "after": {**item,
+                          "start": "2026-11-28T19:00:00Z",
+                          "end": "2026-11-28T20:00:00Z"}}],
+            "explanation": "Moved the event.",
+        }
+        self.assertEqual("clarification", adapter.validate_python(
+            {"type": "clarification", "question": "Which day?"}).type)
+        self.assertEqual("unsupported", adapter.validate_python(
+            {"type": "unsupported", "reason": "This action is not supported."}).type)
+        self.assertEqual("proposal", adapter.validate_python(proposal).type)
+        for payload in (
+                {"type": "unknown", "reason": "No."},
+                {"type": "clarification", "question": "x" * 501},
+                {"type": "proposal", **{**proposal, "base_revision": -1}},
+                {"type": "proposal", **{**proposal, "changes": proposal["changes"] * 501}},
+                {"type": "proposal", **{**proposal, "explanation": "x" * 1_001}},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                adapter.validate_python(payload)
 
 
 class RequestBoundsTests(unittest.IsolatedAsyncioTestCase):
