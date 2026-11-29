@@ -2,7 +2,7 @@
 
 - Date: 2026-11-29
 - Branch: `agent/LP-104A-live-ai-endpoint`
-- State: implementation and independent review complete; remote publication pending.
+- State: integrated in PR #11 after independent review and passing checks.
 - Base: `a5ab0635dfac3a4e2adb5f1453202f24a2867a39`
 - User direction: build the AI integration first; do not make paid requests or deploy.
 
@@ -24,10 +24,11 @@ Add a real authenticated API boundary connecting chat text and one owned plan sn
 - `git diff --check` passed.
 - No live OpenAI request, real API key, paid usage, or deployment was used.
 - Independent reviewer `/root/live_ai_review` accepted the exact tracked diff SHA-256 `0ce1fcb78aeeb21fdbfc5f09700079afeb6f2adf9cf7226580ee4343cce6511e` and decision document SHA-256 `588e5b00b43861540ba3570b50cbfa0c9afc6f9c97d1f034aaeab0a9f6b99960`, with no blocking findings. Review confirmed fail-closed configuration, authenticated owner scope, request consent, revision binding, preview-only behavior, sanitized failures, and no external test calls.
+- Commit `576dbec0a82548692d8aa70cd70740dffc5c4238` was pushed in [PR #11](https://github.com/skylart2025S/Life-Planner/pull/11). Both Foundation checks passed on that exact PR head. The PR merged as `080b0b5ecdd0a19232071f5ff23f9a3731c5662a`; [merged-main checks](https://github.com/skylart2025S/Life-Planner/actions/runs/46307778505) passed.
 - This sandbox's AnyIO worker-thread pool hangs even for a trivial function, and Starlette's TestClient startup also hangs. The new local route tests use HTTPX ASGITransport with a test-only inline `run_sync` shim while retaining the API middleware and route. CI must still exercise the normal thread-pool setup; no CI result is claimed here.
 
 ## Not complete / next handoff
 
 This is a server integration path, **not live AI available in the browser**. The browser chat, visible disclosure/consent, loading/error/recovery states, and preview/confirmation flow are not connected. No key or model is configured, no provider call has happened, and the user has not approved paid traffic. Before enabling paid traffic, add secure secret storage, per-account quotas/rate limits, approved spend and retention controls, and reviewed held-out model-quality/cost evaluations. Grounded outfit/meal suggestions, calendar account connection, and production readiness remain separate backlog items.
 
-At report creation, a commit, push, pull request, GitHub checks, and merged-main checks are pending. Update this report only with observed results.
+The endpoint is integrated, but the browser disclosure/chat experience and live activation gates remain open. Do not enable paid provider traffic until the required consent UI, credentials through secure server-side storage, per-account quotas, approved spend budget, retention review, and held-out evaluation are ready.
