@@ -16,7 +16,7 @@ Add a default-deny, per-account request-count guard to the dormant live-AI endpo
 
 ## Validation
 
-Local full validation: `git diff --check` passed; Python discovery found 162 tests, with 113 passing and 49 PostgreSQL integration tests skipped because `PLAN_TEST_DATABASE_URL` is unset. The focused offline endpoint/configuration suite passed 12/12, and all 24 JavaScript tests passed. The PostgreSQL migration and owner/concurrency tests therefore still require CI evidence. No OpenAI credential or live provider request was used.
+Local full validation: `git diff --check` passed; Python discovery found 162 tests, with 113 passing and 49 PostgreSQL integration tests skipped because `PLAN_TEST_DATABASE_URL` is unset. The focused offline endpoint/configuration suite passed 12/12, and all 24 JavaScript tests passed. The PostgreSQL migration and owner/concurrency tests were not exercised locally; merged-main CI supplies that database-backed evidence. No OpenAI credential or live provider request was used.
 
 ## Limits and remaining gates
 
