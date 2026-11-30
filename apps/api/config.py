@@ -13,6 +13,7 @@ class Settings:
     audience: str
     jwks_path: str
     ai_provider_enabled: bool = False
+    ai_daily_request_limit_per_account: int = 0
     openai_api_key: str = field(default="", repr=False)
     openai_model: str = ""
 
@@ -28,6 +29,9 @@ class Settings:
             raise ValueError("Invalid database configuration") from None
         if type(self.ai_provider_enabled) is not bool:
             raise ValueError("Invalid AI provider configuration")
+        if (type(self.ai_daily_request_limit_per_account) is not int
+                or not 0 <= self.ai_daily_request_limit_per_account <= 10000):
+            raise ValueError("Invalid AI quota configuration")
         if type(self.openai_api_key) is not str or type(self.openai_model) is not str:
             raise ValueError("Invalid AI provider configuration")
         if self.ai_provider_enabled and (not self.openai_api_key.strip()
@@ -39,6 +43,7 @@ class Settings:
         return ("Settings(database_url=<redacted>, issuer=<configured>, "
                 "audience=<configured>, jwks_path=<configured>, "
                 f"ai_provider_enabled={self.ai_provider_enabled!r}, "
+                f"ai_daily_request_limit_per_account={self.ai_daily_request_limit_per_account!r}, "
                 f"openai_api_key={'<configured>' if self.openai_api_key else '<unset>'}, "
                 f"openai_model={'<configured>' if self.openai_model else '<unset>'})")
 
@@ -52,10 +57,17 @@ class Settings:
         enabled = os.environ.get("AI_PROVIDER_ENABLED", "false").strip().lower()
         if enabled not in ("true", "false"):
             raise ValueError("Invalid AI provider configuration")
+        raw_limit = os.environ.get("AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT", "0")
+        if not raw_limit.isascii() or not raw_limit.isdecimal():
+            raise ValueError("Invalid AI quota configuration")
+        daily_limit = int(raw_limit)
+        if daily_limit > 10000:
+            raise ValueError("Invalid AI quota configuration")
         return cls(database_url=os.environ.get("DATABASE_URL", ""),
                    issuer=os.environ.get("AUTH_ISSUER", ""),
                    audience=os.environ.get("AUTH_AUDIENCE", ""),
                    jwks_path=os.environ.get("AUTH_JWKS_PATH", ""),
                    ai_provider_enabled=(enabled == "true"),
+                   ai_daily_request_limit_per_account=daily_limit,
                    openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
                    openai_model=os.environ.get("OPENAI_MODEL", ""))

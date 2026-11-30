@@ -1,6 +1,6 @@
 # Current status
 
-Updated: 2026-11-29 UTC.
+Updated: 2026-11-30 UTC.
 
 ## Delivered
 
@@ -19,7 +19,7 @@ See [delivery report](reports/2026-11-27-personal-calendar.md) and [independent 
 
 ## Remaining product gates after the current AI slice
 
-The current LP-104A code is a server integration path, not a connected product experience: LP-103B still must connect calendar actions to owned API-backed plans, session handling and recovery; the browser still needs visible AI data-sharing consent and preview/confirmation UX. Live credentials, per-account rate/quota and spend controls, held-out model quality/cost evaluation, grounded outfit/meal recommendations, recurrence, undo, external calendars, backup recovery, accessibility review and measured load/cost gates remain open. No production readiness or completed-product claim is made.
+The current LP-104A code is a server integration path, not a connected product experience: LP-103B still must connect calendar actions to owned API-backed plans, session handling and recovery; the browser still needs visible AI data-sharing consent and preview/confirmation UX. A safe per-account daily request-cap mechanism is now implemented in LP-104B1; configuring a positive limit, distributed abuse/rate protection, approved spend controls, credentials, held-out model quality/cost evaluation, grounded outfit/meal recommendations, recurrence, undo, external calendars, backup recovery, accessibility review and measured load/cost gates remain open. No production readiness or completed-product claim is made.
 
 ## Team and authority
 
@@ -37,4 +37,9 @@ The November 28 coordination review selected the stale-snapshot gap before conne
 
 ## Current delivery: authenticated live-AI integration path (LP-104A)
 
-The user asked the team to start building live AI after being told that planning sends selected-plan context and the chat message to an external provider. LP-104A's authenticated, owner-scoped `/v1/plans/{plan_id}/chat-intents` route is integrated with strict per-request sharing consent, server-side provider configuration disabled by default, bounded requests, sanitized errors, and revision-bound preview-only moves. Local tests use a fake provider and make no network call. No key was supplied, no live model call or paid request was made, and no deployment is authorized. The browser is not connected and still needs clear consent disclosure, session/error states, and confirmation flow. Before paid traffic, per-account quotas/cost controls and a spending budget are required. The implementation PR and merge checks passed; see [decision 0003](decisions/0003-live-ai-consent-and-activation.md), [AI integration gates](AI_INTEGRATION.md), and [delivery report](reports/2026-11-29-live-ai-endpoint.md).
+The user asked the team to start building live AI after being told that planning sends selected-plan context and the chat message to an external provider. LP-104A's authenticated, owner-scoped `/v1/plans/{plan_id}/chat-intents` route is integrated with strict per-request sharing consent, server-side provider configuration disabled by default, bounded requests, sanitized errors, and revision-bound preview-only moves. Local tests use a fake provider and make no network call. No key was supplied, no live model call or paid request was made, and no deployment is authorized. The browser is not connected and still needs clear consent disclosure, session/error states, and confirmation flow. Before paid traffic, configure the new daily request cap to a deliberate positive value, add distributed abuse/rate protection, and approve a spending budget; the request cap is not a dollar limit. The implementation PR and merge checks passed; see [decision 0003](decisions/0003-live-ai-consent-and-activation.md), [AI integration gates](AI_INTEGRATION.md), and [delivery report](reports/2026-11-29-live-ai-endpoint.md).
+
+
+## Current delivery: default-deny AI request quota (LP-104B1)
+
+The live-AI endpoint previously had no per-account request-volume guard. This slice adds an atomic PostgreSQL daily allowance scoped to the authenticated owner and UTC date. Its trusted configuration defaults to zero, invalid limits fail startup, and an exhausted/zero allowance is rejected before private plan data is read or the provider is called. Failed provider attempts consume allowance because external processing may already have cost. The control bounds request count only; it is not a dollar budget, user-visible consent flow, production activation, or proof of provider quality. The local focused route/config suite passed 12/12; the full Python suite passed 113 tests and skipped 49 PostgreSQL tests because no database was configured, and all 24 JavaScript tests passed. The PostgreSQL migration and concurrency coverage still require CI evidence. No live provider call was made. See [delivery report](reports/2026-11-30-ai-request-quota.md).

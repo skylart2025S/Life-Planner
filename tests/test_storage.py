@@ -86,6 +86,25 @@ class PostgresStorageTests(unittest.TestCase):
     def assert_effect_counts(self, count):
         self.assertEqual({"lp_changes": count, "lp_outbox": count}, self.counts())
 
+    def test_ai_daily_request_quota_is_owner_scoped_and_enforced(self):
+        self.assertFalse(self.planner.admit_ai_request("zero-limit", 0))
+        self.assertTrue(self.planner.admit_ai_request("alice", 2))
+        self.assertTrue(self.planner.admit_ai_request("alice", 2))
+        self.assertFalse(self.planner.admit_ai_request("alice", 2))
+        self.assertTrue(self.planner.admit_ai_request("bob", 2))
+        self.assertFalse(self.planner.admit_ai_request("alice", 1))
+
+    def test_ai_daily_quota_is_atomic_under_concurrency(self):
+        limit, attempts = 4, 12
+        barrier = Barrier(attempts)
+        def run():
+            planner = self.Planner(self.dsn)
+            barrier.wait(timeout=10)
+            return planner.admit_ai_request("quota-race", limit)
+        with ThreadPoolExecutor(max_workers=attempts) as pool:
+            results = [future.result(timeout=25) for future in [pool.submit(run) for _ in range(attempts)]]
+        self.assertEqual(limit, sum(results), results)
+
     def test_plan_discovery_empty_single_exact_and_multiple_pages(self):
         from life_planner.storage import PlanPage, PlanSummary
         self.assertEqual(PlanPage((), None), self.planner.list_plans("empty-owner"))

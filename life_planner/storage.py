@@ -179,6 +179,28 @@ class PostgresPlanner:
         plans = tuple(PlanSummary(row["plan_id"], row["revision"]) for row in rows[:limit])
         return PlanPage(plans, plans[-1].plan_id if len(rows) > limit else None)
 
+    def admit_ai_request(self, user_id: str, daily_limit: int) -> bool:
+        """Atomically consume one owner-scoped UTC-day AI request allowance.
+
+        Attempts are counted before plan reads/provider I/O and remain counted if
+        a later provider call fails, since a failed external attempt may still cost.
+        This limits request volume; it is not a dollar budget.
+        """
+        _required(user_id, "User ID")
+        if type(daily_limit) is not int or not 0 <= daily_limit <= 10000:
+            raise ValueError("AI request limit must be an integer from 0 to 10000")
+        if daily_limit == 0:
+            return False
+        with self._connect() as connection:
+            row = connection.execute("""INSERT INTO lp_ai_daily_usage
+                (user_id, usage_date, request_count)
+                VALUES (%s, timezone('UTC', CURRENT_TIMESTAMP)::date, 1)
+                ON CONFLICT (user_id, usage_date) DO UPDATE
+                SET request_count = lp_ai_daily_usage.request_count + 1
+                WHERE lp_ai_daily_usage.request_count < %s
+                RETURNING request_count""", (user_id, daily_limit)).fetchone()
+        return row is not None
+
     def read_plan(self, user_id: str, plan_id: str) -> PlanSnapshot:
         scope = self._scope(user_id, plan_id)
         with self._connect() as connection:
