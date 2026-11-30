@@ -20,19 +20,19 @@ Or `{"type":"clarification","question":"What time should I move it to?"}` or `{"
 
 Initial engineering limits: 4,000 message characters, 500 items, 64 KiB serialized request, 16 KiB provider output, 500-character clarification/reason and at most 15 seconds per call. Oversized or invalid caller input fails before the provider runs. Provider errors are sanitized; failure codes distinguish timeout, provider error, invalid output and invalid move. Caller cancellation propagates, and there are no automatic retries or fallback answers disguised as AI.
 
-The async deadline is cooperative. A real adapter must use cancellable I/O, set transport deadlines and cap response bytes while reading. This layer cannot forcibly stop an adapter that blocks the event loop or suppresses cancellation. No token spending, distributed rate limiting or measured cost budget is implemented here.
+The async deadline is cooperative. A real adapter must use cancellable I/O, set transport deadlines and cap response bytes while reading. This layer cannot forcibly stop an adapter that blocks the event loop or suppresses cancellation. The API now adds an atomic per-account daily request cap; it is not a token or dollar spending budget, and it does not replace distributed abuse controls or measured cost limits.
 
 ## Authenticated chat-intent endpoint (LP-104A)
 
-The API exposes `POST /v1/plans/{plan_id}/chat-intents`. Authentication derives the owner; the request requires a strict `share_plan_with_ai: true` field in addition to a bounded message and valid IANA timezone. The server reads only that owner's selected plan, builds a bounded context, and sends the context and chat message to the configured provider only when `AI_PROVIDER_ENABLED=true` and server-side OpenAI key/model settings are present. The provider is disabled by default, and missing configuration fails before private plan reads. The consent field is an explicit API boundary; the browser is not yet connected and must present a clear disclosure before sending it.
+The API exposes `POST /v1/plans/{plan_id}/chat-intents`. Authentication derives the owner; the request requires a strict `share_plan_with_ai: true` field in addition to a bounded message and valid IANA timezone. The server reads only that owner's selected plan, builds a bounded context, and sends the context and chat message to the configured provider only when `AI_PROVIDER_ENABLED=true` and server-side OpenAI key/model settings are present. The provider is disabled by default, and missing configuration fails before private plan reads. A trusted startup setting `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` (default `0`) must also be positive. The API atomically admits at most that many attempts per authenticated account per UTC date before reading the plan; attempts remain counted after provider errors because external processing might already have incurred cost. A zero or exhausted limit returns 429 before plan read/provider invocation. This is request-volume protection, not a dollar budget. The consent field is an explicit API boundary; the browser is not yet connected and must present a clear disclosure before sending it.
 
 A validated move can create only a revision-bound preview proposal. Clarification and unsupported outcomes do not write a proposal. No result applies a change; the existing separate confirmation/apply endpoint remains required. Provider errors and private values are redacted. Tests use a local fake provider; no live model call, credentials, spending, or deployment is authorized or claimed by this implementation.
 
 ## Required before enabling paid/live use
 
 1. Add the visible browser disclosure and consent flow, and connect the authenticated calendar/chat UI with refresh, loading, cancellation and stale-session recovery.
-2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user has authorized building the integration, not paid requests or deployment; secure a spending budget and per-account quotas/rate limits before enabling provider traffic.
-3. Add and review the data retention/deletion policy and account lifecycle controls.
+2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user has authorized building the integration, not paid requests or deployment; secure a spending budget, deliberately configure the positive per-account daily request cap, and add distributed abuse/rate protection before enabling provider traffic.
+3. Approve a spend budget and monitor measured provider costs; the request cap alone cannot bound dollars. Set a retention/deletion policy for daily usage rows and account lifecycle controls.
 4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. Contract tests do not demonstrate model quality or prompt-injection resistance.
 5. Add grounded outfit/meal context and recommendation validation in their own slices; this endpoint supports calendar moves only.
 
@@ -48,8 +48,9 @@ A trusted server integration can construct the adapter from secure server enviro
 
 ```text
 AI_PROVIDER_ENABLED=false  # default; set true only after activation gates
+AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; request count, not dollars
 OPENAI_API_KEY=<server-side secret>
 OPENAI_MODEL=<supported model ID>
 ```
 
-Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until the UI disclosure, approved budget and quotas are ready. The endpoint still does not connect to the browser.
+Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until the UI disclosure, approved budget, and an intentionally configured positive request limit are ready. The endpoint still does not connect to the browser.

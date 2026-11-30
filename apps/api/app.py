@@ -48,7 +48,7 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         intent_provider = None
     app = FastAPI(title="AI Life Planner API", version="0.2.0",
                   responses={status: {"model": ErrorResponse} for status in
-                             (400, 401, 404, 408, 409, 413, 415, 500, 503)})
+                             (400, 401, 404, 408, 409, 413, 415, 429, 500, 503)})
     app.state.planner = storage
     app.state.intent_provider = intent_provider
     app.add_middleware(RequestBoundsMiddleware)
@@ -165,6 +165,17 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         # calendar data is accessed or sent in this case.
         if provider is None:
             raise APIError(503, "ai_unavailable", "AI planning is temporarily unavailable")
+        # A trusted daily request cap is enforced atomically before reading private
+        # plan data. Zero is the default and denies all provider requests. This is
+        # a request-count limit, not a dollar budget.
+        daily_limit = settings.ai_daily_request_limit_per_account
+        if daily_limit == 0:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+        admitted = await run_in_threadpool(
+            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit)
+        if not admitted:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+
         snapshot = await run_in_threadpool(storage_call, "read", storage.read_plan, user_id, plan_id)
         try:
             context = IntentContext(

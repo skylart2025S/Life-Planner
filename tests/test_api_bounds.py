@@ -221,7 +221,8 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
         self.headers = {"Authorization": "Bearer " + self.token()}
         self.app = create_app(self.settings(ai_provider_enabled=True,
                                             openai_api_key="fake-secret-never-used",
-                                            openai_model="test-model"),
+                                            openai_model="test-model",
+                                            ai_daily_request_limit_per_account=5),
                               intent_provider=FakeProvider(
                                   '{"type":"move","item_id":"gym",'
                                   '"new_start":"2026-11-27T18:00:00-05:00"}'))
@@ -229,6 +230,8 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
         self.items = tuple(replace(item, user_id=self.owner)
                            for item in example_plan().read_items("demo-user"))
         self.snapshot = PlanSnapshot(7, self.items)
+        self.admit = self.enterContext(patch.object(self.app.state.planner, "admit_ai_request",
+                                                      return_value=True))
         self.read = self.enterContext(patch.object(self.app.state.planner, "read_plan",
                                                    return_value=self.snapshot))
         self.propose = self.enterContext(patch.object(
@@ -259,6 +262,29 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual("no-store", response.headers.get("cache-control"))
         read.assert_not_called()
         self.assertEqual([], injected.requests)
+
+    def test_zero_default_quota_denies_before_plan_read_or_provider_call(self):
+        from apps.api.app import create_app
+        provider = self.FakeProvider('{"type":"clarification","question":"unused"}')
+        app = create_app(self.settings(ai_provider_enabled=True, openai_api_key="fake",
+                                       openai_model="test-model"), intent_provider=provider)
+        client = LocalASGIClient(app)
+        with patch.object(app.state.planner, "read_plan") as read:
+            response = client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(429, response.status_code)
+        self.assertEqual("ai_request_limit", response.json()["error"]["code"])
+        self.assertEqual("no-store", response.headers["cache-control"])
+        read.assert_not_called()
+        self.assertEqual([], provider.requests)
+
+    def test_exhausted_account_quota_does_not_read_plan_or_call_provider(self):
+        self.admit.return_value = False
+        response = self.client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(429, response.status_code)
+        self.assertEqual("ai_request_limit", response.json()["error"]["code"])
+        self.admit.assert_called_once_with(self.owner, 5)
+        self.read.assert_not_called()
+        self.assertEqual([], self.app.state.intent_provider.requests)
 
     def test_missing_consent_and_bad_fields_fail_before_private_plan_read(self):
         cases = (
@@ -357,6 +383,7 @@ class AIProviderConfigurationTests(SignedIdentityFixture, unittest.TestCase):
         with patch.dict(os.environ, environment, clear=True):
             settings = Settings.from_env()
         self.assertFalse(settings.ai_provider_enabled)
+        self.assertEqual(0, settings.ai_daily_request_limit_per_account)
         self.assertNotIn("openai-secret", repr(settings))
         self.assertNotIn("database-secret", repr(settings))
 
@@ -369,6 +396,12 @@ class AIProviderConfigurationTests(SignedIdentityFixture, unittest.TestCase):
         with patch.dict(os.environ, environment, clear=True):
             settings = Settings.from_env()
         self.assertTrue(settings.ai_provider_enabled)
+        with patch.dict(os.environ, {**environment, "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "12"}, clear=True):
+            self.assertEqual(12, Settings.from_env().ai_daily_request_limit_per_account)
+        for invalid in ("-1", "+1", "1.5", "10001", "١"):
+            with patch.dict(os.environ, {**environment, "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": invalid}, clear=True):
+                with self.subTest(limit=invalid), self.assertRaisesRegex(ValueError, "AI quota configuration"):
+                    Settings.from_env()
         with patch.dict(os.environ, {**environment, "OPENAI_MODEL": ""}, clear=True):
             with self.assertRaisesRegex(ValueError, "AI provider configuration"):
                 Settings.from_env()

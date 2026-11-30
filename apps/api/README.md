@@ -70,8 +70,11 @@ configuration fails closed before the plan is read. Never send an API key from t
 browser or paste it into chat; configure it through server-side secret storage.
 The endpoint can create only a revision-bound preview, never apply it. The browser
 is not connected yet and must show a clear disclosure before sending consent. The
-integration has only offline fake-provider tests; no live model call, paid usage,
-per-account quota, or production deployment is configured or claimed. See
+endpoint also requires a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` setting,
+which defaults to zero and atomically limits each authenticated owner by UTC day. It
+counts requests rather than dollars; failed provider attempts consume a slot. Offline
+fake-provider tests make no live calls, and no paid usage or production deployment is
+configured or claimed. See
 [`docs/AI_INTEGRATION.md`](../docs/AI_INTEGRATION.md) for provider and release gates.
 
 Discovery returns only the authenticated owner's plan IDs and current revisions, never
