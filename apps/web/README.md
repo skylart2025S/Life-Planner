@@ -8,7 +8,7 @@ Starts empty on the current month. Select a day, choose Add event, enter a title
 
 Times use the browser's displayed timezone and are stored as UTC instants. Invalid local times and ambiguous daylight-saving times are rejected rather than silently shifted. Events cannot overlap; adjacent times are allowed. A fixed event must first be explicitly unlocked at its existing time before moving or removing it. There is no recurrence or automatic movement of linked meal/outfit preparation in this local slice.
 
-Saved records survive refresh. Writes use Web Locks and optimistic revision/token checks; another tab changing the calendar disables stale changes until explicit reload. Corrupt/unavailable storage is surfaced and never silently replaced. Device storage is not an authenticated account, cloud sync or backup. The UI does not call the API or a language model. No sample requests are presented as AI.
+Saved records survive refresh. Writes use Web Locks and optimistic revision/token checks; another tab changing the calendar disables stale changes until explicit reload. Corrupt/unavailable storage is surfaced and never silently replaced. Device storage is not an authenticated account, cloud sync or backup. The UI does not call the API or a language model. Its assistant panel says AI is not connected and explains what would be shared after account plans and sign-in exist. It has no chat input, consent checkbox or send action; nothing on this screen is sent to an AI provider.
 
 ## Design
 

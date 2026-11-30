@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=saved-1">
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=ai-disclosure-1">
   <script src="calendar-domain.js?v=saved-1" defer></script><script src="app.js?v=saved-1" defer></script>
 </head>
 <body>
@@ -39,7 +39,11 @@
             <button id="preview-plan" class="primary-button" type="submit">Review new plan</button><button id="cancel-edit" class="cancel-button" type="button" hidden>Cancel editing</button>
           </form>
         </section>
-        <section id="assistant" class="assistant-note" aria-labelledby="assistant-title"><h2 id="assistant-title">Planning assistant</h2><p>AI is not connected yet. You can add, edit and move plans using the form. Meal, clothing and workout plans are separate; changing one does not move the others.</p></section>
+        <section id="assistant" class="assistant-note" aria-labelledby="assistant-title">
+          <div class="assistant-heading"><h2 id="assistant-title">Planning assistant</h2><span class="assistant-status">Not connected</span></div>
+          <p>AI planning is not available in this calendar yet. This screen does not send your plans or messages to an AI service. Your calendar is saved only in this browser and is not connected to an account.</p>
+          <details class="assistant-disclosure"><summary>What would be shared when AI is connected?</summary><p>After account sign-in and a saved plan are connected, you will see a clear choice before sending. A request would share every event in the selected plan (its identifier, title, category, start and end times, links to related events in that plan, and fixed-time setting), your message, your timezone, and the current date and time with the configured AI provider. The assistant could suggest a change, but it would not alter your plan until you review and confirm a preview.</p></details>
+        </section>
       </div>
     </div>
     <footer id="about"><p id="event-count"></p><details><summary>About saving on this device</summary><p>Plans are saved only in this browser, on this device. They are not backed up or synced to an account, your wardrobe, or an external calendar. Clearing site data removes them. Each plan reserves its time; overlapping plans are rejected. Dates use your browser’s timezone. Ambiguous or missing daylight-saving times must be changed before saving.</p><button id="reload-plans" class="text-button" type="button">Reload saved plans</button><p>Reloading discards unsaved form changes after confirmation.</p></details></footer>
