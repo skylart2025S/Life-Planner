@@ -30,10 +30,10 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 
 ## Required before enabling paid/live use
 
-1. Add the visible browser disclosure and consent flow, and connect the authenticated calendar/chat UI with refresh, loading, cancellation and stale-session recovery.
+1. The unavailable-state/data-sharing disclosure is implemented in the browser. Still add a per-request consent action and connect the authenticated calendar/chat UI with refresh, loading, cancellation and stale-session recovery.
 2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user has authorized building the integration, not paid requests or deployment; secure a spending budget, deliberately configure the positive per-account daily request cap, and add distributed abuse/rate protection before enabling provider traffic.
 3. Approve a spend budget and monitor measured provider costs; the request cap alone cannot bound dollars. Set a retention/deletion policy for daily usage rows and account lifecycle controls.
-4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. Contract tests do not demonstrate model quality or prompt-injection resistance.
+4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. The synthetic offline corpus at `evals/intent_cases.jsonl` and scorer are development scaffolding only, not held-out model-quality evidence. Contract tests do not demonstrate model quality or prompt-injection resistance.
 5. Add grounded outfit/meal context and recommendation validation in their own slices; this endpoint supports calendar moves only.
 
 ## Optional OpenAI adapter
@@ -53,4 +53,4 @@ OPENAI_API_KEY=<server-side secret>
 OPENAI_MODEL=<supported model ID>
 ```
 
-Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until the UI disclosure, approved budget, and an intentionally configured positive request limit are ready. The endpoint still does not connect to the browser.
+Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until per-request consent and authenticated UI connection, approved budget, and an intentionally configured positive request limit are ready. The endpoint still does not connect to the browser.
