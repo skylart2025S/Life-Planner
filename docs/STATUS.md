@@ -1,6 +1,6 @@
 # Current status
 
-Updated: 2026-11-30 UTC.
+Updated: 2026-12-02 UTC.
 
 ## Delivered
 
@@ -52,3 +52,5 @@ The browser assistant panel now states that AI is unavailable, the screen sends 
 ## Current delivery: offline AI intent evaluation scaffold (LP-104A3)
 
 Added a synthetic, versioned-by-Git intent corpus and offline scorer for later recorded model outputs. It covers move targets, clarification cases, unsupported outfit/meal requests, DST gap/fold ambiguity, fixed/dependent/conflicting plans, unknown events and an injected event title. The scorer enforces unique/full case coverage, validates typed outcomes, reports outcome-category counts and match rate, and fails any critical mismatch. Seven scorer/corpus unit tests pass; a generated expected-output fixture scored 12/12. That fixture result verifies the scorer only—it is not a model result. No provider was called and there is still no live AI quality or prompt-injection claim. The corpus is not a held-out benchmark and clarification usefulness needs human assessment. The previous AI disclosure was already delivered; remaining browser gates are provider identity/session, API-backed plan selection and per-request consent. See [evaluation guide](../evals/README.md) and the [delivery report](reports/2026-11-30-intent-evaluation-scaffold.md).
+
+PR #17 passed both required checks on head `0bc1b78c72d6ab9693a1865db5d5733774d8d1cc` and merged as `ac3af5c7612f833a6592c742e126f24ace41c2ec`. Merged-main CI [run 46976915378](https://github.com/skylart2025S/Life-Planner/actions/runs/46976915378) passed 169 Python/PostgreSQL and 24 JavaScript tests with no skips. No live provider call or paid usage occurred. The synthetic scaffold is not model-quality evidence.
