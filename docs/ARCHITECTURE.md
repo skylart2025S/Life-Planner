@@ -59,7 +59,7 @@ Production stores an IANA timezone alongside UTC instants and resolves local tim
 
 ## AI evaluation and privacy
 
-Maintain synthetic fixtures covering ambiguous dates, multiple matching events, unavailable times, DST transitions, invalid tool output, prompt injection in event titles, and preference constraints. Version prompts alongside code. A new model/prompt must pass command-extraction and clarification evaluations before rollout. Log request IDs and aggregate metrics rather than raw calendar/chat contents. Define retention/deletion and token encryption before enabling external accounts.
+Maintain synthetic fixtures covering ambiguous dates, multiple matching events, unavailable times, DST transitions, invalid tool output, prompt injection in event titles, and preference constraints. LP-104A3 adds an offline synthetic development corpus and recorded-output scorer under `evals/`; it is not a held-out set or model-quality evidence. Version prompts alongside code. A new model/prompt must pass reviewed held-out command-extraction and clarification evaluations before rollout. Log request IDs and aggregate metrics rather than raw calendar/chat contents. Define retention/deletion and token encryption before enabling external accounts.
 
 ## Interim browser calendar boundary
 
