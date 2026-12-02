@@ -1,7 +1,7 @@
 # LP-104A3 — offline intent evaluation scaffold
 
 **Date:** 2026-12-02
-**Status:** Independent review accepted; PR checks and merge pending.
+**Status:** Integrated in PR #17.
 
 ## Acceptance
 
@@ -27,6 +27,12 @@
 - The scorer run on synthesized outputs matching the fixture expectations reports 12/12 with zero critical failures. This verifies scorer behavior only; the outputs are not model predictions.
 - A broader optional adapter/handoff test command could not import `httpx` and `psycopg` because those dependencies are absent from this local environment. No relevant files changed in that command. CI remains required for full repository evidence.
 - No model request, paid call, credential use, deployment, or user data was involved.
+
+## Integration
+
+- PR #17 implementation head: `0bc1b78c72d6ab9693a1865db5d5733774d8d1cc`.
+- Both PR checks passed on that head; the pull request merged as `ac3af5c7612f833a6592c742e126f24ace41c2ec`.
+- Merged-main [CI run 46976915378](https://github.com/skylart2025S/Life-Planner/actions/runs/46976915378) passed on the merge commit: 169 Python/PostgreSQL tests and 24 JavaScript tests, with no skips.
 
 ## Independent review
 
