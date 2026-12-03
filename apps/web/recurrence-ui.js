@@ -21,7 +21,9 @@
     return { ...rule, weekdays: normalized.weekdays };
   }
   function validateRoutine(input) {
-    exact(input, ['rule', 'paused', 'choices']);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Saved routine data has unsupported fields. It was not changed.');
+    const keys = Object.keys(input).sort().join('|');
+    if (keys !== ['choices', 'paused', 'rule'].sort().join('|') && keys !== ['choices', 'paused', 'rule', 'skippedDates'].sort().join('|')) fail('Saved routine data has unsupported fields. It was not changed.');
     const rule = validateRule(input.rule);
     if (typeof input.paused !== 'boolean') fail('Invalid routine pause setting.');
     if (!Array.isArray(input.choices) || input.choices.length > 366) fail('Invalid daylight-saving choices.');
@@ -32,7 +34,15 @@
       if (typeof choice.instant !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(choice.instant) || !Number.isFinite(Date.parse(choice.instant))) fail('Invalid daylight-saving choice instant.');
       seen.add(choice.date); return { date: choice.date, instant: choice.instant };
     });
-    return { rule, paused: input.paused, choices };
+    // Version-1 routines created before per-date exceptions did not have this
+    // field. Normalize them in memory; storage is only rewritten on confirm.
+    const skippedDates = Domain.validateSkippedDates(rule, input.skippedDates === undefined ? [] : input.skippedDates);
+    return { rule, paused: input.paused, choices, skippedDates };
+  }
+  function snapshotRoutine(input) {
+    // Routines are plain serialized data. Clone before validating so code
+    // waiting on a Web Lock cannot observe later edits to the preview object.
+    return validateRoutine(JSON.parse(JSON.stringify(input)));
   }
   function empty() { return { version: 1, revision: 0, routines: [] }; }
   function validateState(state) {
@@ -80,7 +90,7 @@
   // the domain's currently valid options for that date.
   function previewOccurrences(item) {
     const rule = item.rule;
-    const generated = Domain.expandWeekly(rule, rule.startDate, rule.endDate);
+    const generated = Domain.expandWeekly(rule, rule.startDate, rule.endDate, item.skippedDates || []);
     const choices = new Map(item.choices.map(choice => [choice.date, choice.instant]));
     return generated.map(occurrence => {
       if (occurrence.status !== 'unresolved' || !['gap', 'fold'].includes(occurrence.reason)) return occurrence;
@@ -131,5 +141,5 @@
     return { version: 1, revision: state.revision + 1, routines };
   }
   function removeRoutine(state, id) { return { version: 1, revision: state.revision + 1, routines: state.routines.filter(item => item.rule.id !== id) }; }
-  return Object.freeze({ KEY, MAX_RULES, MAX_TOTAL_OCCURRENCES, empty, validateState, validateRule, createStore, previewOccurrences, expanded, conflictReport, calendarEvents, replaceRoutine, removeRoutine });
+  return Object.freeze({ KEY, MAX_RULES, MAX_TOTAL_OCCURRENCES, empty, validateState, validateRule, snapshotRoutine, createStore, previewOccurrences, expanded, conflictReport, calendarEvents, replaceRoutine, removeRoutine });
 });

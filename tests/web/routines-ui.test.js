@@ -30,6 +30,82 @@ test('weekly routines persist, refresh with stable calendar agenda entries, and 
   assert.deepEqual(U.removeRoutine(reloaded.state, 'gym-mwf').routines, []);
 });
 
+test('skipping and restoring one date leaves the weekly rule unchanged and saves only after confirmation', () => {
+  const storage = memory(), store = U.createStore(storage), initial = store.load();
+  const original = routine({ rule: rule({ startDate: '2026-01-05', endDate: '2026-01-12', weekdays: [1] }) });
+  const saved = store.save(U.replaceRoutine(initial.state, original), initial.token);
+  const monday = U.calendarEvents(saved.state.routines)[0];
+  const beforeCancel = storage.raw(U.KEY);
+  // A dismissed preview is an uncommitted candidate only.
+  const skippedCandidate = { ...saved.state.routines[0], skippedDates: [monday.recurrenceDate] };
+  assert.deepEqual(U.expanded(skippedCandidate).occurrences.map(item => item.date), ['2026-01-12']);
+  const collision = [{ id: 'one-off', title: 'Appointment', fixed: true, start: monday.start, end: monday.end }];
+  assert.deepEqual(U.conflictReport(collision, [skippedCandidate]).occurrences.map(item => item.date), ['2026-01-12']);
+  assert.throws(() => U.conflictReport(collision, [saved.state.routines[0]]), /overlaps a fixed plan/);
+  assert.equal(storage.raw(U.KEY), beforeCancel);
+
+  const confirmedSkip = store.save(U.replaceRoutine(saved.state, skippedCandidate), saved.token);
+  assert.deepEqual(confirmedSkip.state.routines[0].rule, original.rule);
+  assert.deepEqual(U.calendarEvents(confirmedSkip.state.routines).map(item => item.recurrenceDate), ['2026-01-12']);
+  const restored = { ...confirmedSkip.state.routines[0], skippedDates: [] };
+  const confirmedRestore = store.save(U.replaceRoutine(confirmedSkip.state, restored), confirmedSkip.token);
+  assert.deepEqual(U.calendarEvents(confirmedRestore.state.routines).map(item => item.recurrenceDate), ['2026-01-05', '2026-01-12']);
+});
+
+test('legacy version-1 routine without skippedDates loads safely without rewriting stored data', () => {
+  const storage = memory(), legacy = routine();
+  delete legacy.skippedDates;
+  const token = JSON.stringify({ version: 1, revision: 1, routines: [legacy] });
+  storage.setItem(U.KEY, token);
+  const loaded = U.createStore(storage).load();
+  assert.deepEqual(loaded.state.routines[0].skippedDates, []);
+  assert.equal(storage.raw(U.KEY), token);
+  assert.equal(U.calendarEvents(loaded.state.routines).length, 6);
+});
+
+test('skipping a DST-gap date omits its unresolved prompt; restore returns the prompt and conflict', () => {
+  const gapRule = rule({ id: 'spring-routine', startDate: '2026-03-08', endDate: '2026-03-08', weekdays: [0], localStartTime: '02:30' });
+  const gap = routine({ rule: gapRule });
+  assert.equal(U.expanded(gap).unresolved[0].reason, 'gap');
+  const skipped = { ...gap, skippedDates: ['2026-03-08'] };
+  assert.deepEqual(U.expanded(skipped).unresolved, []);
+  assert.deepEqual(U.conflictReport([], [skipped]).unresolved, []);
+  const restored = { ...skipped, skippedDates: [] };
+  assert.equal(U.expanded(restored).unresolved[0].reason, 'gap');
+});
+
+test('invalid skipped dates and stale-tab exception writes preserve the last saved routines', () => {
+  const storage = memory(), first = U.createStore(storage), otherTab = U.createStore(storage);
+  const initial = first.load(), stale = otherTab.load();
+  const saved = first.save(U.replaceRoutine(initial.state, routine()), initial.token);
+  const before = storage.raw(U.KEY);
+  assert.throws(() => U.validateState({ ...saved.state, routines: [{ ...saved.state.routines[0], skippedDates: ['2026-01-06'] }] }), /selected routine weekday/);
+  assert.equal(storage.raw(U.KEY), before);
+  const staleCandidate = { ...stale.state, revision: 2, routines: [routine({ rule: rule({ id: 'other' }), skippedDates: ['2026-01-05'] })] };
+  assert.throws(() => otherTab.save(staleCandidate, stale.token), /changed in another tab/);
+  assert.equal(storage.raw(U.KEY), before);
+});
+
+test('confirmed DST choice is an immutable snapshot while the browser lock is pending', async () => {
+  const base = path.resolve(__dirname, '../../apps/web');
+  const app = fs.readFileSync(path.join(base, 'app.js'), 'utf8');
+  assert.match(app, /const snapshotRoutineConfirmation = preview => \(\{ \.\.\.preview, candidate: RU\.snapshotRoutine\(preview\.candidate\) \}\)/);
+  const gapRule = rule({ id: 'spring-routine', startDate: '2026-03-08', endDate: '2026-03-08', weekdays: [0], localStartTime: '02:30' });
+  const options = U.expanded(routine({ rule: gapRule })).unresolved[0].options;
+  const liveCandidate = routine({ rule: gapRule, choices: [{ date: gapRule.startDate, instant: options[0].instant }] });
+  const captured = U.snapshotRoutine(liveCandidate);
+  let release;
+  const lock = new Promise(resolve => { release = resolve; });
+  const pendingSave = lock.then(() => captured.choices[0].instant);
+  liveCandidate.choices[0].instant = options[1].instant;
+  release();
+  assert.equal(await pendingSave, options[0].instant);
+  assert.notEqual(captured, liveCandidate);
+  assert.match(app, /pending = snapshotRoutineConfirmation\(routinePreview\)/);
+  assert.ok(app.indexOf('pending = snapshotRoutineConfirmation(routinePreview)') < app.indexOf('navigator.locks.request(RU.KEY'));
+  assert.match(app, /#routine-preview-list input, #routine-preview-list select, #routine-preview-list button, #routine-preview button/);
+});
+
 test('DST gaps and folds stay unresolved until the preview has an explicit saved choice', () => {
   const gapRule = rule({ startDate: '2026-03-08', endDate: '2026-03-08', weekdays: [0], localStartTime: '02:30' });
   const gap = routine({ rule: gapRule });
@@ -105,6 +181,10 @@ test('calendar screen wires routine editor and generated agenda entries to confi
   assert.match(app, /routineGenerated/);
   assert.match(app, /routineItems/);
   assert.match(app, /generated: RU\.previewOccurrences\(candidate\)/);
+  assert.match(app, /previewRoutineDateOperation\('skip-date'/);
+  assert.match(app, /previewRoutineDateOperation\('restore-date'/);
+  assert.match(app, /Only this scheduled local date will be skipped/);
+  assert.match(app, /After: this date is omitted from the generated calendar/);
   assert.match(html, /Confirm and save routine on this device/);
   assert.match(app, /routineStale = true/);
   assert.match(app, /navigator\.locks\.request\(RU\.KEY/);
