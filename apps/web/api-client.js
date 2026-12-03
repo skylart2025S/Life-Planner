@@ -1,0 +1,341 @@
+'use strict';
+
+/**
+ * Small, provider-independent transport for the authenticated planning API.
+ * The caller owns sign-in and supplies a callback invoked on each request to
+ * obtain the current access token. This module never stores the token.
+ *
+ * @typedef {{plans: Array<{plan_id: string, revision: number}>, next_after: string|null}} PlanPage
+ * @typedef {{plan_id: string, revision: number, items: Array<object>}} Plan
+ * @typedef {{plan_id: string, proposal_id: string, base_revision: number, changes: Array<object>, explanation: string}} Proposal
+ * @typedef {{plan_id: string, proposal_id: string, applied_revision: number}} ApplyResult
+ * @typedef {{type: 'clarification', question: string}|{type: 'unsupported', reason: string}|({type: 'proposal'} & Proposal)} ChatIntentResult
+ */
+
+const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
+const MAX_CONFIGURED_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_REQUEST_BYTES = 65_536;
+const SAFE_ERROR_CODES = new Set([
+  'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict',
+  'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
+  'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
+]);
+const SAFE_ERROR_MESSAGES = new Map([
+  ['invalid_request', 'The request could not be completed. Check the supplied details.'],
+  ['invalid_token', 'Your session is no longer valid. Sign in again.'],
+  ['not_found', 'That saved plan or preview could not be found.'],
+  ['plan_exists', 'A plan with that identifier already exists.'],
+  ['plan_conflict', 'The plan changed or conflicts with this request. Reload it and try again.'],
+  ['temporarily_unavailable', 'The service is temporarily unavailable.'],
+  ['ai_unavailable', 'AI planning is temporarily unavailable.'],
+  ['intent_unavailable', 'AI planning is temporarily unavailable.'],
+  ['ai_request_limit', 'The AI request limit has been reached.'],
+  ['request_too_large', 'The request is too large.'],
+  ['request_timeout', 'The request took too long. Please try again.'],
+  ['unsupported_media_type', 'The request format is not supported.'],
+  ['internal_error', 'The service could not complete this request.'],
+]);
+const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+class ApiClientError extends Error {
+  constructor(message, { kind = 'response', status = null, code = null, requestId = null } = {}) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.kind = kind;
+    this.status = status;
+    this.code = code;
+    this.requestId = requestId;
+  }
+}
+
+function safeIdentifier(value, name) {
+  if (typeof value !== 'string' || !ID_RE.test(value)) {
+    throw new ApiClientError(`A valid ${name} is required.`, { kind: 'request' });
+  }
+  return encodeURIComponent(value);
+}
+
+function isJsonContentType(value) {
+  return /^application\/(?:json|[a-z0-9.+-]+\+json)(?:\s*;|$)/i.test(value || '');
+}
+
+function serverError(response, payload) {
+  const detail = payload && typeof payload === 'object' && payload.error && typeof payload.error === 'object'
+    ? payload.error : null;
+  const code = detail && typeof detail.code === 'string' && SAFE_ERROR_CODES.has(detail.code)
+    ? detail.code : null;
+  const requestId = detail && typeof detail.request_id === 'string'
+      && /^[A-Za-z0-9_-]{1,128}$/.test(detail.request_id)
+    ? detail.request_id : null;
+  return new ApiClientError(
+    (code && SAFE_ERROR_MESSAGES.get(code)) || 'The request could not be completed. Please try again.',
+    { kind: 'http', status: response.status, code, requestId },
+  );
+}
+
+function validateMaxBytes(value) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_CONFIGURED_RESPONSE_BYTES) {
+    throw new TypeError(`maxResponseBytes must be an integer from 1 to ${MAX_CONFIGURED_RESPONSE_BYTES}`);
+  }
+  return value;
+}
+
+async function readBoundedText(response, maxBytes) {
+  const length = response.headers && response.headers.get('content-length');
+  if (length && /^\d+$/.test(length) && Number(length) > maxBytes) {
+    throw new ApiClientError('The service returned a response that is too large.', { kind: 'response', status: response.status });
+  }
+
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ApiClientError('The service returned a response that is too large.', { kind: 'response', status: response.status });
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock?.();
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      throw new ApiClientError('The service returned invalid text.', { kind: 'response', status: response.status });
+    }
+  }
+
+  // The API never returns an empty body. Do not call response.text() here:
+  // it buffers an unbounded response before a caller can check its size.
+  throw new ApiClientError('The service returned an unreadable response.', { kind: 'response', status: response.status });
+}
+
+function responseFailure() {
+  throw new ApiClientError('The service returned an unexpected response.', { kind: 'response' });
+}
+function hasKeys(value, required, optional = []) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) responseFailure();
+  const allowed = new Set([...required, ...optional]);
+  if (required.some(key => !Object.hasOwn(value, key)) || Object.keys(value).some(key => !allowed.has(key))) responseFailure();
+}
+function validId(value) { return typeof value === 'string' && ID_RE.test(value); }
+function validTime(value) {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,6})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(value);
+  if (!match) return false;
+  const [, year, month, day, hour, minute, second] = match.map(Number);
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return year >= 2000 && year <= 2100 && month >= 1 && month <= 12 && day >= 1 && day <= daysInMonth
+    && hour <= 23 && minute <= 59 && second <= 59 && Number.isFinite(Date.parse(value));
+}
+function validateItem(value) {
+  hasKeys(value, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed']);
+  if (!validId(value.id) || typeof value.title !== 'string' || value.title.length < 1 || value.title.length > 200
+      || typeof value.kind !== 'string' || value.kind.length < 1 || value.kind.length > 32
+      || !validTime(value.start) || !validTime(value.end) || Date.parse(value.end) <= Date.parse(value.start)
+      || !(value.linked_to === null || validId(value.linked_to)) || typeof value.fixed !== 'boolean') responseFailure();
+}
+function validatePlan(value) {
+  hasKeys(value, ['plan_id', 'revision', 'items']);
+  if (!validId(value.plan_id) || !Number.isSafeInteger(value.revision) || value.revision < 0
+      || !Array.isArray(value.items) || value.items.length > 500) responseFailure();
+  value.items.forEach(validateItem);
+}
+function validateProposal(value) {
+  hasKeys(value, ['plan_id', 'proposal_id', 'base_revision', 'changes', 'explanation']);
+  if (!validId(value.plan_id) || !validId(value.proposal_id)
+      || !Number.isSafeInteger(value.base_revision) || value.base_revision < 0
+      || !Array.isArray(value.changes) || value.changes.length > 500
+      || typeof value.explanation !== 'string' || value.explanation.length > 1000) responseFailure();
+  for (const change of value.changes) {
+    hasKeys(change, ['before', 'after']);
+    validateItem(change.before); validateItem(change.after);
+  }
+}
+function validateResult(kind, value) {
+  switch (kind) {
+    case 'page':
+      hasKeys(value, ['plans', 'next_after']);
+      if (!Array.isArray(value.plans) || value.plans.length > 100
+          || !(value.next_after === null || validId(value.next_after))) responseFailure();
+      for (const plan of value.plans) {
+        hasKeys(plan, ['plan_id', 'revision']);
+        if (!validId(plan.plan_id) || !Number.isSafeInteger(plan.revision) || plan.revision < 0) responseFailure();
+      }
+      break;
+    case 'plan': validatePlan(value); break;
+    case 'proposal': validateProposal(value); break;
+    case 'apply':
+      hasKeys(value, ['plan_id', 'proposal_id', 'applied_revision']);
+      if (!validId(value.plan_id) || !validId(value.proposal_id)
+          || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 0) responseFailure();
+      break;
+    case 'chat':
+      if (value && value.type === 'clarification') {
+        hasKeys(value, ['type', 'question']);
+        if (typeof value.question !== 'string' || value.question.length < 1 || value.question.length > 500) responseFailure();
+      } else if (value && value.type === 'unsupported') {
+        hasKeys(value, ['type', 'reason']);
+        if (typeof value.reason !== 'string' || value.reason.length < 1 || value.reason.length > 500) responseFailure();
+      } else if (value && value.type === 'proposal') {
+        hasKeys(value, ['type', 'plan_id', 'proposal_id', 'base_revision', 'changes', 'explanation']);
+        const { type: _type, ...proposal } = value;
+        validateProposal(proposal);
+        if (proposal.explanation.length < 1) responseFailure();
+      } else responseFailure();
+      break;
+    default: responseFailure();
+  }
+  return value;
+}
+
+/**
+ * @param {{getAccessToken: () => (string|null|undefined)|Promise<string|null|undefined>, fetchImpl?: typeof fetch, baseUrl?: string, maxResponseBytes?: number}} options
+ */
+function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl = '/', maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES } = {}) {
+  if (typeof getAccessToken !== 'function') throw new TypeError('getAccessToken callback is required');
+  if (typeof fetchImpl !== 'function') throw new TypeError('fetch implementation is required');
+  if (typeof baseUrl !== 'string' || (baseUrl !== '' && (!baseUrl.startsWith('/') || baseUrl.startsWith('//')
+      || /[\\\u0000-\u001f\u007f?#]/.test(baseUrl)))) {
+    throw new TypeError('baseUrl must be a same-origin path such as / or /api');
+  }
+  // WHATWG URL parsing normalizes backslashes in special URLs. Guard origin
+  // after parsing as defense in depth in addition to rejecting them above.
+  try {
+    const origin = globalThis.location?.origin || 'https://life-planner.invalid';
+    if (new URL(baseUrl || '/', origin).origin !== origin) {
+      throw new TypeError('baseUrl must be a same-origin path such as / or /api');
+    }
+  } catch {
+    throw new TypeError('baseUrl must be a same-origin path such as / or /api');
+  }
+  const maxBytes = validateMaxBytes(maxResponseBytes);
+  const base = baseUrl.replace(/\/+$/, '');
+
+  async function request(path, { method = 'GET', query, body, signal, idempotencyKey, expected } = {}) {
+    if (signal?.aborted) {
+      throw new ApiClientError('The request was cancelled.', { kind: 'aborted' });
+    }
+    let token;
+    try { token = await getAccessToken(); }
+    catch { throw new ApiClientError('Could not obtain a valid sign-in session.', { kind: 'auth' }); }
+    if (typeof token !== 'string' || !/^[A-Za-z0-9\-._~+/]+=*$/.test(token) || token.length > 8192) {
+      throw new ApiClientError('Sign in is required to use saved plans.', { kind: 'auth' });
+    }
+
+    let url = `${base === '/' ? '' : base}${path}`;
+    if (query) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(query)) {
+        if (value !== undefined && value !== null) params.set(key, String(value));
+      }
+      const encoded = params.toString();
+      if (encoded) url += `?${encoded}`;
+    }
+    const headers = { Accept: 'application/json', Authorization: `Bearer ${token}` };
+    const init = { method, headers, signal, credentials: 'omit', redirect: 'error', cache: 'no-store' };
+    if (body !== undefined) {
+      let serialized;
+      try { serialized = JSON.stringify(body); }
+      catch { throw new ApiClientError('The request details could not be encoded.', { kind: 'request' }); }
+      if (typeof serialized !== 'string' || new TextEncoder().encode(serialized).byteLength > MAX_REQUEST_BYTES) {
+        throw new ApiClientError('The request is too large.', { kind: 'request' });
+      }
+      headers['Content-Type'] = 'application/json';
+      init.body = serialized;
+    }
+    if (idempotencyKey !== undefined) {
+      if (typeof idempotencyKey !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) {
+        throw new ApiClientError('A valid confirmation key is required.', { kind: 'request' });
+      }
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+
+    let response;
+    try { response = await fetchImpl(url, init); }
+    catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') {
+        throw new ApiClientError('The request was cancelled.', { kind: 'aborted' });
+      }
+      throw new ApiClientError('Could not reach the planning service.', { kind: 'network' });
+    }
+
+    if (!isJsonContentType(response.headers?.get?.('content-type'))) {
+      throw new ApiClientError('The service returned an unexpected response format.', { kind: 'response', status: response.status });
+    }
+    let text;
+    try { text = await readBoundedText(response, maxBytes); }
+    catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError') {
+        throw new ApiClientError('The request was cancelled.', { kind: 'aborted' });
+      }
+      if (error instanceof ApiClientError) throw error;
+      throw new ApiClientError('The service response could not be read.', { kind: 'response', status: response.status });
+    }
+    let payload;
+    try { payload = JSON.parse(text); }
+    catch {
+      throw new ApiClientError('The service returned invalid JSON.', { kind: 'response', status: response.status });
+    }
+    if (!response.ok) throw serverError(response, payload);
+    return validateResult(expected, payload);
+  }
+
+  return Object.freeze({
+    /** @returns {Promise<PlanPage>} */
+    listPlans({ limit = 20, after, signal } = {}) {
+      return request('/v1/plans', { query: { limit, after }, signal, expected: 'page' });
+    },
+    /** @returns {Promise<Plan>} */
+    readPlan(planId, { from, to, signal } = {}) {
+      const id = safeIdentifier(planId, 'plan identifier');
+      return request(`/v1/plans/${id}`, { query: { from, to }, signal, expected: 'plan' });
+    },
+    /** @returns {Promise<Plan>} */
+    createPlan(planId, plan, { signal } = {}) {
+      const id = safeIdentifier(planId, 'plan identifier');
+      return request(`/v1/plans/${id}`, { method: 'POST', body: plan, signal, expected: 'plan' });
+    },
+    /** @returns {Promise<Proposal>} */
+    previewMove(planId, change, { signal } = {}) {
+      const id = safeIdentifier(planId, 'plan identifier');
+      return request(`/v1/plans/${id}/proposals`, { method: 'POST', body: change, signal, expected: 'proposal' });
+    },
+    /** @returns {Promise<ApplyResult>} */
+    applyProposal(planId, proposalId, { confirmed, idempotencyKey, signal } = {}) {
+      if (confirmed !== true) {
+        throw new ApiClientError('Explicit confirmation is required to apply a preview.', { kind: 'consent' });
+      }
+      if (typeof idempotencyKey !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) {
+        throw new ApiClientError('A valid confirmation key is required.', { kind: 'request' });
+      }
+      const plan = safeIdentifier(planId, 'plan identifier');
+      const proposal = safeIdentifier(proposalId, 'preview identifier');
+      return request(`/v1/plans/${plan}/proposals/${proposal}/apply`, {
+        method: 'POST', body: { confirmed: true }, idempotencyKey, signal, expected: 'apply',
+      });
+    },
+    /** @returns {Promise<ChatIntentResult>} */
+    chatIntent(planId, { message, timezone, sharePlanWithAI, signal } = {}) {
+      if (sharePlanWithAI !== true) {
+        throw new ApiClientError('Choose to share this plan with AI before sending.', { kind: 'consent' });
+      }
+      const id = safeIdentifier(planId, 'plan identifier');
+      return request(`/v1/plans/${id}/chat-intents`, {
+        method: 'POST', body: { message, timezone, share_plan_with_ai: true }, signal, expected: 'chat',
+      });
+    },
+  });
+}
+
+if (typeof module !== 'undefined' && module.exports) module.exports = { ApiClientError, createApiClient };
+if (typeof globalThis !== 'undefined') globalThis.LifePlannerApiClient = Object.freeze({ ApiClientError, createApiClient });

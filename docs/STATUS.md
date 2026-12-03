@@ -1,6 +1,10 @@
 # Current status
 
-Updated: 2026-12-02 UTC.
+Updated: 2026-12-03 UTC.
+
+## Current cycle: browser API transport foundation (LP-103B0)
+
+The browser now has a standalone same-origin API client for owned-plan listing/reading/creation, deterministic move previews, confirmed apply, and AI-intent requests. It obtains an ephemeral bearer token through a caller-supplied callback on each request, never stores credentials, rejects cross-origin and URL-normalization tricks, and requires literal consent before an AI request. Request and streamed response bytes are bounded, response schemas are validated, errors are sanitized, redirects/cookies/cache are excluded, and abort is supported. Offline fake-fetch tests cover these contracts. The module is not wired into the sample UI and does not provide an identity provider, CORS/dev proxy, connected login, live model request, or proof of live AI quality. Independent review found and the coordinator fixed a URL-normalization bearer-leak risk plus unbounded body-read paths; the final independent review accepted the exact files. Local full browser suite passed 32/32 when subprocess execution was permitted; CI and merge evidence are pending.
 
 ## Delivered
 
