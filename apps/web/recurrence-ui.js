@@ -1,8 +1,9 @@
 (function (root, factory) {
-  const api = factory(typeof module === 'object' && module.exports ? require('./recurrence-domain.js') : root.RecurrenceDomain);
+  const api = factory(typeof module === 'object' && module.exports ? require('./recurrence-domain.js') : root.RecurrenceDomain,
+    typeof module === 'object' && module.exports ? require('./calendar-domain.js') : root.CalendarDomain);
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.RecurrenceUI = api;
-})(typeof globalThis !== 'undefined' ? globalThis : this, function (Domain) {
+})(typeof globalThis !== 'undefined' ? globalThis : this, function (Domain, Calendar) {
   'use strict';
   const KEY = 'life-planner.routines.v1';
   const MAX_RULES = 100;
@@ -23,7 +24,13 @@
   function validateRoutine(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Saved routine data has unsupported fields. It was not changed.');
     const keys = Object.keys(input).sort().join('|');
-    if (keys !== ['choices', 'paused', 'rule'].sort().join('|') && keys !== ['choices', 'paused', 'rule', 'skippedDates'].sort().join('|')) fail('Saved routine data has unsupported fields. It was not changed.');
+    const allowed = [
+      ['choices', 'paused', 'rule'],
+      ['choices', 'paused', 'rule', 'skippedDates'],
+      ['choices', 'outfit', 'paused', 'rule'],
+      ['choices', 'outfit', 'paused', 'rule', 'skippedDates']
+    ].map(fields => fields.sort().join('|'));
+    if (!allowed.includes(keys)) fail('Saved routine data has unsupported fields. It was not changed.');
     const rule = validateRule(input.rule);
     if (typeof input.paused !== 'boolean') fail('Invalid routine pause setting.');
     if (!Array.isArray(input.choices) || input.choices.length > 366) fail('Invalid daylight-saving choices.');
@@ -37,7 +44,12 @@
     // Version-1 routines created before per-date exceptions did not have this
     // field. Normalize them in memory; storage is only rewritten on confirm.
     const skippedDates = Domain.validateSkippedDates(rule, input.skippedDates === undefined ? [] : input.skippedDates);
-    return { rule, paused: input.paused, choices, skippedDates };
+    const routine = { rule, paused: input.paused, choices, skippedDates };
+    if (Object.hasOwn(input, 'outfit')) {
+      Calendar.validateOutfitLink(input.outfit);
+      routine.outfit = { id: input.outfit.id, name: input.outfit.name, garments: input.outfit.garments.map(garment => ({ id: garment.id, name: garment.name })) };
+    }
+    return routine;
   }
   function snapshotRoutine(input) {
     // Routines are plain serialized data. Clone before validating so code
@@ -99,7 +111,7 @@
       const start = option.instant;
       const end = new Date(Date.parse(start) + rule.durationMinutes * 60000).toISOString();
       return { ...occurrence, status: 'resolved', start, end, offsetMinutes: option.offsetMinutes, selectedChoice: option.instant };
-    });
+    }).map(occurrence => item.outfit ? { ...occurrence, outfit: { id: item.outfit.id, name: item.outfit.name, garments: item.outfit.garments.map(garment => ({ id: garment.id, name: garment.name })) } } : occurrence);
   }
   function expanded(item) {
     const generated = previewOccurrences(item);
@@ -128,7 +140,8 @@
     return conflictReport([], routines).occurrences.map(o => ({
       id: `r-${hash(`${o.ruleId}|${o.date}`)}`, routineId: o.ruleId, routineGenerated: true,
       title: o.title, kind: o.kind, start: o.start, end: o.end, fixed: false,
-      recurrenceDate: o.date, timeZone: o.timeZone
+      recurrenceDate: o.date, timeZone: o.timeZone,
+      ...(o.outfit ? { outfit: { id: o.outfit.id, name: o.outfit.name, garments: o.outfit.garments.map(g => ({ id: g.id, name: g.name })) } } : {})
     }));
   }
   function hash(value) {

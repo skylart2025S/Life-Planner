@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const U = require('../../apps/web/recurrence-ui.js');
+const D = require('../../apps/web/calendar-domain.js');
 
 function memory() {
   const values = new Map();
@@ -17,6 +18,15 @@ function rule(changes = {}) {
   return { id: 'gym-mwf', title: 'Gym', kind: 'workout', timeZone: 'America/New_York', startDate: '2026-01-05', endDate: '2026-01-16', localStartTime: '08:30', durationMinutes: 60, weekdays: [1, 3, 5], ...changes };
 }
 function routine(changes = {}) { return { rule: rule(), paused: false, choices: [], ...changes }; }
+function outfitSnapshot() { return { id: 'workout-set', name: 'Gym set', garments: [{ id: 'tee', name: 'Blue tee' }, { id: 'shorts', name: 'Black shorts' }, { id: 'shoes', name: 'Running shoes' }] }; }
+function wardrobe(changes = {}) {
+  const garments = [
+    { id: 'tee', name: 'Blue tee', category: 'top', color: 'blue', occasion: 'workout', available: true },
+    { id: 'shorts', name: 'Black shorts', category: 'bottom', color: 'black', occasion: 'workout', available: true },
+    { id: 'shoes', name: 'Running shoes', category: 'shoes', color: 'white', occasion: 'workout', available: true }
+  ];
+  return { version: 1, revision: 1, garments: changes.garments || garments, outfits: changes.outfits || [{ id: 'workout-set', name: 'Gym set', items: { top: 'tee', bottom: 'shorts', shoes: 'shoes' } }] };
+}
 
 test('weekly routines persist, refresh with stable calendar agenda entries, and pause or delete without touching one-off plans', () => {
   const storage = memory(), store = U.createStore(storage);
@@ -61,6 +71,80 @@ test('legacy version-1 routine without skippedDates loads safely without rewriti
   assert.deepEqual(loaded.state.routines[0].skippedDates, []);
   assert.equal(storage.raw(U.KEY), token);
   assert.equal(U.calendarEvents(loaded.state.routines).length, 6);
+});
+
+test('routine outfit links validate, persist as snapshots, and copy onto every generated event', () => {
+  const storage = memory(), store = U.createStore(storage), initial = store.load();
+  const base = store.save(U.replaceRoutine(initial.state, routine()), initial.token);
+  const source = outfitSnapshot(), candidate = { ...base.state.routines[0], outfit: source };
+  const beforePreview = storage.raw(U.KEY);
+  const previewEvents = U.calendarEvents([candidate]);
+  assert.equal(previewEvents[0].outfit.name, 'Gym set');
+  assert.equal(storage.raw(U.KEY), beforePreview, 'preview/cancel has no device write');
+  const saved = store.save(U.replaceRoutine(base.state, candidate), base.token);
+  source.garments[0].name = 'mutated after save';
+  assert.equal(saved.state.routines[0].outfit.garments[0].name, 'Blue tee');
+  const generated = U.calendarEvents(saved.state.routines);
+  assert.equal(generated.length, 6);
+  assert.ok(generated.every(item => JSON.stringify(item.outfit) === JSON.stringify(saved.state.routines[0].outfit)));
+  assert.equal(D.outfitStatus(generated[0], wardrobe()).status, 'available');
+  const changedWardrobe = wardrobe({ garments: wardrobe().garments.map(item => item.id === 'tee' ? { ...item, name: 'Updated tee' } : item) });
+  assert.equal(D.outfitStatus(generated[0], changedWardrobe).status, 'changed');
+  const unavailableWardrobe = wardrobe({ garments: wardrobe().garments.filter(item => item.id !== 'tee') });
+  assert.equal(D.outfitStatus(generated[0], unavailableWardrobe).status, 'unavailable');
+  assert.deepEqual(D.linkedOutfit('workout-set', wardrobe()), outfitSnapshot());
+  const remove = { ...saved.state.routines[0] }; delete remove.outfit;
+  const beforeRemovalPreview = storage.raw(U.KEY);
+  assert.equal(storage.raw(U.KEY), beforeRemovalPreview, 'removal preview has no device write');
+  const removed = store.save(U.replaceRoutine(saved.state, remove), saved.token);
+  assert.equal(removed.state.routines[0].outfit, undefined);
+});
+
+test('legacy routine without outfit loads without rewriting and an invalid outfit snapshot never overwrites it', () => {
+  const storage = memory(), legacy = routine();
+  delete legacy.skippedDates;
+  const token = JSON.stringify({ version: 1, revision: 4, routines: [legacy] });
+  storage.setItem(U.KEY, token);
+  const loaded = U.createStore(storage).load();
+  assert.equal(loaded.state.routines[0].outfit, undefined);
+  assert.equal(storage.raw(U.KEY), token);
+  assert.throws(() => U.validateState({ ...loaded.state, revision: 5, routines: [{ ...loaded.state.routines[0], outfit: { ...outfitSnapshot(), garments: [{ id: 'tee', name: 'Blue tee' }] } }] }), /linked outfit must record its selected garments/);
+  assert.equal(storage.raw(U.KEY), token);
+  const confirmed = U.createStore(storage).save(U.replaceRoutine(loaded.state, routine()), loaded.token);
+  assert.equal(storage.raw(U.KEY), JSON.stringify(confirmed.state));
+  assert.equal(confirmed.state.routines[0].outfit, undefined);
+});
+
+test('stale and unavailable storage reject outfit changes without replacing the saved routine', () => {
+  const storage = memory(), first = U.createStore(storage), second = U.createStore(storage);
+  const firstRead = first.load(), staleRead = second.load();
+  const original = first.save(U.replaceRoutine(firstRead.state, routine()), firstRead.token);
+  const preserved = storage.raw(U.KEY);
+  assert.throws(() => second.save(U.replaceRoutine(staleRead.state, routine({ outfit: outfitSnapshot() })), staleRead.token), /changed in another tab/);
+  assert.equal(storage.raw(U.KEY), preserved);
+  const quotaStore = U.createStore({ getItem: storage.getItem, setItem() { throw new Error('quota'); } });
+  assert.throws(() => quotaStore.save(U.replaceRoutine(original.state, routine({ outfit: outfitSnapshot() })), original.token), /may be full/);
+  assert.equal(storage.raw(U.KEY), preserved);
+});
+
+test('routine outfit linking only uses current saved outfits and UI previews attach, replace, remove, and confirm device-only snapshots', () => {
+  const base = path.resolve(__dirname, '../../apps/web');
+  const html = fs.readFileSync(path.join(base, 'index.html'), 'utf8');
+  const app = fs.readFileSync(path.join(base, 'app.js'), 'utf8');
+  const ui = fs.readFileSync(path.join(base, 'recurrence-ui.js'), 'utf8');
+  assert.match(html, /id="routine-outfit"/);
+  assert.match(html, /id="routine-outfit-help"/);
+  assert.match(app, /D\.linkedOutfit\(outfit\.id, wardrobeState\)/);
+  assert.match(app, /KEEP_EXISTING_SNAPSHOT \? previous\?\.outfit/);
+  assert.match(app, /Attach outfit/);
+  assert.match(app, /Replace outfit/);
+  assert.match(app, /Remove outfit link/);
+  assert.match(app, /This exact outfit and garment snapshot will be saved only after you confirm; cancel leaves the routine unchanged/);
+  assert.match(app, /D\.outfitStatus\(item, wardrobeState\)/);
+  assert.match(app, /D\.outfitStatus\(pending\.candidate, latest\.state\)/);
+  assert.match(app, /navigator\.locks\.request\(W\.KEY/);
+  assert.match(ui, /Calendar\.validateOutfitLink\(input\.outfit\)/);
+  assert.match(ui, /\.\.\.\(o\.outfit \?/);
 });
 
 test('skipping a DST-gap date omits its unresolved prompt; restore returns the prompt and conflict', () => {

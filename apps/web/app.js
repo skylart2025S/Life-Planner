@@ -16,7 +16,7 @@
   };
   let state = null, token, store, stale = false, busy = false, editing = null, review = null;
   let routineState = null, routineToken, routineStore, routineStale = false, routineEditing = null, routinePreview = null, routineItems = [];
-  let wardrobeState = null, wardrobeError = 'Wardrobe has not been loaded.';
+  let wardrobeState = null, wardrobeToken, wardrobeError = 'Wardrobe has not been loaded.';
   const today = new Date(); today.setHours(12, 0, 0, 0);
   let selected = bounded(today), month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12);
   function bounded(date) { return new Date(Math.max(new Date(2000, 0, 1, 12).getTime(), Math.min(new Date(2100, 11, 31, 12).getTime(), date.getTime()))); }
@@ -107,7 +107,8 @@
         const linked = el('div', undefined, `event-outfit ${outfit.status}`);
         linked.append(el('strong', `Outfit: ${outfit.link.name}`), el('span', outfit.link.garments.map(garment => garment.name).join(' · ')));
         if (outfit.status === 'unavailable') linked.append(el('span', 'Unavailable in the saved wardrobe. These recorded details remain with this plan.', 'outfit-unavailable'));
-        else if (outfit.status === 'changed') linked.append(el('span', 'The saved outfit has changed. This plan keeps the outfit and garment details recorded when it was linked.', 'outfit-changed'));
+        else if (outfit.status === 'changed') linked.append(el('span', 'Changed in the saved wardrobe. This plan keeps the outfit and garment details recorded when it was linked.', 'outfit-changed'));
+        else linked.append(el('span', 'Available in the saved wardrobe.'));
         details.append(linked);
       }
       const actions = el('div', undefined, 'event-actions');
@@ -151,6 +152,14 @@
       const expanded = RU.expanded(item);
       details.append(el('h3', rule.title), el('p', `${weekdayNamesFor(rule.weekdays)} · ${rule.localStartTime} · ${rule.timeZone}`));
       details.append(el('p', `${rule.startDate} through ${rule.endDate} · ${item.paused ? 'Paused' : 'Repeats weekly on this device'}`));
+      if (item.outfit) {
+        const outfit = D.outfitStatus(item, wardrobeState), linked = el('div', undefined, `event-outfit ${outfit.status}`);
+        linked.append(el('strong', `Outfit: ${outfit.link.name}`), el('span', outfit.link.garments.map(garment => garment.name).join(' · ')));
+        if (outfit.status === 'unavailable') linked.append(el('span', 'Unavailable in the saved wardrobe. This routine and its generated dates keep the recorded outfit details.', 'outfit-unavailable'));
+        else if (outfit.status === 'changed') linked.append(el('span', 'Changed in the saved wardrobe. This routine keeps the recorded outfit details.', 'outfit-changed'));
+        else linked.append(el('span', 'Available in the saved wardrobe.'));
+        details.append(linked);
+      }
       if (expanded.unresolved.length) details.append(el('span', `${expanded.unresolved.length} occurrence${expanded.unresolved.length === 1 ? '' : 's'} need a daylight-saving choice before overlapping plans can change.`, 'outfit-unavailable'));
       if (item.skippedDates.length) {
         const skipped = el('div', undefined, 'event-actions'); skipped.append(el('span', `Skipped dates: ${item.skippedDates.join(', ')}`));
@@ -174,6 +183,7 @@
     $('routine-zone').value = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
     $('routine-start-date').value = key(selected); const end = new Date(selected); end.setDate(end.getDate() + 27); if (end.getFullYear() > 2100) end.setFullYear(2100, 11, 31); $('routine-end-date').value = key(end);
     $('routine-time').value = '09:00'; $('routine-duration').value = '60';
+    renderRoutineOutfitOptions(null);
     $('routine-preview').hidden = true; $('routine-cancel-edit').hidden = true; $('routine-preview-button').textContent = 'Preview routine'; controls();
   }
   function editRoutine(id) {
@@ -183,9 +193,31 @@
     $('routine-id').value = id; $('routine-name').value = rule.title; $('routine-kind').value = rule.kind;
     $('routine-zone').value = rule.timeZone; $('routine-start-date').value = rule.startDate; $('routine-end-date').value = rule.endDate;
     $('routine-time').value = rule.localStartTime; $('routine-duration').value = String(rule.durationMinutes); $('routine-paused').checked = item.paused;
+    renderRoutineOutfitOptions(item);
     document.querySelectorAll('[name="routine-weekday"]').forEach(box => { box.checked = rule.weekdays.includes(Number(box.value)); });
     $('routine-cancel-edit').hidden = false; $('routine-preview-button').textContent = 'Preview routine changes'; $('routine-preview').hidden = true;
     $('routine-name').focus(); controls();
+  }
+  function renderRoutineOutfitOptions(original) {
+    const select = $('routine-outfit'); select.replaceChildren();
+    const none = el('option', wardrobeState?.outfits.length ? 'No linked outfit' : 'No saved outfits on this device'); none.value = ''; select.append(none);
+    if (wardrobeState) for (const outfit of wardrobeState.outfits) {
+      const link = D.linkedOutfit(outfit.id, wardrobeState);
+      const option = el('option', `${link.name} · ${link.garments.map(garment => garment.name).join(' / ')}`); option.value = outfit.id; select.append(option);
+    }
+    const current = original?.outfit;
+    const currentStatus = current ? D.outfitStatus(original, wardrobeState).status : 'none';
+    if (current && currentStatus !== 'available') {
+      const option = el('option', `Keep recorded outfit: ${current.name} (${currentStatus === 'changed' ? 'saved outfit changed' : 'outfit unavailable'})`);
+      option.value = KEEP_EXISTING_SNAPSHOT; select.append(option); select.value = KEEP_EXISTING_SNAPSHOT;
+    } else if (current) select.value = current.id;
+    $('routine-outfit-help').textContent = wardrobeError
+      ? 'The saved wardrobe cannot be read. Existing outfit details stay attached; new links are disabled.'
+      : currentStatus === 'changed'
+        ? 'The saved outfit has changed. This routine keeps the recorded details unless you choose a current outfit or remove the link.'
+        : currentStatus === 'unavailable'
+          ? 'This outfit is no longer available. Its recorded details stay attached unless you choose a current outfit or remove the link.'
+          : 'Optional. Only currently saved outfits can be linked. The routine stores a snapshot in this browser only.';
   }
   function routineFromForm() {
     const previous = routineState.routines.find(item => item.rule.id === routineEditing);
@@ -197,7 +229,22 @@
     });
     const weekdays = RU.validateRule(rule).weekdays;
     const skippedDates = (previous?.skippedDates || []).filter(date => date >= rule.startDate && date <= rule.endDate && weekdays.includes(new Date(`${date}T00:00:00Z`).getUTCDay()));
-    return { rule, paused: $('routine-paused').checked, choices: (previous?.choices || []).filter(choice => choice.date >= rule.startDate && choice.date <= rule.endDate), skippedDates };
+    const choice = $('routine-outfit').value;
+    const outfit = choice === KEEP_EXISTING_SNAPSHOT ? previous?.outfit : choice ? D.linkedOutfit(choice, wardrobeState) : undefined;
+    const routine = { rule, paused: $('routine-paused').checked, choices: (previous?.choices || []).filter(choice => choice.date >= rule.startDate && choice.date <= rule.endDate), skippedDates };
+    if (outfit) routine.outfit = outfit;
+    return routine;
+  }
+  function routineOutfitChange(preview) {
+    const previous = routineState.routines.find(item => item.rule.id === preview.id)?.outfit;
+    const next = preview.candidate.outfit;
+    if (!previous && !next) return 'No outfit is linked to this routine.';
+    const same = previous && next && JSON.stringify(previous) === JSON.stringify(next);
+    const verb = !previous ? 'Attach outfit' : !next ? 'Remove outfit link' : same ? 'Keep linked outfit' : 'Replace outfit';
+    const link = next || previous;
+    const state = next ? D.outfitStatus(preview.candidate, wardrobeState).status : 'none';
+    const suffix = state === 'unavailable' ? ' · unavailable in saved wardrobe' : state === 'changed' ? ' · changed in saved wardrobe' : ' · available in saved wardrobe';
+    return `${verb}: ${link.name} · ${link.garments.map(garment => garment.name).join(' / ')}${suffix}.`;
   }
   function routineOptionLabel(occurrence, option) {
     const instant = instantLabel(option.instant), offset = option.offsetMinutes >= 0 ? `UTC+${(option.offsetMinutes / 60).toString()}` : `UTC${(option.offsetMinutes / 60).toString()}`;
@@ -256,6 +303,7 @@
       }
       preview.unresolved = unresolved;
     }
+    if (preview.operation === 'save') list.append(el('p', `${routineOutfitChange(preview)} This exact outfit and garment snapshot will be saved only after you confirm; cancel leaves the routine unchanged.`));
     try {
       preview.nextState = applyRoutineOperation(routineState, preview);
       const conflict = RU.conflictReport(state.events, preview.nextState.routines);
@@ -309,8 +357,8 @@
     try { pending = snapshotRoutineConfirmation(routinePreview); }
     catch (e) { $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; return; }
     const oldRoutineToken = routineToken, oldCalendarToken = token;
-    busy = true; controls();
-    navigator.locks.request(RU.KEY, () => navigator.locks.request(D.KEY, async () => {
+    const needsWardrobeValidation = pending.operation === 'save' && pending.requiresCurrentWardrobe;
+    const saveWithRoutineLocks = () => navigator.locks.request(RU.KEY, () => navigator.locks.request(D.KEY, async () => {
       const latestCalendar = D.createStore(window.localStorage).load();
       const latestRoutines = RU.createStore(window.localStorage).load();
       if (latestCalendar.token !== oldCalendarToken) { stale = true; throw new Error('Saved plans changed in another tab. Reload your calendar and preview the routine again.'); }
@@ -323,13 +371,22 @@
       routineState = saved.state; routineToken = saved.token; routinePreview = null; busy = false; $('routine-preview').hidden = true;
       $('routine-error').hidden = true; resetRoutineForm(); renderRoutineList(); render();
       message(pending.operation === 'delete' ? 'Weekly routine deleted from this device.' : pending.operation === 'pause' ? 'Weekly routine paused on this device.' : pending.operation === 'resume' ? 'Weekly routine resumed on this device.' : pending.operation === 'skip-date' ? `${pending.date} skipped on this device.` : pending.operation === 'restore-date' ? `${pending.date} restored on this device.` : 'Weekly routine saved on this device.');
-    })).catch(e => { routineError(e.message); $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; }).finally(() => { busy = false; controls(); });
+    }));
+    busy = true; controls();
+    const save = needsWardrobeValidation ? navigator.locks.request(W.KEY, () => {
+      const latest = W.createStore(window.localStorage).read();
+      if (latest.token !== routinePreview.wardrobeToken) throw new Error('Your saved wardrobe changed in another tab. Cancel, refresh the wardrobe, and preview this routine again.');
+      if (D.outfitStatus(pending.candidate, latest.state).status !== 'available') throw new Error('This outfit is no longer valid in the saved wardrobe. Your routine was not changed.');
+      return saveWithRoutineLocks();
+    }) : saveWithRoutineLocks();
+    save.catch(e => { routineError(e.message); $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; }).finally(() => { busy = false; controls(); });
   }
   $('routine-form').addEventListener('submit', event => {
     event.preventDefault(); if (!routineState || routineStale || stale || busy || !navigator.locks) return;
     try {
       const candidate = routineFromForm();
-      routinePreview = { operation: 'save', id: candidate.rule.id, title: candidate.rule.title, rule: candidate.rule, paused: candidate.paused, candidate, generated: RU.previewOccurrences(candidate), unresolved: 0 };
+      const outfitChoice = $('routine-outfit').value;
+      routinePreview = { operation: 'save', id: candidate.rule.id, title: candidate.rule.title, rule: candidate.rule, paused: candidate.paused, candidate, generated: RU.previewOccurrences(candidate), unresolved: 0, wardrobeToken, requiresCurrentWardrobe: !!outfitChoice && outfitChoice !== KEEP_EXISTING_SNAPSHOT };
       $('routine-preview').scrollIntoView({ block: 'nearest' }); renderRoutinePreview();
     } catch (e) { $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; $('routine-preview').hidden = false; }
   });
@@ -442,8 +499,8 @@
   function refreshWardrobe() {
     try {
       const saved = W.createStore(window.localStorage).read();
-      wardrobeState = saved.state; wardrobeError = '';
-    } catch (e) { wardrobeState = null; wardrobeError = e.message; }
+      wardrobeState = saved.state; wardrobeToken = saved.token; wardrobeError = '';
+    } catch (e) { wardrobeState = null; wardrobeToken = undefined; wardrobeError = e.message; }
   }
   function renderOutfitOptions(original) {
     const select = $('plan-outfit'); select.replaceChildren();
@@ -520,7 +577,9 @@
     }
     if (event.key === W.KEY || event.key === null) {
       refreshWardrobe(); renderAgenda();
+      renderRoutineList();
       if (editing) renderOutfitOptions(state?.events.find(item => item.id === editing));
+      if (routineEditing) renderRoutineOutfitOptions(routineState?.routines.find(item => item.rule.id === routineEditing));
       message('Wardrobe updated. Existing calendar links stay attached; unavailable outfits are shown with their recorded details.');
       if (event.key === W.KEY) return;
     }
