@@ -1,6 +1,8 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const D = require('../../apps/web/wardrobe-domain.js');
 const garment = (id, category = 'top', extra = {}) => ({ id, category, name: `My ${id}`, color: 'Cream', occasion: 'any', available: true, ...extra });
 function ready() { return { ...D.empty(), garments: [garment('shirt'), garment('trousers', 'bottom'), garment('dress', 'one-piece'), garment('shoes', 'shoes'), garment('jacket', 'layer')] }; }
@@ -87,4 +89,104 @@ test('storage failures are visible and do not produce successful saves', () => {
   assert.equal(storage.getItem(D.KEY), before);
   storage.removeItem = () => { throw Error('disabled'); };
   assert.throws(() => store.clear(before), /Could not clear/);
+});
+
+function occasionCloset() {
+  return D.validate({ ...D.empty(), garments: [
+    garment('casual-top', 'top', { occasion: 'casual' }),
+    garment('any-top', 'top'),
+    garment('work-bottom', 'bottom', { occasion: 'work' }),
+    garment('casual-bottom', 'bottom', { occasion: 'casual' }),
+    garment('work-dress', 'one-piece', { occasion: 'work' }),
+    garment('casual-shoes', 'shoes', { occasion: 'casual' }),
+    garment('any-shoes', 'shoes'),
+    garment('work-layer', 'layer', { occasion: 'work' }),
+    garment('laundry-top', 'top', { occasion: 'casual', available: false }),
+    garment('workout-only', 'top', { occasion: 'workout' })
+  ] });
+}
+
+test('occasion finder includes only available garments matching the chosen occasion or any', () => {
+  const result = D.suggestOutfits(occasionCloset(), 'casual');
+  assert.ok(result.outfits.length > 0);
+  for (const suggestion of result.outfits) {
+    for (const id of Object.values(suggestion.items)) {
+      const item = occasionCloset().garments.find(g => g.id === id);
+      assert.ok(item.available);
+      assert.ok(item.occasion === 'casual' || item.occasion === 'any');
+    }
+  }
+  assert.equal(result.outfits.some(o => Object.values(o.items).includes('work-bottom')), false);
+  assert.equal(result.outfits.some(o => Object.values(o.items).includes('laundry-top')), false);
+  assert.equal(result.outfits.some(o => Object.values(o.items).includes('workout-only')), false);
+});
+
+test('finder returns complete separates and one-piece options with only an optional layer', () => {
+  const result = D.suggestOutfits(occasionCloset(), 'work');
+  assert.ok(result.outfits.some(o => o.items.top && o.items.bottom && o.items.shoes && !o.items.onePiece));
+  assert.ok(result.outfits.some(o => o.items.onePiece && o.items.shoes && !o.items.top && !o.items.bottom));
+  assert.ok(result.outfits.some(o => !o.items.layer), 'layers stay optional');
+  assert.ok(result.outfits.some(o => o.items.layer), 'some options may use a matching saved layer');
+  for (const suggestion of result.outfits) {
+    assert.ok(Object.keys(suggestion.items).every(slot => ['top', 'bottom', 'onePiece', 'shoes', 'layer'].includes(slot)));
+    assert.ok(suggestion.items.shoes);
+  }
+});
+
+test('reserved one-piece results remain represented when separate combinations fill their quota', () => {
+  const closet = D.validate({ ...D.empty(), garments: [
+    garment('top-a'), garment('top-b'),
+    garment('bottom-a', 'bottom'), garment('bottom-b', 'bottom'),
+    garment('dress', 'one-piece'), garment('shoes', 'shoes')
+  ] });
+  const result = D.suggestOutfits(closet, 'casual');
+  assert.ok(result.outfits.filter(o => o.items.top && o.items.bottom).length >= 3);
+  assert.ok(result.outfits.some(o => o.items.onePiece && o.items.shoes));
+});
+
+test('empty and incomplete closets explain what is missing for the selected occasion', () => {
+  assert.match(D.suggestOutfits(D.empty(), 'casual').reason, /available shoes.*a top.*a bottom/);
+  const noShoes = { ...D.empty(), garments: [garment('top'), garment('bottom', 'bottom'), garment('dress', 'one-piece')] };
+  assert.match(D.suggestOutfits(noShoes, 'casual').reason, /No available shoes/);
+  const missingBottom = { ...D.empty(), garments: [garment('top'), garment('shoes', 'shoes')] };
+  assert.match(D.suggestOutfits(missingBottom, 'casual').reason, /a bottom/);
+  const incompatible = { ...D.empty(), garments: [garment('work-top', 'top', { occasion: 'work' }), garment('work-shoes', 'shoes', { occasion: 'work' })] };
+  assert.match(D.suggestOutfits(incompatible, 'casual').reason, /a top/);
+  assert.throws(() => D.suggestOutfits(occasionCloset(), 'party'), /Choose an occasion/);
+});
+
+test('suggestions are deterministic, capped at six, and do not mutate wardrobe state', () => {
+  const state = occasionCloset(), before = JSON.stringify(state);
+  const first = D.suggestOutfits(state, 'casual'), second = D.suggestOutfits(state, 'casual');
+  assert.deepEqual(first, second);
+  assert.ok(first.outfits.length <= 6);
+  assert.equal(JSON.stringify(state), before);
+  assert.throws(() => D.suggestOutfits(state, 'casual', 100000), /between 1 and 6/);
+  const large = { ...D.empty(), garments: [] };
+  for (let i = 0; i < 40; i++) {
+    large.garments.push(garment(`t-${i}`), garment(`b-${i}`, 'bottom'), garment(`s-${i}`, 'shoes'));
+  }
+  assert.ok(D.suggestOutfits(large, 'casual').outfits.length <= 6);
+});
+
+test('finder previews are read-only; save requires confirmation and cancel does not write', () => {
+  const storage = memory(), store = D.createStore(storage), initial = store.write(null, occasionCloset());
+  const raw = storage.getItem(D.KEY), suggestion = D.suggestOutfits(initial.state, 'casual').outfits[0];
+  const app = fs.readFileSync(path.join(__dirname, '../../apps/web/wardrobe.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '../../apps/web/wardrobe.html'), 'utf8');
+  assert.equal(storage.getItem(D.KEY), raw, 'finding and previewing options does not write');
+  assert.match(app, /action\('Preview this outfit', \(\) => showPreview/);
+  assert.match(app, /confirm-outfit'\)\.addEventListener\('click', \(\) => \{ if \(preview\).*mutate\(s => D\.saveOutfit/);
+  assert.match(app, /cancel-preview'\)\.addEventListener\('click', \(\) => \{ cancelPreview\(\)/);
+  assert.match(html, /Simple rule-based suggestions/);
+  assert.match(html, /id="confirm-outfit"[^>]*>Save this outfit/);
+  assert.match(html, /id="cancel-preview"[^>]*>Keep editing/);
+  // The same immutable candidate is persisted only through the explicit confirmed save path.
+  const saved = store.write(initial.token, D.saveOutfit(initial.state, { ...suggestion, id: 'suggested' }));
+  assert.equal(saved.state.outfits.length, 1);
+  const failedStorage = memory(), failedStore = D.createStore(failedStorage);
+  const base = failedStore.write(null, occasionCloset()), beforeFailedSave = failedStorage.getItem(D.KEY);
+  failedStorage.setItem = () => { throw Error('full'); };
+  assert.throws(() => failedStore.write(base.token, D.saveOutfit(base.state, { ...suggestion, id: 'failed' })), /Could not save/);
+  assert.equal(failedStorage.getItem(D.KEY), beforeFailedSave);
 });

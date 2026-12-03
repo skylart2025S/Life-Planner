@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Wardrobe</title>
-  <link rel="stylesheet" href="wardrobe.css?v=2">
-  <script src="wardrobe-domain.js?v=1" defer></script><script src="wardrobe.js?v=2" defer></script>
+  <link rel="stylesheet" href="wardrobe.css?v=3">
+  <script src="wardrobe-domain.js?v=2" defer></script><script src="wardrobe.js?v=3" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#wardrobe">Skip to wardrobe</a>
@@ -30,7 +30,16 @@
       </section>
       <aside>
         <section class="outfit-builder" aria-labelledby="builder-title">
-          <p class="eyebrow">Put it together</p><h2 id="builder-title">Build an outfit</h2><p class="helper">Choose from your available clothes. Add a top and bottom, or one piece, then shoes.</p>
+          <p class="eyebrow">From your saved wardrobe</p><h2 id="finder-title">Find an outfit</h2>
+          <p class="helper">Simple rule-based suggestions from available clothes you entered. These are not AI recommendations and use no weather or inferred preferences.</p>
+          <form id="finder-form">
+            <label for="finder-occasion">What is the occasion?</label><select id="finder-occasion" required><option value="" selected disabled>Choose an occasion</option><option value="casual">Casual</option><option value="work">Work</option><option value="workout">Workout</option></select>
+            <button id="find-outfits" class="primary" type="submit">Find outfits</button>
+          </form>
+          <div id="suggestion-message" class="helper" role="status" aria-live="polite"></div>
+          <div id="suggestions" class="suggestions" aria-label="Outfit suggestions"></div>
+          <div class="manual-builder">
+          <p class="eyebrow">Or choose each piece</p><h2 id="builder-title">Build an outfit</h2><p class="helper">Choose from your available clothes. Add a top and bottom, or one piece, then shoes.</p>
           <form id="outfit-form">
             <label for="outfit-name">Outfit name</label><input id="outfit-name" maxlength="80" required placeholder="E.g. Friday at work" autocomplete="off">
             <label for="outfit-base">Start with</label><select id="outfit-base"><option value="separates">Top + bottom</option><option value="onePiece">One piece</option></select>
@@ -41,11 +50,12 @@
           </form>
           <section id="outfit-preview" class="preview" hidden aria-labelledby="preview-title"><h3 id="preview-title"></h3><ul id="preview-items"></ul><p class="helper">Review your selections before saving.</p><button id="confirm-outfit" class="primary" type="button">Save this outfit</button><button id="cancel-preview" type="button">Keep editing</button></section>
           <button id="new-outfit" type="button" hidden>Start a new outfit</button>
+          </div>
         </section>
         <section class="saved-outfits" aria-labelledby="saved-title"><div class="section-heading"><h2 id="saved-title">Saved outfits <span id="outfit-count"></span></h2></div><div id="outfits"></div></section>
       </aside>
     </div>
-    <footer><p>Manual wardrobe · no AI suggestions or calendar connection yet.</p><details><summary>About saving on this device</summary><p>Your clothes and outfits stay in this browser, on this device. They are not linked to an account, backed up or shared with AI. Clearing browser data removes them. Limit: 200 items and 100 outfits.</p><button id="reload" type="button">Reload saved items</button><button id="clear" class="danger" type="button">Clear this wardrobe</button></details></footer>
+    <footer><p>Wardrobe and outfit suggestions stay on this device. Suggestions use simple rules from the occasion and clothing you entered; they are not AI.</p><details><summary>About saving on this device</summary><p>Your clothes and outfits stay in this browser, on this device. They are not linked to an account, backed up or sent to an AI service. Clearing browser data removes them. Limit: 200 items and 100 outfits.</p><button id="reload" type="button">Reload saved items</button><button id="clear" class="danger" type="button">Clear this wardrobe</button></details></footer>
   </main>
   <dialog id="confirmation-dialog" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
     <h2 id="confirmation-title">Confirm change</h2>
