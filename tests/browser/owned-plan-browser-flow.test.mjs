@@ -16,6 +16,10 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
   await page.evaluate(`(() => {
     window.__savedPlanApiCalls = [];
     window.__savedPlanTokenCalls = 0;
+    window.__applyKeys = [];
+    window.__applyAttempts = 0;
+    window.__accountRevision = 8;
+    window.__accountEvent = { id: 'event-one', title: '<img src=x onerror=alert(1)>', kind: 'personal', start: '2026-12-01T12:00:00Z', end: '2026-12-01T13:00:00Z', linked_to: null, fixed: false };
     Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: { createApiClient: ({ getAccessToken }) => ({
       async listPlans({ limit, after, signal }) {
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -31,7 +35,29 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
         window.__savedPlanTokenCalls += 1;
         if (await getAccessToken() !== 'ephemeral-test-token') throw new Error('test token mismatch');
         window.__savedPlanApiCalls.push({ method: 'readPlan', planId, from, to });
-        return { plan_id: planId, revision: 8, items: [{ id: 'event-one', title: '<img src=x onerror=alert(1)>', kind: 'personal', start: '2026-12-01T12:00:00Z', end: '2026-12-01T13:00:00Z', linked_to: null, fixed: false }] };
+        return { plan_id: planId, revision: window.__accountRevision, items: [{ ...window.__accountEvent }] };
+      },
+      async previewMove(planId, change, { signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanTokenCalls += 1;
+        if (await getAccessToken() !== 'ephemeral-test-token') throw new Error('test token mismatch');
+        window.__savedPlanApiCalls.push({ method: 'previewMove', planId, change });
+        const before = { ...window.__accountEvent };
+        const after = { ...before, start: change.new_start, end: new Date(Date.parse(change.new_start) + 60 * 60 * 1000).toISOString() };
+        return { plan_id: planId, proposal_id: 'proposal-one', base_revision: window.__accountRevision, changes: [{ before, after }], explanation: 'Move the plan to the requested time.' };
+      },
+      async applyProposal(planId, proposalId, options) {
+        if (options.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanTokenCalls += 1;
+        if (await getAccessToken() !== 'ephemeral-test-token') throw new Error('test token mismatch');
+        window.__savedPlanApiCalls.push({ method: 'applyProposal', planId, proposalId, confirmed: options.confirmed });
+        window.__applyKeys.push(options.idempotencyKey);
+        window.__applyAttempts += 1;
+        if (window.__applyAttempts === 1) throw Object.assign(new Error('lost response after possible commit'), { kind: 'network' });
+        const preview = window.__savedPlanApiCalls.filter(call => call.method === 'previewMove').at(-1).change;
+        window.__accountEvent = { ...window.__accountEvent, start: preview.new_start, end: new Date(Date.parse(preview.new_start) + 60 * 60 * 1000).toISOString() };
+        window.__accountRevision += 1;
+        return { plan_id: planId, proposal_id: proposalId, applied_revision: window.__accountRevision };
       }
     }) } });
     window.LifePlannerSessionProvider = { getAccessToken: async () => 'ephemeral-test-token', apiBaseUrl: '/' };
@@ -68,6 +94,55 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
   assert.equal(rendered.tokenCalls, 3, 'the sign-in token callback is called per request and is not persisted');
   assert.equal(rendered.deviceRecords, before, 'opening account plans never imports or mutates device records');
   assert.match(await page.evaluate('document.querySelector("#owned-plan-detail").textContent'), /personal/);
+
+  await page.fill('owned-plan-move-time-event-one', '2026-03-07T12:00');
+  await page.clickButton('Preview this move');
+  const previewOutcome = await page.waitFor(`(() => {
+    const text = document.querySelector('#owned-plan-detail').textContent;
+    if (text.includes('Review this account-plan change')) return 'preview';
+    const status = document.querySelector('#owned-plans-status');
+    return status.getAttribute('role') === 'alert' ? status.textContent : false;
+  })()`, 'server-backed move preview or actionable error');
+  assert.equal(previewOutcome, 'preview');
+  const previewState = await page.evaluate(`(() => ({
+    text: document.querySelector('#owned-plan-detail').textContent,
+    applyCalls: window.__savedPlanApiCalls.filter(call => call.method === 'applyProposal').length,
+    preview: window.__savedPlanApiCalls.filter(call => call.method === 'previewMove').at(-1),
+    deviceRecords: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))
+  }))()`);
+  assert.match(previewState.text, /Before:/);
+  assert.match(previewState.text, /After:/);
+  assert.equal(previewState.applyCalls, 0, 'requesting a preview never applies it');
+  assert.equal(previewState.preview.change.type, 'move_item');
+  assert.equal(previewState.preview.change.item_id, 'event-one');
+  assert.equal(previewState.deviceRecords, before, 'preview never writes the device calendar');
+  await page.clickButton('Cancel preview', 'document.querySelector("#owned-plan-detail")');
+  const afterCancel = await page.evaluate('({ detail: document.querySelector("#owned-plan-detail").textContent, status: document.querySelector("#owned-plans-status").textContent })');
+  assert.equal(afterCancel.detail.includes('Review this account-plan change'), false, JSON.stringify(afterCancel));
+  assert.match(afterCancel.status, /Preview canceled/);
+  assert.equal(await page.evaluate('window.__savedPlanApiCalls.filter(call => call.method === "applyProposal").length'), 0, 'cancel never applies');
+
+  await page.fill('owned-plan-move-time-event-one', '2026-03-07T12:00');
+  await page.clickButton('Preview this move');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Review this account-plan change")', 'second move preview');
+  await page.clickButton('Confirm and save account plan');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Retry confirmation safely")', 'uncertain apply retry guidance');
+  assert.equal(await page.evaluate('window.__applyKeys.length'), 1);
+  await page.clickButton('Retry confirmation safely');
+  await page.waitFor('document.querySelector("#owned-plans-status").textContent.includes("Move saved to your account")', 'account plan reloaded after confirmation');
+  const afterApply = await page.evaluate(`(() => ({
+    keys: window.__applyKeys,
+    eventStart: document.querySelector('#owned-plan-detail').textContent,
+    status: document.querySelector('#owned-plans-status').textContent,
+    calls: window.__savedPlanApiCalls,
+    deviceRecords: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))
+  }))()`);
+  assert.equal(afterApply.keys.length, 2);
+  assert.equal(afterApply.keys[0], afterApply.keys[1], 'an uncertain retry must reuse the same idempotency key');
+  assert.match(afterApply.status, /Move saved to your account and the latest plan was reloaded/);
+  assert.equal(afterApply.calls.filter(call => call.method === 'readPlan').length, 2, 'confirmation reloads the account plan after retry');
+  assert.match(afterApply.eventStart, /Sat, Mar 7, 12:00 PM/);
+  assert.equal(afterApply.deviceRecords, before, 'confirmed account moves never write the device calendar');
 
   await page.evaluate(`(() => {
     Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: { createApiClient: () => { throw new TypeError('baseUrl must be same-origin'); } } });
