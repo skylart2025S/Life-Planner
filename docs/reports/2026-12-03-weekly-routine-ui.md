@@ -43,4 +43,4 @@ This does not complete LP-106: per-date exceptions/skipped occurrences and accou
 
 - Local storage is browser/device scoped, not backed up or synchronized. LP-106 and LP-103B remain incomplete.
 - Weekly rules lack per-date exceptions/skipped occurrences; those are an explicit remaining LP-106 acceptance criterion.
-- Next: publish this reviewed implementation, observe required checks on the exact PR head, merge normally only if review and checks remain valid, then verify merged-main CI.
+- Next: continue LP-106 with per-date exceptions/skipped occurrences and account-backed routine persistence after the connected plan/identity journey is ready. This weekly device-only slice does not close the full recurrence or release gates.
