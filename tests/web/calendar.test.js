@@ -3,9 +3,11 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');
+const fs = require('node:fs');
 const D = require('../../apps/web/calendar-domain.js');
+const W = require('../../apps/web/wardrobe-domain.js');
 const event = (id = 'gym', changes = {}) => ({ id, title: 'Gym', kind: 'workout', start: '2026-11-25T10:00:00.000Z', end: '2026-11-25T11:00:00.000Z', fixed: false, ...changes });
-function create(state = D.empty(), e = event()) { return D.apply(state, D.propose(state, { type: 'create', event: e })); }
+function create(state = D.empty(), e = event(), wardrobe) { return D.apply(state, D.propose(state, { type: 'create', event: e }, wardrobe), wardrobe); }
 function memory() {
   const values = new Map();
   return { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, v), removeItem: k => values.delete(k) };
@@ -79,7 +81,7 @@ test('requires existing IDs for changes and rejects duplicate IDs or unknown ope
 });
 test('strictly validates dates, event fields, state shapes and bounded revisions', () => {
   for (const changes of [{ title: '' }, { title: ' x ' }, { title: '\u0000' }, { title: 'x'.repeat(201) }, { id: 'a/b' }, { kind: 'unknown' }, { fixed: 'false' }, { extra: true }, { start: '2026-11-25T10:00:00Z' }, { start: '2026-02-30T10:00:00.000Z' }, { start: '1999-11-25T10:00:00.000Z' }, { end: '2101-01-01T00:00:00.000Z' }, { end: event().start }, { end: '2026-11-25T09:00:00.000Z' }]) assert.throws(() => create(D.empty(), event('gym', changes)));
-  for (const state of [null, [], {}, { ...D.empty(), version: 2 }, { ...D.empty(), revision: -1 }, { ...D.empty(), revision: 1.5 }, { ...D.empty(), revision: Number.MAX_SAFE_INTEGER + 1 }, { ...D.empty(), surprise: true }, { ...D.empty(), events: [event(), event()] }]) assert.throws(() => D.validate(state));
+  for (const state of [null, [], {}, { ...D.empty(), version: 3 }, { ...D.empty(), revision: -1 }, { ...D.empty(), revision: 1.5 }, { ...D.empty(), revision: Number.MAX_SAFE_INTEGER + 1 }, { ...D.empty(), surprise: true }, { ...D.empty(), events: [event(), event()] }]) assert.throws(() => D.validate(state));
   assert.throws(() => D.propose({ ...D.empty(), revision: Number.MAX_SAFE_INTEGER }, { type: 'create', event: event() }), /limit/);
 });
 test('enforces the 500 event limit without mutating the saved calendar', () => {
@@ -152,4 +154,141 @@ test('New York local conversion rejects DST gaps/folds and impossible dates', ()
 test('local conversion also rejects half-hour DST folds and supports ordinary UTC leap days', () => {
   inZone('Australia/Lord_Howe', `assert.throws(() => D.localToISO('2026-04-05T01:45'), /occurs twice/); assert.throws(() => D.localToISO('2026-10-04T02:15'), /does not exist/);`);
   inZone('UTC', `assert.equal(D.localToISO('2028-02-29T12:45'), '2028-02-29T12:45:00.000Z'); assert.throws(() => D.localToISO('2027-02-29T12:45'), /invalid/);`);
+});
+
+function sampleWardrobe() {
+  const garments = [
+    { id: 'top-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'casual', available: true },
+    { id: 'bottom-1', name: 'Wide-leg trousers', category: 'bottom', color: 'Brown', occasion: 'casual', available: true },
+    { id: 'shoes-1', name: 'Loafers', category: 'shoes', color: 'Tan', occasion: 'casual', available: true }
+  ];
+  const outfit = { id: 'outfit-1', name: 'Weekend neutral', items: { top: 'top-1', bottom: 'bottom-1', shoes: 'shoes-1' } };
+  return { version: 1, revision: 1, garments, outfits: [outfit] };
+}
+
+test('legacy v1 calendar remains readable and upgrades losslessly on its next confirmed write', () => {
+  const storage = memory(), store = D.createStore(storage), oldEvent = event('old', { title: 'Old appointment' });
+  const legacy = { version: 1, revision: 4, events: [oldEvent] };
+  storage.setItem(D.KEY, JSON.stringify(legacy));
+  assert.deepEqual(store.load().state, legacy);
+  const proposal = D.propose(legacy, { type: 'update', event: { ...oldEvent, title: 'Renamed appointment' } });
+  assert.equal(proposal.after.version, 2);
+  assert.equal(proposal.after.events[0].start, oldEvent.start);
+  assert.equal(proposal.after.events[0].kind, oldEvent.kind);
+  assert.equal(proposal.after.events[0].fixed, oldEvent.fixed);
+  const saved = store.save(D.apply(legacy, proposal), JSON.stringify(legacy));
+  assert.equal(saved.state.version, 2);
+  assert.equal(saved.state.revision, 5);
+  assert.equal(saved.state.events[0].title, 'Renamed appointment');
+});
+
+test('outfit preview is device-local and no calendar write occurs until explicit confirmation', () => {
+  const calendarStorage = memory(), calendar = D.createStore(calendarStorage), wardrobe = sampleWardrobe();
+  const savedLink = D.linkedOutfit('outfit-1', wardrobe);
+  const draft = event('gym', { outfit: savedLink });
+  const inputSnapshot = JSON.parse(JSON.stringify(draft));
+  const proposal = D.propose(D.empty(), { type: 'create', event: draft }, wardrobe);
+  assert.deepEqual(draft, inputSnapshot);
+  assert.equal(Object.isFrozen(draft), false);
+  assert.equal(Object.isFrozen(draft.outfit), false);
+  assert.equal(Object.isFrozen(draft.outfit.garments), false);
+  assert.equal(Object.isFrozen(draft.outfit.garments[0]), false);
+  assert.equal(calendarStorage.getItem(D.KEY), null); // cancel leaves calendar storage unchanged
+  assert.deepEqual(proposal.after.events[0].outfit, savedLink);
+  assert.equal(D.outfitStatus(proposal.after.events[0], wardrobe).status, 'available');
+  const applied = D.apply(D.empty(), proposal, wardrobe);
+  assert.deepEqual(draft, inputSnapshot);
+  assert.equal(Object.isFrozen(draft.outfit.garments[0]), false);
+  const persisted = calendar.save(applied, null);
+  assert.deepEqual(calendar.load(), persisted);
+  assert.equal(persisted.state.events[0].outfit.garments.map(g => g.name).join(' · '), 'Linen shirt · Wide-leg trousers · Loafers');
+});
+
+test('linked outfit survives event edit and move, and can be explicitly removed', () => {
+  const wardrobe = sampleWardrobe(), original = event('gym', { outfit: D.linkedOutfit('outfit-1', wardrobe) });
+  const state = create(D.empty(), original, wardrobe);
+  const storage = memory(), store = D.createStore(storage), saved = store.save(state, null);
+  const moved = { ...original, title: 'Gym moved', start: '2026-11-26T10:00:00.000Z', end: '2026-11-26T11:00:00.000Z' };
+  const moveProposal = D.propose(saved.state, { type: 'update', event: moved });
+  assert.deepEqual(moveProposal.after.events[0].outfit, original.outfit);
+  const movedState = store.save(D.apply(saved.state, moveProposal), saved.token);
+  assert.deepEqual(store.load().state.events[0].outfit, original.outfit);
+  const removed = { ...moved }; delete removed.outfit;
+  const removeProposal = D.propose(movedState.state, { type: 'update', event: removed });
+  assert.equal(Object.hasOwn(removeProposal.after.events[0], 'outfit'), false);
+  const removeSave = store.save(D.apply(movedState.state, removeProposal), movedState.token);
+  assert.equal(removeSave.state.events[0].title, 'Gym moved');
+  assert.equal(Object.hasOwn(store.load().state.events[0], 'outfit'), false);
+});
+
+test('deleted or invalidated wardrobe outfit remains a truthful unavailable calendar snapshot', () => {
+  const wardrobe = sampleWardrobe(), linkedEvent = event('gym', { outfit: D.linkedOutfit('outfit-1', wardrobe) });
+  const state = create(D.empty(), linkedEvent, wardrobe);
+  const noOutfits = { ...wardrobe, revision: wardrobe.revision + 1, outfits: [] };
+  assert.deepEqual(D.outfitStatus(state.events[0], noOutfits), { status: 'unavailable', link: linkedEvent.outfit });
+  assert.match(state.events[0].outfit.garments.map(g => g.name).join(', '), /Linen shirt.*Loafers/);
+  const unavailableGarment = W.updateGarment(wardrobe, { ...wardrobe.garments[0], available: false });
+  assert.equal(unavailableGarment.outfits.length, 0);
+  assert.equal(D.outfitStatus(state.events[0], unavailableGarment).status, 'unavailable');
+  // A legacy assignment remains attached when moving, even if its live outfit was later deleted.
+  const moved = { ...state.events[0], start: '2026-11-26T10:00:00.000Z', end: '2026-11-26T11:00:00.000Z' };
+  D.validateNewOutfitReference(state.events[0], moved, unavailableGarment);
+  assert.deepEqual(D.apply(state, D.propose(state, { type: 'update', event: moved })).events[0].outfit, linkedEvent.outfit);
+});
+
+test('renamed outfit, renamed garment, and changed composition report a changed snapshot instead of unavailable', () => {
+  const wardrobe = sampleWardrobe(), linkedEvent = event('gym', { outfit: D.linkedOutfit('outfit-1', wardrobe) });
+  const state = create(D.empty(), linkedEvent, wardrobe);
+  const renamedOutfit = { ...wardrobe, outfits: [{ ...wardrobe.outfits[0], name: 'Updated weekend look' }] };
+  assert.equal(D.outfitStatus(state.events[0], renamedOutfit).status, 'changed');
+  const renamedGarment = W.updateGarment(wardrobe, { ...wardrobe.garments[0], name: 'Cotton shirt' });
+  assert.equal(D.outfitStatus(state.events[0], renamedGarment).status, 'changed');
+  const alternateTop = { id: 'top-2', name: 'Another shirt', category: 'top', color: 'White', occasion: 'casual', available: true };
+  const changedComposition = {
+    ...wardrobe,
+    garments: [...wardrobe.garments, alternateTop],
+    outfits: [{ ...wardrobe.outfits[0], items: { ...wardrobe.outfits[0].items, top: alternateTop.id } }]
+  };
+  assert.equal(D.outfitStatus(state.events[0], changedComposition).status, 'changed');
+  const missingReferencedGarment = { ...changedComposition, garments: changedComposition.garments.filter(g => g.id !== 'top-1') };
+  assert.equal(D.outfitStatus(state.events[0], missingReferencedGarment).status, 'unavailable');
+
+  // Editing or moving keeps the old snapshot until the user chooses that current outfit.
+  const moved = { ...state.events[0], start: '2026-11-26T10:00:00.000Z', end: '2026-11-26T11:00:00.000Z' };
+  const keepOld = D.apply(state, D.propose(state, { type: 'update', event: moved }, renamedOutfit));
+  assert.deepEqual(keepOld.events[0].outfit, linkedEvent.outfit);
+  const selectCurrent = { ...moved, outfit: D.linkedOutfit('outfit-1', renamedOutfit) };
+  assert.equal(D.outfitMatches(selectCurrent.outfit, renamedOutfit), true);
+  const refreshProposal = D.propose(keepOld, { type: 'update', event: selectCurrent }, renamedOutfit);
+  assert.equal(D.outfitMatches(refreshProposal.operation.event.outfit, renamedOutfit), true);
+  const refreshLink = D.apply(keepOld, refreshProposal, renamedOutfit);
+  assert.deepEqual(refreshLink.events[0].outfit, selectCurrent.outfit);
+  assert.equal(D.outfitStatus(refreshLink.events[0], renamedOutfit).status, 'available');
+
+  const newOutfitId = { ...wardrobe, outfits: [{ ...wardrobe.outfits[0], id: 'outfit-2' }] };
+  assert.equal(D.outfitStatus(state.events[0], newOutfitId).status, 'unavailable');
+});
+
+test('new or changed outfit references are rejected when the wardrobe changed after preview', () => {
+  const wardrobe = sampleWardrobe(), link = D.linkedOutfit('outfit-1', wardrobe);
+  const selected = event('gym', { outfit: link });
+  const missing = { ...wardrobe, revision: wardrobe.revision + 1, outfits: [] };
+  assert.throws(() => D.validateNewOutfitReference(undefined, selected, missing), /no longer available/);
+  assert.throws(() => D.linkedOutfit('outfit-1', missing), /no longer saved/);
+  const preview = D.propose(D.empty(), { type: 'create', event: selected }, wardrobe);
+  assert.throws(() => D.apply(D.empty(), preview), /no longer available/);
+  assert.throws(() => D.apply(D.empty(), preview, missing), /no longer available/);
+  const updated = { ...wardrobe, outfits: [{ ...wardrobe.outfits[0], name: 'Changed outfit' }] };
+  assert.throws(() => D.validateNewOutfitReference(undefined, selected, updated), /no longer available/);
+  assert.throws(() => D.propose(D.empty(), { type: 'create', event: { ...event(), outfit: { id: 'bad', name: 'Bad', garments: [] } } }), /selected garments/);
+});
+
+test('calendar remains usable when wardrobe storage is unavailable and UI discloses device-only outfit linking', () => {
+  const state = D.empty();
+  assert.equal(D.apply(state, D.propose(state, { type: 'create', event: event() })).events.length, 1);
+  const html = fs.readFileSync(path.resolve(__dirname, '../../apps/web/index.html'), 'utf8');
+  assert.match(html, /Saved outfit \(optional\)/);
+  assert.match(html, /saved only in this browser on this device/i);
+  assert.match(html, /Remove outfit link/);
+  assert.match(html, /wardrobe-domain\.js/);
 });
