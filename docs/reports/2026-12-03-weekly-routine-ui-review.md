@@ -4,8 +4,8 @@
 - Author: `/root/routine_editor`
 - Date (UTC): 2026-12-03
 - Scope and acceptance source: LP-106B in `docs/BACKLOG.md`; weekly routine UI, device persistence, preview/confirmation, DST choices and conflict checks
-- Base / reviewed head: base `main` at `e762500b6ced3d887d974431e60f34973afb466e`; reviewed final dirty-tree snapshot before implementation commit
-- Remote context: GitHub API unavailable during this review; push, PR and remote checks were not observed
+- Base / reviewed head: base `main` at `e762500b6ced3d887d974431e60f34973afb466e`; final reviewed source/test hashes were committed as `fe554f6ddd5ee9598eb9153ae2bc863dbb43bd0a`
+- Remote context: PR [#28](https://github.com/skylart2025S/Life-Planner/pull/28) was subsequently verified merged; required checks and merged-main run are recorded in the delivery report
 - Verdict: accepted after fixing one P2 usability finding
 
 ## Acceptance coverage
@@ -38,11 +38,11 @@ No remaining blockers were found in the reviewed scope. This is not a claim that
 
 | Finding | Fix commit | Reviewer verification | Status |
 | --- | --- | --- | --- |
-| R1 | pending implementation commit | Helper and regression inspected; focused and full JavaScript suites passed | Resolved |
+| R1 | `fe554f6ddd5ee9598eb9153ae2bc863dbb43bd0a` | Helper and regression inspected; focused and full JavaScript suites passed | Resolved |
 
-- Final reviewed head: dirty-tree snapshot at base `e762500b6ced3d887d974431e60f34973afb466e`; exact SHA-256 listed below
-- Remaining blockers: remote PR checks and merge verification pending
-- Integration eligibility: pending remote review/check requirements
+- Final reviewed head: `fe554f6ddd5ee9598eb9153ae2bc863dbb43bd0a`; integration merge `903dcbff8ccb1cbd0cfcf734af5b0d50913c3ec2`
+- Remaining blockers: no blocking findings in reviewed LP-106B scope; full recurrence and release gates remain open
+- Integration eligibility: merged after independent review and passing PR checks; merged-main run `47139524757` passed
 
 ## Final reviewed file hashes
 
