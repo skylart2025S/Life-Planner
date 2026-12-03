@@ -79,10 +79,16 @@ function startServer() {
   });
 }
 
-async function stopChild(child, exited) {
+async function stopChild(child, exited, page) {
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
-  child.kill('SIGTERM');
+  if (page) {
+    try { await page.send('Browser.close', {}, 3000); } catch { /* Chrome may already be shutting down. */ }
+  }
   let exit = await Promise.race([exited, delay(3000).then(() => null)]);
+  if (!exit) {
+    child.kill('SIGTERM');
+    exit = await Promise.race([exited, delay(3000).then(() => null)]);
+  }
   if (!exit) {
     child.kill('SIGKILL');
     exit = await Promise.race([exited, delay(3000).then(() => null)]);
@@ -205,15 +211,15 @@ export async function startWardrobeBrowser() {
       async setNarrowViewport() { await this.setViewport(360); },
       async clearViewportOverride() { await page.send('Emulation.clearDeviceMetricsOverride'); },
       async close() {
+        await stopChild(browser, browserExited, page);
         await page.close();
-        await stopChild(browser, browserExited);
         await new Promise(resolvePromise => server.close(resolvePromise));
         await rm(profile, { recursive: true, force: true });
       }
     };
   } catch (error) {
+    if (browser?.pid) await stopChild(browser, browserExited, page);
     await page?.close();
-    if (browser?.pid) await stopChild(browser, browserExited);
     await new Promise(resolvePromise => server.close(resolvePromise)); await rm(profile, { recursive: true, force: true }); throw error;
   }
 }
