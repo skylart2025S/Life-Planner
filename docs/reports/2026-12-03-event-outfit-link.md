@@ -23,4 +23,4 @@ The local JavaScript suite under `tests/web` passed **39/39** after the final fi
 | `apps/web/calendar.css` | `438233e9fb2f3c7c7ab57657871304961dcd308f7f9c739a2ab3cdda68762dc9` |
 | `tests/web/calendar.test.js` | `a612019bf27370e9999a47df70bf5f07358d55d839a3d85565ec5b011e92e190` |
 
-The implementation is device-local only. It makes no live AI/provider or authenticated API calls and does not establish account-backed persistence, cross-device sync, or release readiness. At report creation, the implementation pull request and remote checks are pending.
+The implementation is device-local only. It makes no live AI/provider or authenticated API calls and does not establish account-backed persistence, cross-device sync, or release readiness. PR [#21](https://github.com/skylart2025S/Life-Planner/pull/21) passed both required checks on implementation head `075391b31fe28c52995c675da8605937a2f44d28` and merged as `c5dc35add2c638894ee3d6d949c733afb08d09b5`. The merged-main workflow [47013052809](https://github.com/skylart2025S/Life-Planner/actions/runs/47013052809) passed. No browser end-to-end test was run.
