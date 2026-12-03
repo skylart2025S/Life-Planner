@@ -42,10 +42,37 @@
     if (Object.hasOwn(event, 'outfit')) validateOutfitLink(event.outfit);
     return event;
   }
-  function empty() { return { version: 2, revision: 0, events: [] }; }
+  function copyUndo(undo) {
+    return undo ? {
+      baseRevision: undo.baseRevision,
+      committedRevision: undo.committedRevision,
+      eventId: undo.eventId,
+      type: undo.type,
+      beforeIndex: undo.beforeIndex,
+      beforeEvent: undo.beforeEvent ? copyEvent(undo.beforeEvent) : null,
+      afterEvent: undo.afterEvent ? copyEvent(undo.afterEvent) : null
+    } : null;
+  }
+  function validateUndo(undo, revision, events) {
+    if (undo === null) return;
+    exact(undo, ['baseRevision', 'committedRevision', 'eventId', 'type', 'beforeIndex', 'beforeEvent', 'afterEvent']);
+    if (!Number.isSafeInteger(undo.baseRevision) || undo.baseRevision < 0 || undo.baseRevision + 1 !== undo.committedRevision || undo.committedRevision !== revision) fail('The saved undo record is stale.');
+    id(undo.eventId);
+    if (!['create', 'update', 'delete'].includes(undo.type)) fail('Invalid undo action.');
+    if (undo.beforeEvent !== null) { validateEvent(undo.beforeEvent, 3); if (undo.beforeEvent.id !== undo.eventId) fail('Invalid undo event snapshot.'); }
+    if (undo.afterEvent !== null) { validateEvent(undo.afterEvent, 3); if (undo.afterEvent.id !== undo.eventId) fail('Invalid undo event snapshot.'); }
+    if (undo.type === 'create' && (undo.beforeEvent !== null || undo.afterEvent === null) || undo.type === 'delete' && (undo.beforeEvent === null || undo.afterEvent !== null) || undo.type === 'update' && (undo.beforeEvent === null || undo.afterEvent === null)) fail('Invalid undo snapshots.');
+    if (undo.beforeEvent === null ? undo.beforeIndex !== null : !Number.isSafeInteger(undo.beforeIndex) || undo.beforeIndex < 0 || undo.beforeIndex >= 500) fail('Invalid undo event position.');
+    const currentIndex = events.findIndex(event => event.id === undo.eventId);
+    const current = currentIndex < 0 ? null : events[currentIndex];
+    if (JSON.stringify(current && copyEvent(current)) !== JSON.stringify(undo.afterEvent && copyEvent(undo.afterEvent))) fail('The saved undo snapshot does not match the calendar.');
+    if (undo.type === 'create' && currentIndex !== events.length - 1 || undo.type === 'update' && currentIndex !== undo.beforeIndex || undo.type === 'delete' && (currentIndex !== -1 || undo.beforeIndex > events.length)) fail('The saved undo position does not match the calendar.');
+  }
+  function empty() { return { version: 3, revision: 0, events: [], undo: null }; }
   function validate(state) {
-    exact(state, ['version', 'revision', 'events']);
-    if (![1, 2].includes(state.version) || !Number.isSafeInteger(state.revision) || state.revision < 0) fail('Unsupported calendar version or revision.');
+    if (![1, 2, 3].includes(state?.version)) fail('Unsupported calendar version or revision.');
+    exact(state, state.version === 3 ? ['version', 'revision', 'events', 'undo'] : ['version', 'revision', 'events']);
+    if (!Number.isSafeInteger(state.revision) || state.revision < 0) fail('Unsupported calendar version or revision.');
     if (!Array.isArray(state.events) || state.events.length > 500) fail('The device calendar limit is 500 events.');
     state.events.forEach(event => validateEvent(event, state.version));
     if (new Set(state.events.map(event => event.id)).size !== state.events.length) fail('Duplicate event IDs.');
@@ -53,6 +80,7 @@
     for (let i = 1; i < ordered.length; i++) {
       if (ordered[i].start < ordered[i - 1].end) fail(`“${ordered[i].title}” overlaps “${ordered[i - 1].title}”. Choose another time.`);
     }
+    if (state.version === 3) validateUndo(state.undo, state.revision, state.events);
     return state;
   }
   function copyEvent(e) {
@@ -60,7 +88,11 @@
     if (e.outfit) copy.outfit = { id: e.outfit.id, name: e.outfit.name, garments: e.outfit.garments.map(garment => ({ id: garment.id, name: garment.name })) };
     return copy;
   }
-  function copyState(s) { return { version: s.version, revision: s.revision, events: s.events.map(copyEvent) }; }
+  function copyState(s) {
+    const copy = { version: s.version, revision: s.revision, events: s.events.map(copyEvent) };
+    if (s.version === 3) copy.undo = copyUndo(s.undo);
+    return copy;
+  }
   function freeze(value) {
     if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); }
     return value;
@@ -80,12 +112,21 @@
     const before = copyState(state), after = copyState(state);
     // Upgrade legacy records only when the user confirms a real calendar
     // change. All v1 event fields are carried forward unchanged.
-    after.version = 2;
+    after.version = 3;
     const index = after.events.findIndex(event => event.id === eventId);
     if (operation.type === 'create') after.events.push(copyEvent(operation.event));
     else if (operation.type === 'delete') after.events.splice(index, 1);
     else after.events[index] = copyEvent(operation.event);
     after.revision++;
+    after.undo = {
+      baseRevision: state.revision,
+      committedRevision: after.revision,
+      eventId,
+      type: operation.type,
+      beforeIndex: old ? state.events.findIndex(event => event.id === eventId) : null,
+      beforeEvent: old ? copyEvent(old) : null,
+      afterEvent: operation.type === 'delete' ? null : copyEvent(operation.event)
+    };
     validate(after);
     const copiedOperation = operation.type === 'delete' ? { type: 'delete', id: eventId } : { type: operation.type, event: copyEvent(operation.event) };
     return freeze({ baseRevision: state.revision, before, after, operation: copiedOperation });
@@ -97,9 +138,29 @@
     if (proposal.baseRevision !== state.revision || JSON.stringify(copyState(proposal.before)) !== JSON.stringify(copyState(state))) fail('Your calendar changed since this preview. Create a new preview.');
     // Recompute every operation so a modified or externally supplied preview
     // cannot bypass conflict, fixed-event or revision rules.
-    const verified = propose(state, proposal.operation, wardrobe);
+    const verified = proposal.operation.type === 'undo' ? proposeUndo(state) : propose(state, proposal.operation, wardrobe);
     if (JSON.stringify(copyState(verified.after)) !== JSON.stringify(copyState(proposal.after))) fail('This preview has changed. Create a new preview.');
     return copyState(verified.after);
+  }
+  function proposeUndo(state) {
+    validate(state);
+    if (state.version !== 3 || !state.undo) fail('There is no recent calendar change available to undo.');
+    if (state.revision === Number.MAX_SAFE_INTEGER) fail('Calendar revision limit reached.');
+    const journal = state.undo;
+    const current = state.events.find(event => event.id === journal.eventId) || null;
+    if (JSON.stringify(current && copyEvent(current)) !== JSON.stringify(journal.afterEvent && copyEvent(journal.afterEvent))) fail('The latest calendar change no longer matches. Reload saved plans before undoing.');
+    const before = copyState(state), after = copyState(state);
+    if (journal.beforeEvent === null) after.events = after.events.filter(event => event.id !== journal.eventId);
+    else if (current) after.events[after.events.findIndex(event => event.id === journal.eventId)] = copyEvent(journal.beforeEvent);
+    else {
+      if (journal.beforeIndex > after.events.length) fail('The original plan position is no longer available. Reload saved plans before undoing.');
+      after.events.splice(journal.beforeIndex, 0, copyEvent(journal.beforeEvent));
+    }
+    after.revision++;
+    after.undo = null;
+    validate(after);
+    const operation = { type: 'undo', eventId: journal.eventId };
+    return freeze({ baseRevision: state.revision, before, after, operation });
   }
   function currentOutfitGarments(outfit, wardrobe) {
     if (!outfit || typeof outfit.id !== 'string' || typeof outfit.name !== 'string' || !outfit.items || typeof outfit.items !== 'object' || Array.isArray(outfit.items) || !wardrobe || !Array.isArray(wardrobe.outfits) || !Array.isArray(wardrobe.garments)) return null;
@@ -199,5 +260,5 @@
     if (candidates.length !== 1) fail('This local time occurs twice because the clocks change. Choose an unambiguous time.');
     const result = candidates[0].toISOString(); instant(result); return result;
   }
-  return { KEY, KINDS, empty, validate, validateEvent, validateOutfitLink, outfitMatches, outfitStatus, linkedOutfit, validateNewOutfitReference, propose, apply, createStore, localToISO, isoToLocal, localTimeZone };
+  return { KEY, KINDS, empty, validate, validateEvent, validateOutfitLink, outfitMatches, outfitStatus, linkedOutfit, validateNewOutfitReference, propose, proposeUndo, apply, createStore, localToISO, isoToLocal, localTimeZone };
 });

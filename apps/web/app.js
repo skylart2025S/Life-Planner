@@ -35,6 +35,8 @@
     document.querySelectorAll('#plan-form input, #plan-form select, #plan-form button, #agenda-list button, #add-plan').forEach(node => { node.disabled = locked; });
     $('reload-plans').disabled = busy || !!review;
     $('review-confirm').disabled = busy; $('review-cancel').disabled = busy;
+    $('undo-calendar-change').disabled = busy || stale || !!review || !navigator.locks;
+    $('undo-calendar-change').hidden = !state?.undo || stale || !navigator.locks;
     document.querySelectorAll('#calendar-error button').forEach(node => { node.disabled = busy || !!review; });
     $('previous-month').disabled = month.getFullYear() === 2000 && month.getMonth() === 0;
     $('next-month').disabled = month.getFullYear() === 2100 && month.getMonth() === 11;
@@ -115,7 +117,10 @@
   }
   function version(label, item) {
     const section = el('section', undefined, 'review-version'); section.append(el('h3', label));
-    if (!item) section.append(el('p', label === 'Before' ? 'No plan yet' : 'Plan will be removed'));
+    if (!item) {
+      const emptyCopy = label === 'Before' ? 'No plan yet' : label === 'Current plan' ? 'This plan is currently deleted. Undo will restore its saved details.' : 'Plan will be removed';
+      section.append(el('p', emptyCopy));
+    }
     else {
       section.append(el('strong', item.title), el('p', `${instantLabel(item.start)} – ${instantLabel(item.end)}`), el('p', `${kinds[item.kind]} · ${item.fixed ? 'Fixed time' : 'Flexible time'}`));
       if (item.outfit) {
@@ -153,6 +158,7 @@
       const next = D.apply(state, pending.proposal, wardrobeState);
       return store.save(next, pending.token);
     });
+    if (pending.operation.type === 'undo') return save();
     const previous = pending.operation.type === 'delete' ? null : state.events.find(item => item.id === pending.operation.event.id);
     if (!hasNewOutfitLink(previous, pending.operation.event)) return save();
     // Lock wardrobe first, then calendar, matching the one-way dependency. This
@@ -171,6 +177,17 @@
   function reviewReload() {
     if (busy || review) return;
     $('review-diff').replaceChildren(); openReview({ reload: true }, 'Reload saved plans?', 'Unsaved form changes will be discarded. Saved plans will not be deleted.', 'Reload saved plans');
+  }
+  function reviewUndo() {
+    if (!state || stale || busy || review || !state.undo || !navigator.locks) return;
+    try {
+      const proposal = D.proposeUndo(state);
+      const eventId = proposal.operation.eventId;
+      const before = state.events.find(item => item.id === eventId) || null;
+      const after = proposal.after.events.find(item => item.id === eventId) || null;
+      $('review-diff').replaceChildren(version('Current plan', before), version('After undo', after));
+      openReview({ proposal, operation: proposal.operation }, 'Undo the latest plan change?', 'Review the restored plan. Nothing changes until you confirm. Undo is stored only on this device and creates a new calendar revision.', 'Confirm undo');
+    } catch (e) { error(e.message); }
   }
   function load() {
     refreshWardrobe();
@@ -231,12 +248,14 @@
     try {
       const saved = await saveCalendarChange(pending);
       state = saved.state; token = saved.token; busy = false; closeReview();
-      if (pending.operation.type !== 'delete') { const start = new Date(pending.operation.event.start); selected = bounded(new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12)); month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12); }
-      resetForm(); render(); message(pending.operation.type === 'delete' ? 'Plan deleted from this device.' : 'Plan saved on this device.'); $('plan-title').focus();
+      if (pending.operation.type !== 'delete' && pending.operation.type !== 'undo') { const start = new Date(pending.operation.event.start); selected = bounded(new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12)); month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12); }
+      resetForm(); render();
+      message(pending.operation.type === 'undo' ? 'Undid the latest plan change on this device.' : pending.operation.type === 'delete' ? 'Plan deleted from this device.' : 'Plan saved on this device.'); $('plan-title').focus();
     } catch (e) { $('review-error').textContent = `${e.message} Cancel to return to your calendar.`; $('review-error').hidden = false; }
     finally { busy = false; controls(); }
   });
   $('review-cancel').addEventListener('click', closeReview);
+  $('undo-calendar-change').addEventListener('click', reviewUndo);
   $('review-dialog').addEventListener('cancel', event => { event.preventDefault(); closeReview(); });
   $('review-dialog').addEventListener('close', () => { if (!$('review-dialog').open && review && !busy) closeReview(); });
   $('add-plan').addEventListener('click', () => resetForm(true)); $('cancel-edit').addEventListener('click', () => resetForm(true));
