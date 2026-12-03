@@ -1,10 +1,10 @@
 # LP-106B — device-only weekly routine editor
 
 - Updated (UTC): 2026-12-03
-- Milestone/state: M3 prerequisite / implementation reviewed; PR pending
+- Milestone/state: M3 prerequisite / LP-106B integrated
 - Owner / independent reviewer / coordinator: routine editor / routine final reviewer / coordinator
 - Base branch/commit: `main` at `e762500b6ced3d887d974431e60f34973afb466e`
-- Implementation branch / commit: `feature/LP-106B-weekly-routine-ui` / pending
+- Implementation branch / commit: `feature/LP-106B-weekly-routine-ui` / `fe554f6ddd5ee9598eb9153ae2bc863dbb43bd0a`
 - Owned files: `apps/web/app.js`, `apps/web/index.html`, `apps/web/recurrence-ui.js`, `tests/web/routines-ui.test.js`; coordinator documentation and backlog/status
 - Dependencies and contract decisions: LP-106A weekly expansion core; bounded weekly rules, explicit user DST choice, one-off and routine conflict rejection, browser-local storage only
 - Authorization: user authorizes push, PR and normal merge after independent review and passing current-head checks; deployment and purchases are not authorized
@@ -36,11 +36,11 @@ This does not complete LP-106: per-date exceptions/skipped occurrences and accou
 - Local checks: `node --test tests/web/*.test.js` — 61 passed, 0 failed; `node --check apps/web/app.js`; `node --check apps/web/recurrence-ui.js`; `git diff --check` — passed.
 - Python suite: `python3 -m unittest discover -s tests -v` attempted; 104 discovered, 29 skipped, 41 errors because `psycopg` and `httpx` are not installed. No dependency installation was attempted.
 - Independent review: accepted exact dirty-tree source/test hashes above after the implementer fixed the resume-preview handling for existing DST choices; see review report for verification and limits.
-- PR/push/remote CI: pending; report only after observing the branch, review coverage, current-head checks and merge result.
+- PR/push/remote CI: [PR #28](https://github.com/skylart2025S/Life-Planner/pull/28) was pushed, independently reviewed and merged normally. Both required checks passed on reviewed implementation head `fe554f6ddd5ee9598eb9153ae2bc863dbb43bd0a` (runs [47139167458](https://github.com/skylart2025S/Life-Planner/actions/runs/47139167458) and [47139297594](https://github.com/skylart2025S/Life-Planner/actions/runs/47139297594)). Merge commit: `903dcbff8ccb1cbd0cfcf734af5b0d50913c3ec2`. Merged-main workflow [run 47139524757](https://github.com/skylart2025S/Life-Planner/actions/runs/47139524757) passed.
 - Browser E2E/accessibility audit: not performed.
 
 ## Risks and continuation
 
 - Local storage is browser/device scoped, not backed up or synchronized. LP-106 and LP-103B remain incomplete.
 - Weekly rules lack per-date exceptions/skipped occurrences; those are an explicit remaining LP-106 acceptance criterion.
-- Next: publish this reviewed implementation, observe required checks on the exact PR head, merge normally only if review and checks remain valid, then verify merged-main CI.
+- Next: continue LP-106 with per-date exceptions/skipped occurrences and account-backed routine persistence after the connected plan/identity journey is ready. This weekly device-only slice does not close the full recurrence or release gates.
