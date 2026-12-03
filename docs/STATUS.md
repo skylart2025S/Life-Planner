@@ -1,4 +1,10 @@
-# Current cycle: per-date skipped routine occurrences (LP-106C)
+# Current cycle: weekly routine outfit snapshots (LP-106D)
+
+Weekly routines can now optionally reference a saved wardrobe outfit. The routine editor previews adding, replacing, keeping, or removing the outfit and saves only after confirmation. Each generated calendar occurrence receives its own copy of the outfit snapshot and garment names. New links are selected from the current device-saved wardrobe and revalidated at confirmation under the wardrobe → routine → calendar lock order; if the wardrobe changed while the preview was open, confirmation fails safely. Existing snapshots remain available to keep when their wardrobe entry changes or becomes unavailable. Legacy routines without an outfit remain readable and are not rewritten just by loading them. This remains browser/device storage, with no account sync or live AI.
+
+Independent review accepted the final implementation hashes with no blocking findings; see [LP-106D review](reports/2026-12-03-LP-106D-review.md). The coordinator ran all browser tests (**72/72 passed**), focused routine/recurrence/wardrobe tests (**3/3 test files passed**), JavaScript syntax checks, and `git diff --check`. The full suite required permission for existing timezone subprocess tests; an unprivileged attempt hit sandbox `EPERM`, while the permitted rerun passed. Routine UI assertions are mostly source-level, so interactive browser/E2E behavior and accessibility audits remain unverified. See [delivery report](reports/2026-12-03-LP-106D-delivery.md) and [handoff](reports/2026-12-03-LP-106D-handoff.md). PR and merged-main evidence will be recorded here after integration.
+
+# Prior cycle: per-date skipped routine occurrences (LP-106C)
 
 The device-only weekly routine journey now supports skipping one scheduled local date and restoring it later, without changing the weekly rule. Skipped dates are validated as real dates within the rule bounds and selected weekdays, and are omitted from generated events, conflict checks and daylight-saving prompts. Old version-1 routine records remain readable and are not rewritten until a confirmed save. Both operations preview before confirmation and use the same stale-tab/storage safeguards as other routine edits. This is not account-backed persistence and does not complete LP-106.
 

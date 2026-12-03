@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=calendar-undo-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=weekly-exceptions-1" defer></script><script src="app.js?v=weekly-exceptions-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -53,6 +53,9 @@
             <input id="routine-id" type="hidden">
             <label for="routine-name">Routine name</label><input id="routine-name" maxlength="200" required autocomplete="off" placeholder="e.g. Evening gym">
             <label for="routine-kind">Category</label><select id="routine-kind"><option value="personal">Personal</option><option value="workout">Workout</option><option value="study">Focus</option><option value="meal">Meal</option><option value="clothing">Clothing</option></select>
+            <label for="routine-outfit">Saved outfit (optional)</label><select id="routine-outfit"><option value="">No linked outfit</option></select>
+            <p id="routine-outfit-help" class="helper">Only outfits already saved in your wardrobe can be linked.</p>
+            <p class="calendar-caption outfit-device-note">Outfit links and garment snapshots are saved only in this browser on this device. They are not account-synced.</p>
             <label for="routine-zone">Timezone (IANA name)</label><input id="routine-zone" required autocomplete="off" aria-describedby="routine-zone-help">
             <p id="routine-zone-help" class="helper">Affects recurrence and daylight-saving changes. Use a name such as America/New_York.</p>
             <label for="routine-start-date">Starts on</label><input id="routine-start-date" type="date" min="2000-01-01" max="2100-12-31" required>
