@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
   <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=calendar-undo-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="app.js?v=calendar-undo-1" defer></script>
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-core-1" defer></script><script src="recurrence-ui.js?v=weekly-ui-1" defer></script><script src="app.js?v=weekly-ui-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -42,6 +42,37 @@
             <p id="fixed-help" class="helper">Fixed plans must be unlocked and saved before moving or deleting them.</p>
             <button id="preview-plan" class="primary-button" type="submit">Review new plan</button><button id="cancel-edit" class="cancel-button" type="button" hidden>Cancel editing</button>
           </form>
+        </section>
+        <section class="change-panel" id="routine-panel" aria-labelledby="routine-title">
+          <h2 id="routine-title">Weekly routines</h2>
+          <p class="helper">Create a repeating schedule, preview each occurrence, then confirm. Routines are saved only in this browser on this device; they are not account-synced or backed up.</p>
+          <p id="routine-storage-help" class="helper">Routines and DST choices stay in this browser on this device. Clearing site data removes them.</p>
+          <div id="routine-error" class="calendar-error" role="alert" hidden></div>
+          <div id="routine-list" aria-live="polite"></div>
+          <form id="routine-form">
+            <input id="routine-id" type="hidden">
+            <label for="routine-name">Routine name</label><input id="routine-name" maxlength="200" required autocomplete="off" placeholder="e.g. Evening gym">
+            <label for="routine-kind">Category</label><select id="routine-kind"><option value="personal">Personal</option><option value="workout">Workout</option><option value="study">Focus</option><option value="meal">Meal</option><option value="clothing">Clothing</option></select>
+            <label for="routine-zone">Timezone (IANA name)</label><input id="routine-zone" required autocomplete="off" aria-describedby="routine-zone-help">
+            <p id="routine-zone-help" class="helper">Affects recurrence and daylight-saving changes. Use a name such as America/New_York.</p>
+            <label for="routine-start-date">Starts on</label><input id="routine-start-date" type="date" min="2000-01-01" max="2100-12-31" required>
+            <label for="routine-end-date">Repeats through</label><input id="routine-end-date" type="date" min="2000-01-01" max="2100-12-31" required>
+            <label for="routine-time">Local start time</label><input id="routine-time" type="time" required>
+            <label for="routine-duration">Duration (minutes)</label><input id="routine-duration" type="number" min="1" max="1440" step="1" required>
+            <fieldset class="routine-weekdays"><legend>Repeat on</legend>
+              <label><input type="checkbox" name="routine-weekday" value="0"> Sun</label><label><input type="checkbox" name="routine-weekday" value="1"> Mon</label><label><input type="checkbox" name="routine-weekday" value="2"> Tue</label><label><input type="checkbox" name="routine-weekday" value="3"> Wed</label><label><input type="checkbox" name="routine-weekday" value="4"> Thu</label><label><input type="checkbox" name="routine-weekday" value="5"> Fri</label><label><input type="checkbox" name="routine-weekday" value="6"> Sat</label>
+            </fieldset>
+            <label class="fixed-control" for="routine-paused"><input id="routine-paused" type="checkbox">Pause this routine</label>
+            <button id="routine-preview-button" class="primary-button" type="submit">Preview routine</button><button id="routine-cancel-edit" class="cancel-button" type="button" hidden>Cancel editing</button>
+          </form>
+          <section id="routine-preview" aria-labelledby="routine-preview-title" hidden>
+            <h3 id="routine-preview-title">Review generated occurrences</h3>
+            <p id="routine-preview-note" class="helper"></p>
+            <div id="routine-preview-list"></div>
+            <p id="routine-preview-error" role="alert" hidden></p>
+            <button id="routine-confirm" class="primary-button" type="button" disabled>Confirm and save routine on this device</button>
+            <button id="routine-preview-cancel" class="cancel-button" type="button">Cancel preview</button>
+          </section>
         </section>
         <section id="assistant" class="assistant-note" aria-labelledby="assistant-title">
           <div class="assistant-heading"><h2 id="assistant-title">Planning assistant</h2><span class="assistant-status">Not connected</span></div>

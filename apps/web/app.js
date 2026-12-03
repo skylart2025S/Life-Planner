@@ -2,6 +2,8 @@
   'use strict';
   const D = window.CalendarDomain;
   const W = window.Wardrobe;
+  const R = window.RecurrenceDomain;
+  const RU = window.RecurrenceUI;
   const $ = id => document.getElementById(id);
   const KEEP_EXISTING_SNAPSHOT = '__keep_existing_outfit_snapshot__';
   const kinds = { workout: 'Workout', study: 'Focus', meal: 'Meal', clothing: 'Clothing', personal: 'Personal' };
@@ -13,6 +15,7 @@
     personal: 'm4 19 5-6 4 3 7-10m-6 0h6v6'
   };
   let state = null, token, store, stale = false, busy = false, editing = null, review = null;
+  let routineState = null, routineToken, routineStore, routineStale = false, routineEditing = null, routinePreview = null, routineItems = [];
   let wardrobeState = null, wardrobeError = 'Wardrobe has not been loaded.';
   const today = new Date(); today.setHours(12, 0, 0, 0);
   let selected = bounded(today), month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12);
@@ -38,6 +41,11 @@
     $('undo-calendar-change').disabled = busy || stale || !!review || !navigator.locks;
     $('undo-calendar-change').hidden = !state?.undo || stale || !navigator.locks;
     document.querySelectorAll('#calendar-error button').forEach(node => { node.disabled = busy || !!review; });
+    const routineLocked = !state || !routineState || stale || routineStale || busy || !!review || !navigator.locks;
+    document.querySelectorAll('#routine-form input, #routine-form select, #routine-form button, #routine-list button, #routine-confirm, #routine-preview-cancel').forEach(node => { node.disabled = routineLocked; });
+    $('routine-confirm').disabled = routineLocked || !routinePreview?.ready;
+    if (!navigator.locks) $('routine-storage-help').textContent = 'This browser cannot safely coordinate device saving. Routines are read-only here; use a current browser over localhost or HTTPS.';
+    else if (routineStale || stale) $('routine-storage-help').textContent = 'Saved plans or routines changed in another tab. Reload the changed data before continuing.';
     $('previous-month').disabled = month.getFullYear() === 2000 && month.getMonth() === 0;
     $('next-month').disabled = month.getFullYear() === 2100 && month.getMonth() === 11;
     // A fixed event must first be unlocked with its existing interval unchanged.
@@ -47,7 +55,7 @@
   function eventsOn(date) {
     const start = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
     const end = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
-    return (state?.events || []).filter(item => Date.parse(item.start) < end && Date.parse(item.end) > start).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+    return [...(state?.events || []), ...routineItems].filter(item => Date.parse(item.start) < end && Date.parse(item.end) > start).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   }
   function chooseDate(date, focus = false) {
     selected = bounded(date); month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12); render();
@@ -58,6 +66,7 @@
     target.setDate(Math.min(selected.getDate(), new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate())); chooseDate(target, focus);
   }
   function render() {
+    refreshRoutineOccurrences();
     const grid = $('days-grid'); grid.replaceChildren();
     const heading = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' }).format(month);
     $('week-title').textContent = heading; grid.setAttribute('aria-label', `${heading} dates`);
@@ -81,7 +90,7 @@
         else if (event.key === 'PageUp' || event.key === 'PageDown') { event.preventDefault(); shiftMonth(event.key === 'PageUp' ? -1 : 1, true); }
       }); grid.append(button);
     }
-    renderAgenda(); $('event-count').textContent = state ? `${state.events.length} / 500 saved plans` : 'Saved plans unavailable'; controls();
+    renderAgenda(); $('event-count').textContent = state ? `${state.events.length} one-off plans · ${routineItems.length} weekly occurrences` : 'Saved plans unavailable'; controls();
   }
   function action(text, handler, label) { const button = el('button', text); button.type = 'button'; button.addEventListener('click', handler); button.setAttribute('aria-label', label); return button; }
   function renderAgenda() {
@@ -100,9 +109,184 @@
         else if (outfit.status === 'changed') linked.append(el('span', 'The saved outfit has changed. This plan keeps the outfit and garment details recorded when it was linked.', 'outfit-changed'));
         details.append(linked);
       }
-      const actions = el('div', undefined, 'event-actions'); actions.append(action('Edit / move', () => editEvent(item), `Edit or move ${item.title}`), action('Delete', () => reviewOperation({ type: 'delete', id: item.id }), `Delete ${item.title}`)); row.append(tile, details, actions); list.append(row);
+      const actions = el('div', undefined, 'event-actions');
+      if (item.routineGenerated) {
+        details.append(el('span', `Weekly · ${item.timeZone}`, 'fixed-tag'));
+        actions.append(action('Edit routine', () => editRoutine(item.routineId), `Edit routine ${item.title}`));
+      } else actions.append(action('Edit / move', () => editEvent(item), `Edit or move ${item.title}`), action('Delete', () => reviewOperation({ type: 'delete', id: item.id }), `Delete ${item.title}`));
+      row.append(tile, details, actions); list.append(row);
     }
   }
+  const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  function routineError(text) {
+    const box = $('routine-error'); box.replaceChildren(el('span', text)); box.hidden = false;
+    const reload = el('button', 'Reload routines'); reload.type = 'button'; reload.addEventListener('click', () => {
+      if (!window.confirm('Discard unsaved routine edits and reload the routines saved on this device?')) return;
+      loadRoutines(); resetRoutineForm(); render();
+    }); box.append(reload);
+  }
+  function loadRoutines() {
+    routineStale = false; routineState = null; routineToken = undefined; routineItems = [];
+    try { routineStore ||= RU.createStore(window.localStorage); const saved = routineStore.load(); routineState = saved.state; routineToken = saved.token; $('routine-error').hidden = true; }
+    catch (e) { routineError(e.message); }
+    if (routineState) renderRoutineList();
+    controls();
+  }
+  function refreshRoutineOccurrences() {
+    if (!routineState) { routineItems = []; return; }
+    try {
+      const report = RU.conflictReport(state?.events || [], routineState.routines);
+      routineItems = RU.calendarEvents(routineState.routines);
+      const unresolved = report.unresolved.length;
+      if (unresolved) $('routine-storage-help').textContent = `${unresolved} occurrence${unresolved === 1 ? ' needs' : 's need'} a daylight-saving choice. Edit the affected routine before changing overlapping plans.`;
+    } catch (e) { routineItems = []; routineError(e.message); }
+  }
+  function renderRoutineList() {
+    const list = $('routine-list'); list.replaceChildren();
+    if (!routineState?.routines.length) { list.append(el('p', 'No weekly routines yet.', 'empty-agenda')); return; }
+    for (const item of routineState.routines) {
+      const rule = item.rule, card = el('article', undefined, 'agenda-item'), details = el('div', undefined, 'agenda-details');
+      const expanded = RU.expanded(item);
+      details.append(el('h3', rule.title), el('p', `${weekdayNamesFor(rule.weekdays)} · ${rule.localStartTime} · ${rule.timeZone}`));
+      details.append(el('p', `${rule.startDate} through ${rule.endDate} · ${item.paused ? 'Paused' : 'Repeats weekly on this device'}`));
+      if (expanded.unresolved.length) details.append(el('span', `${expanded.unresolved.length} occurrence${expanded.unresolved.length === 1 ? '' : 's'} need a daylight-saving choice before overlapping plans can change.`, 'outfit-unavailable'));
+      const actions = el('div', undefined, 'event-actions');
+      actions.append(action('Edit routine', () => editRoutine(rule.id), `Edit routine ${rule.title}`));
+      actions.append(action(item.paused ? 'Resume' : 'Pause', () => previewRoutineOperation(item.paused ? 'resume' : 'pause', rule.id), `${item.paused ? 'Resume' : 'Pause'} ${rule.title}`));
+      actions.append(action('Delete routine', () => previewRoutineOperation('delete', rule.id), `Delete routine ${rule.title}`));
+      card.append(details, actions); list.append(card);
+    }
+  }
+  function weekdayNamesFor(days) { return days.map(day => weekdayNames[day]).join(', '); }
+  function resetRoutineForm() {
+    routineEditing = null; routinePreview = null; $('routine-form').reset(); $('routine-id').value = '';
+    $('routine-zone').value = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    $('routine-start-date').value = key(selected); const end = new Date(selected); end.setDate(end.getDate() + 27); if (end.getFullYear() > 2100) end.setFullYear(2100, 11, 31); $('routine-end-date').value = key(end);
+    $('routine-time').value = '09:00'; $('routine-duration').value = '60';
+    $('routine-preview').hidden = true; $('routine-cancel-edit').hidden = true; $('routine-preview-button').textContent = 'Preview routine'; controls();
+  }
+  function editRoutine(id) {
+    if (!routineState || routineStale || stale || busy || review || !navigator.locks) return;
+    const item = routineState.routines.find(value => value.rule.id === id); if (!item) return;
+    routineEditing = id; const rule = item.rule;
+    $('routine-id').value = id; $('routine-name').value = rule.title; $('routine-kind').value = rule.kind;
+    $('routine-zone').value = rule.timeZone; $('routine-start-date').value = rule.startDate; $('routine-end-date').value = rule.endDate;
+    $('routine-time').value = rule.localStartTime; $('routine-duration').value = String(rule.durationMinutes); $('routine-paused').checked = item.paused;
+    document.querySelectorAll('[name="routine-weekday"]').forEach(box => { box.checked = rule.weekdays.includes(Number(box.value)); });
+    $('routine-cancel-edit').hidden = false; $('routine-preview-button').textContent = 'Preview routine changes'; $('routine-preview').hidden = true;
+    $('routine-name').focus(); controls();
+  }
+  function routineFromForm() {
+    const previous = routineState.routines.find(item => item.rule.id === routineEditing);
+    const rule = RU.validateRule({
+      id: routineEditing || crypto.randomUUID(), title: $('routine-name').value.trim(), kind: $('routine-kind').value,
+      timeZone: $('routine-zone').value.trim(), startDate: $('routine-start-date').value, endDate: $('routine-end-date').value,
+      localStartTime: $('routine-time').value, durationMinutes: Number($('routine-duration').value),
+      weekdays: [...document.querySelectorAll('[name="routine-weekday"]:checked')].map(box => Number(box.value))
+    });
+    return { rule, paused: $('routine-paused').checked, choices: (previous?.choices || []).filter(choice => choice.date >= rule.startDate && choice.date <= rule.endDate) };
+  }
+  function routineOptionLabel(occurrence, option) {
+    const instant = instantLabel(option.instant), offset = option.offsetMinutes >= 0 ? `UTC+${(option.offsetMinutes / 60).toString()}` : `UTC${(option.offsetMinutes / 60).toString()}`;
+    const adjustment = option.choice ? `${option.choice === 'shift-forward' ? 'Shift forward' : 'Shift backward'} ${Math.abs(option.adjustmentMinutes)} minutes` : 'Choose this repeated time';
+    return `${adjustment}: ${option.localDateTime || occurrence.date} (${offset}; ${instant})`;
+  }
+  function renderRoutinePreview() {
+    const preview = routinePreview; const list = $('routine-preview-list'); list.replaceChildren(); preview.error = null;
+    $('routine-preview').hidden = false; $('routine-preview-error').hidden = true;
+    if (preview.operation === 'delete') {
+      $('routine-preview-title').textContent = `Delete “${preview.title}”?`;
+      $('routine-preview-note').textContent = 'This removes the device-only weekly rule and its generated calendar occurrences after you confirm.';
+      list.append(el('p', 'No one-off plans are deleted.'));
+    } else if (preview.paused) {
+      $('routine-preview-title').textContent = `${preview.operation === 'pause' ? 'Pause' : preview.operation === 'resume' ? 'Resume' : 'Save'} “${preview.title}”`;
+      $('routine-preview-note').textContent = preview.operation === 'pause' ? 'Generated weekly occurrences will disappear from the calendar after confirmation. The routine definition stays saved on this device.' : preview.operation === 'resume' ? 'Occurrences will return to the calendar after confirmation if none conflict.' : 'This routine will be saved paused and will not generate calendar occurrences.';
+      list.append(el('p', 'No occurrences will be generated while this routine is paused.'));
+    } else {
+      $('routine-preview-title').textContent = `Review “${preview.title}”`;
+      $('routine-preview-note').textContent = `${preview.generated.length} occurrence${preview.generated.length === 1 ? '' : 's'} in ${preview.rule.timeZone}. Each appears in your calendar only after you confirm. No events are shifted to resolve conflicts.`;
+      const selectedByDate = new Map(preview.candidate.choices.map(choice => [choice.date, choice.instant]));
+      let unresolved = 0;
+      for (const occurrence of preview.generated) {
+        const row = el('div', undefined, 'routine-preview-occurrence');
+        if (occurrence.status === 'resolved') row.append(el('strong', `${occurrence.date} · ${occurrence.localStartTime} ${occurrence.timeZone}`), el('span', `${instantLabel(occurrence.start)} – ${instantLabel(occurrence.end)}`));
+        else {
+          unresolved++;
+          row.append(el('strong', `${occurrence.date} · daylight-saving ${occurrence.reason === 'gap' ? 'time does not exist' : occurrence.reason === 'fold' ? 'time repeats' : 'range issue'}`));
+          if (occurrence.options.length) {
+            const label = el('label', `Choose the time for ${occurrence.date}`), select = document.createElement('select'); select.dataset.routineDate = occurrence.date; select.required = true;
+            const placeholder = el('option', 'Choose one'); placeholder.value = ''; select.append(placeholder);
+            for (const option of occurrence.options) { const optionNode = el('option', routineOptionLabel(occurrence, option)); optionNode.value = option.instant; select.append(optionNode); }
+            select.value = selectedByDate.get(occurrence.date) || '';
+            select.addEventListener('change', () => updateRoutineChoice(occurrence.date, select.value)); label.append(select); row.append(label);
+          } else row.append(el('span', 'This date cannot be safely scheduled in the supported UTC range. Choose different routine dates or times.', 'outfit-unavailable'));
+        }
+        list.append(row);
+      }
+      preview.unresolved = unresolved;
+    }
+    try {
+      preview.nextState = applyRoutineOperation(routineState, preview);
+      const conflict = RU.conflictReport(state.events, preview.nextState.routines);
+      preview.conflicts = conflict.unresolved.length;
+      if (conflict.unresolved.length && preview.operation !== 'delete' && !preview.paused) list.append(el('p', 'Every missing or repeated daylight-saving time needs a choice before this routine can be saved.', 'outfit-unavailable'));
+    } catch (e) { preview.error = e.message; preview.nextState = null; }
+    if (preview.error) { $('routine-preview-error').textContent = preview.error; $('routine-preview-error').hidden = false; }
+    const canRemoveOrPause = preview.operation === 'delete' || preview.operation === 'pause';
+    preview.ready = !preview.error && (!preview.unresolved || preview.unresolved === 0) && (canRemoveOrPause || !preview.conflicts);
+    $('routine-confirm').disabled = !preview.ready || !navigator.locks || stale || routineStale || busy;
+    controls();
+  }
+  function applyRoutineOperation(current, preview) {
+    if (preview.operation === 'delete') return RU.removeRoutine(current, preview.id);
+    if (preview.operation === 'pause' || preview.operation === 'resume' || preview.operation === 'save') return RU.replaceRoutine(current, preview.candidate);
+    throw new Error('Unsupported routine operation.');
+  }
+  function updateRoutineChoice(date, instant) {
+    const preview = routinePreview; if (!preview || !preview.candidate) return;
+    const choices = preview.candidate.choices.filter(choice => choice.date !== date);
+    if (instant) choices.push({ date, instant });
+    preview.candidate = { ...preview.candidate, choices: choices.sort((a, b) => a.date.localeCompare(b.date)) };
+    preview.generated = RU.previewOccurrences(preview.candidate);
+    renderRoutinePreview();
+  }
+  function previewRoutineOperation(operation, id) {
+    if (!routineState || stale || routineStale || busy || review || !navigator.locks) return;
+    const item = routineState.routines.find(value => value.rule.id === id); if (!item) return;
+    const candidate = { ...item, paused: operation === 'pause' ? true : operation === 'resume' ? false : item.paused };
+    routinePreview = { operation, id, title: item.rule.title, rule: item.rule, paused: candidate.paused, candidate, generated: RU.previewOccurrences(candidate), unresolved: 0 };
+    renderRoutinePreview(); $('routine-preview-title').focus();
+  }
+  function saveRoutinePreview() {
+    if (!routinePreview || !routinePreview.ready || stale || routineStale || busy || !navigator.locks) return;
+    const pending = routinePreview, oldRoutineToken = routineToken, oldCalendarToken = token;
+    busy = true; controls();
+    navigator.locks.request(RU.KEY, () => navigator.locks.request(D.KEY, async () => {
+      const latestCalendar = D.createStore(window.localStorage).load();
+      const latestRoutines = RU.createStore(window.localStorage).load();
+      if (latestCalendar.token !== oldCalendarToken) { stale = true; throw new Error('Saved plans changed in another tab. Reload your calendar and preview the routine again.'); }
+      if (latestRoutines.token !== oldRoutineToken) { routineStale = true; throw new Error('Routines changed in another tab. Reload routines and preview the change again.'); }
+      const next = applyRoutineOperation(latestRoutines.state, pending);
+      const conflict = RU.conflictReport(latestCalendar.state.events, next.routines);
+      if (!['delete', 'pause'].includes(pending.operation) && RU.expanded(pending.candidate).unresolved.length) throw new Error('Choose a daylight-saving time for every generated occurrence before saving. No changes were made.');
+      if (conflict.unresolved.length && !['delete', 'pause'].includes(pending.operation)) throw new Error('A daylight-saving occurrence still needs a user choice. No changes were saved.');
+      const saved = routineStore.save(next, oldRoutineToken);
+      routineState = saved.state; routineToken = saved.token; routinePreview = null; busy = false; $('routine-preview').hidden = true;
+      $('routine-error').hidden = true; resetRoutineForm(); renderRoutineList(); render();
+      message(pending.operation === 'delete' ? 'Weekly routine deleted from this device.' : pending.operation === 'pause' ? 'Weekly routine paused on this device.' : pending.operation === 'resume' ? 'Weekly routine resumed on this device.' : 'Weekly routine saved on this device.');
+    })).catch(e => { routineError(e.message); $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; }).finally(() => { busy = false; controls(); });
+  }
+  $('routine-form').addEventListener('submit', event => {
+    event.preventDefault(); if (!routineState || routineStale || stale || busy || !navigator.locks) return;
+    try {
+      const candidate = routineFromForm();
+      routinePreview = { operation: 'save', id: candidate.rule.id, title: candidate.rule.title, rule: candidate.rule, paused: candidate.paused, candidate, generated: RU.previewOccurrences(candidate), unresolved: 0 };
+      $('routine-preview').scrollIntoView({ block: 'nearest' }); renderRoutinePreview();
+    } catch (e) { $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; $('routine-preview').hidden = false; }
+  });
+  $('routine-confirm').addEventListener('click', saveRoutinePreview);
+  $('routine-preview-cancel').addEventListener('click', () => { routinePreview = null; $('routine-preview').hidden = true; controls(); });
+  $('routine-cancel-edit').addEventListener('click', resetRoutineForm);
   function resetForm(focus = false) {
     editing = null; $('plan-form').reset(); $('editor-title').textContent = 'Add a plan'; $('preview-plan').textContent = 'Review new plan'; $('cancel-edit').hidden = true;
     renderOutfitOptions(null);
@@ -144,7 +328,12 @@
     try {
       const existing = state.events.find(item => item.id === (operation.id || operation.event.id));
       if (operation.type !== 'delete') D.validateNewOutfitReference(existing, operation.event, wardrobeState);
-      const proposal = D.propose(state, operation, wardrobeState), before = state.events.find(item => item.id === (operation.id || operation.event.id));
+      const proposal = D.propose(state, operation, wardrobeState);
+      if (routineState) {
+        const routineReport = RU.conflictReport(proposal.after.events, routineState.routines);
+        if (routineReport.unresolved.length) throw new Error('A weekly routine still needs a daylight-saving choice. Resolve it before changing calendar plans.');
+      }
+      const before = state.events.find(item => item.id === (operation.id || operation.event.id));
       $('review-diff').replaceChildren(version('Before', before), version('After', operation.type === 'delete' ? null : operation.event));
       const outfitNote = operation.event?.outfit ? ' The outfit and garment names are saved only in this browser on this device.' : '';
       openReview({ proposal, operation }, operation.type === 'delete' ? 'Delete this plan?' : operation.type === 'create' ? 'Add this plan?' : 'Save these changes?', `Nothing changes until you confirm. All times use your browser’s timezone.${outfitNote}`, operation.type === 'delete' ? 'Confirm deletion' : 'Confirm and save');
@@ -155,7 +344,11 @@
   }
   async function saveCalendarChange(pending) {
     const save = () => navigator.locks.request(D.KEY, () => {
+      const currentRoutines = RU.createStore(window.localStorage).load();
+      if (currentRoutines.token !== routineToken) { routineStale = true; throw new Error('Routines changed in another tab. Reload routines before changing overlapping plans.'); }
       const next = D.apply(state, pending.proposal, wardrobeState);
+      const report = RU.conflictReport(next.events, currentRoutines.state.routines);
+      if (report.unresolved.length) throw new Error('A weekly routine still needs a daylight-saving choice. Resolve it before changing calendar plans.');
       return store.save(next, pending.token);
     });
     if (pending.operation.type === 'undo') return save();
@@ -195,7 +388,7 @@
     try { store ||= D.createStore(window.localStorage); const saved = store.load(); state = saved.state; token = saved.token; message('Your plans are saved on this device.'); }
     catch (e) { error(e.message); }
     if (!navigator.locks && state) error('This browser cannot safely coordinate device saving. Use a current browser over localhost or HTTPS. Your saved plans remain readable.');
-    resetForm(); render();
+    loadRoutines(); resetForm(); resetRoutineForm(); render();
   }
   function refreshWardrobe() {
     try {
@@ -271,6 +464,11 @@
   });
   $('previous-month').addEventListener('click', () => shiftMonth(-1)); $('next-month').addEventListener('click', () => shiftMonth(1)); $('today').addEventListener('click', () => chooseDate(today, true)); $('reload-plans').addEventListener('click', reviewReload);
   window.addEventListener('storage', event => {
+    if (event.key === RU.KEY || event.key === null) {
+      routineStale = true; routinePreview = null;
+      if (!busy) { $('routine-preview').hidden = true; routineError('Routines changed in another tab or site data was cleared. Reload routines before continuing; this tab will not overwrite the saved copy.'); }
+      controls(); if (event.key === RU.KEY) return;
+    }
     if (event.key === W.KEY || event.key === null) {
       refreshWardrobe(); renderAgenda();
       if (editing) renderOutfitOptions(state?.events.find(item => item.id === editing));
