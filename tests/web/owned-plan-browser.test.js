@@ -19,6 +19,28 @@ function deferred() {
 }
 function summary(id, revision = 1) { return { plan_id: id, revision, title: '<script>not a trusted title</script>' }; }
 
+function movedPlan(revision, start = item.start) {
+  return { plan_id: 'plan-a', revision, items: [{ ...item, start, end: new Date(Date.parse(start) + 60 * 60 * 1000).toISOString() }] };
+}
+
+function proposalFor(plan, newStart, proposalId = 'proposal-1') {
+  const before = plan.items[0];
+  return {
+    plan_id: plan.plan_id,
+    proposal_id: proposalId,
+    base_revision: plan.revision,
+    changes: [{ before, after: { ...before, start: newStart, end: new Date(Date.parse(newStart) + 60 * 60 * 1000).toISOString() } }],
+    explanation: 'Move this plan item to the requested time.',
+  };
+}
+
+async function selectedPlanController(apiClient, options = {}) {
+  const controller = createController({ apiClient, getRange: () => range, ...options });
+  await controller.refresh();
+  await controller.selectPlan('plan-a');
+  return controller;
+}
+
 test('classic browser script can coexist with other app-level lexical declarations', () => {
   const source = fs.readFileSync(require.resolve('../../apps/web/owned-plan-browser.js'), 'utf8');
   const context = vm.createContext({});
@@ -201,4 +223,201 @@ test('destroy aborts in-flight work and suppresses later state callbacks', async
   pending.resolve({ plans: [summary('late')], next_after: null });
   assert.equal(await refresh, false);
   assert.deepEqual(states, ['idle', 'loading']);
+});
+
+test('account move preview is server-backed, confirmation is literal, and cancel never applies', async () => {
+  const remote = movedPlan(2);
+  const calls = [];
+  let keys = 0;
+  const apiClient = {
+    async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+    async readPlan(id) { calls.push(['read', id]); return { ...remote, plan_id: id }; },
+    async previewMove(id, change, options) {
+      calls.push(['preview', id, change, options.signal instanceof AbortSignal]);
+      assert.equal(change.type, 'move_item');
+      return proposalFor(remote, change.new_start, `proposal-${calls.filter(call => call[0] === 'preview').length}`);
+    },
+    async applyProposal() { calls.push(['apply']); return { plan_id: 'plan-a', proposal_id: 'proposal-1', applied_revision: 3 }; },
+  };
+  const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => `key-${++keys}` });
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T12:00:00Z'), true);
+  assert.equal(controller.getState().previewProposal.changes[0].before.start, item.start);
+  assert.equal(controller.getState().previewProposal.changes[0].after.start, '2026-12-02T12:00:00Z');
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  assert.equal(await controller.confirmProposal({ confirmed: false }), false);
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  assert.equal(controller.cancelProposal(), true);
+  assert.equal(controller.getState().previewProposal, null);
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T13:00:00Z'), true);
+  assert.equal(keys, 2, 'a newly generated proposal gets a fresh confirmation key');
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  controller.destroy();
+});
+
+test('confirmed account move retries an uncertain apply with the same key, then rereads the account plan', async () => {
+  let remote = movedPlan(2);
+  const keys = [];
+  const reads = [];
+  let applyAttempt = 0;
+  const apiClient = {
+    async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+    async readPlan(id) { reads.push(id); return { ...remote, plan_id: id }; },
+    async previewMove(id, change) {
+      assert.equal(id, 'plan-a');
+      return proposalFor(remote, change.new_start);
+    },
+    async applyProposal(id, proposalId, options) {
+      applyAttempt++;
+      keys.push(options.idempotencyKey);
+      assert.equal(options.confirmed, true);
+      if (applyAttempt === 1) throw Object.assign(new Error('connection dropped after request'), { kind: 'network' });
+      remote = movedPlan(3, '2026-12-02T12:00:00Z');
+      return { plan_id: id, proposal_id: proposalId, applied_revision: remote.revision };
+    },
+  };
+  let keyCount = 0;
+  const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => `same-retry-key-${++keyCount}` });
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T12:00:00Z'), true);
+  assert.equal(await controller.confirmProposal({ confirmed: true }), false);
+  assert.equal(controller.getState().applyOutcomeUncertain, true);
+  assert.equal(controller.cancelProposal(), false, 'uncertain apply must retain its proposal and retry key');
+  assert.equal(await controller.confirmProposal({ confirmed: true }), true);
+  assert.deepEqual(keys, ['same-retry-key-1', 'same-retry-key-1']);
+  assert.equal(keyCount, 1);
+  assert.equal(reads.length, 2, 'the selected plan is reread after the successful apply');
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().selectedPlan.items[0].start, '2026-12-02T12:00:00Z');
+  assert.equal(controller.getState().previewProposal, null);
+  assert.equal(controller.getState().applyOutcomeUncertain, false);
+  controller.destroy();
+});
+
+test('successful apply remains confirmed when post-apply reread fails and can be safely reselected', async () => {
+  let remote = movedPlan(2);
+  let reads = 0;
+  let applies = 0;
+  const apiClient = {
+    async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+    async readPlan(id) {
+      reads++;
+      if (reads === 2) throw Object.assign(new Error('temporary read outage'), { kind: 'network' });
+      return { ...remote, plan_id: id };
+    },
+    async previewMove(id, change) { return proposalFor(remote, change.new_start); },
+    async applyProposal(id, proposalId) {
+      applies++;
+      remote = movedPlan(3, '2026-12-02T12:00:00Z');
+      return { plan_id: id, proposal_id: proposalId, applied_revision: remote.revision };
+    },
+  };
+  const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => 'confirmed-save-key' });
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T12:00:00Z'), true);
+  assert.equal(await controller.confirmProposal({ confirmed: true }), true, 'server-confirmed apply stays successful despite the view reread failure');
+  assert.equal(applies, 1);
+  assert.equal(controller.getState().status, 'error');
+  assert.equal(controller.getState().selectedPlan, null);
+  assert.equal(controller.getState().previewProposal, null);
+  assert.equal(controller.getState().applyOutcomeUncertain, false);
+  assert.match(controller.getState().notice, /move was saved to your account/i);
+  assert.match(controller.getState().notice, /could not be reloaded/i);
+  assert.equal(controller.getState().error.message, controller.getState().notice);
+  assert.equal(await controller.selectPlan('plan-a'), true, 'the plan can be reopened to fetch current account state');
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().selectedPlan.items[0].start, '2026-12-02T12:00:00Z');
+  assert.equal(applies, 1, 'reselecting only rereads; it never repeats the confirmed apply');
+  controller.destroy();
+});
+
+test('fixed and dependent account events cannot be moved by this workflow', async () => {
+  const fixed = { ...item, fixed: true };
+  const dependent = { ...item, linked_to: 'root-item' };
+  for (const unavailable of [fixed, dependent]) {
+    let previews = 0;
+    const controller = await selectedPlanController({
+      async listPlans() { return { plans: [summary('plan-a')], next_after: null }; },
+      async readPlan(id) { return { plan_id: id, revision: 1, items: [unavailable] }; },
+      async previewMove() { previews++; throw new Error('must not call'); },
+    });
+    assert.equal(await controller.previewMove(unavailable.id, '2026-12-02T12:00:00Z'), false);
+    assert.equal(previews, 0);
+    assert.equal(controller.getState().previewProposal, null);
+    controller.destroy();
+  }
+});
+
+test('move preview rejects silent non-time changes and duration changes', async () => {
+  const newStart = '2026-12-02T12:00:00Z';
+  const mutations = [
+    after => { after.title = 'Unreviewed title change'; },
+    after => { after.kind = 'work'; },
+    after => { after.linked_to = 'another-item'; },
+    after => { after.fixed = true; },
+    after => { after.end = new Date(Date.parse(after.start) + 2 * 60 * 60 * 1000).toISOString(); },
+  ];
+  for (const mutate of mutations) {
+    const remote = movedPlan(2);
+    let applies = 0;
+    const apiClient = {
+      async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+      async readPlan(id) { return { ...remote, plan_id: id }; },
+      async previewMove(id, change) {
+        const proposal = proposalFor(remote, change.new_start);
+        mutate(proposal.changes[0].after);
+        return proposal;
+      },
+      async applyProposal() { applies++; return { plan_id: 'plan-a', proposal_id: 'proposal-1', applied_revision: 3 }; },
+    };
+    const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => 'invalid-preview-key' });
+    assert.equal(await controller.previewMove('evt-1', newStart), false);
+    assert.equal(controller.getState().previewProposal, null);
+    assert.equal(controller.getState().error.kind, 'response');
+    assert.equal(await controller.confirmProposal({ confirmed: true }), false);
+    assert.equal(applies, 0, 'an invalid preview cannot reach the apply adapter');
+    controller.destroy();
+  }
+});
+
+test('stale preview/apply conflicts refresh the selected plan and session loss clears account state', async () => {
+  let remote = movedPlan(2);
+  let failPreview = true;
+  let failApply = false;
+  const apiClient = {
+    async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+    async readPlan(id) { return { ...remote, plan_id: id }; },
+    async previewMove() {
+      if (failPreview) { failPreview = false; remote = movedPlan(3); throw Object.assign(new Error('stale'), { status: 409, kind: 'http' }); }
+      return proposalFor(remote, '2026-12-02T12:00:00Z');
+    },
+    async applyProposal(id, proposalId) {
+      if (failApply) throw Object.assign(new Error('stale'), { status: 409, kind: 'http' });
+      return { plan_id: id, proposal_id: proposalId, applied_revision: remote.revision + 1 };
+    },
+  };
+  const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => 'unique-preview-key' });
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T12:00:00Z'), false);
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().error.kind, 'conflict');
+  assert.equal(controller.getState().previewProposal, null);
+  failApply = true;
+  assert.equal(await controller.previewMove('evt-1', '2026-12-02T12:00:00Z'), true);
+  assert.equal(await controller.confirmProposal({ confirmed: true }), false, 'stale applies are not reported as successful');
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().previewProposal, null);
+  assert.equal(controller.getState().error.kind, 'conflict');
+  controller.destroy();
+
+  const unauthorized = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a')], next_after: null }; },
+    async readPlan(id) { return { ...movedPlan(2), plan_id: id }; },
+    async previewMove() { return proposalFor(movedPlan(2), '2026-12-02T12:00:00Z'); },
+    async applyProposal() { throw Object.assign(new Error('expired session secret'), { kind: 'auth' }); },
+  }, { createIdempotencyKey: () => 'auth-failure-key' });
+  await unauthorized.previewMove('evt-1', '2026-12-02T12:00:00Z');
+  assert.equal(await unauthorized.confirmProposal({ confirmed: true }), false);
+  assert.equal(unauthorized.getState().status, 'unauthenticated');
+  assert.deepEqual(unauthorized.getState().plans, []);
+  assert.equal(unauthorized.getState().selectedPlan, null);
+  assert.equal(unauthorized.getState().previewProposal, null);
+  assert.equal(JSON.stringify(unauthorized.getState()).includes('secret'), false);
+  unauthorized.destroy();
 });

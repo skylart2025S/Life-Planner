@@ -44,6 +44,90 @@
       return node;
     }
 
+    function eventTime(value) {
+      try { return window.CalendarDomain.isoToLocal(value); }
+      catch { return ''; }
+    }
+
+    function eventRow(event, state) {
+      const row = el('li');
+      row.append(el('strong', event.title));
+      row.append(el('span', `${event.kind} · ${formatTime(event.start)}–${formatTime(event.end)}`));
+      if (event.fixed) row.append(el('span', 'Fixed time cannot be moved.'));
+      else if (event.linked_to !== null) row.append(el('span', 'This plan is linked to another item and cannot be moved by itself.'));
+      else {
+        const form = el('form', undefined, 'owned-plan-move-form');
+        const label = el('label', 'Move this plan to a new start time');
+        const input = el('input');
+        input.id = `owned-plan-move-time-${event.id}`;
+        label.htmlFor = input.id;
+        input.type = 'datetime-local';
+        input.required = true;
+        input.min = '2000-01-01T00:00';
+        input.max = '2100-12-31T23:59';
+        input.value = state.moveDraft?.itemId === event.id ? eventTime(state.moveDraft.newStart) : eventTime(event.start);
+        input.disabled = state.previewing || state.applying || !!state.previewProposal || state.selecting;
+        label.append(input);
+        const button = el('button', state.previewing && state.moveDraft?.itemId === event.id ? 'Requesting preview…' : 'Preview this move', 'secondary-button');
+        button.type = 'submit';
+        button.disabled = input.disabled;
+        form.addEventListener('submit', eventSubmit => {
+          eventSubmit.preventDefault();
+          try {
+            const start = window.CalendarDomain.localToISO(input.value);
+            controller?.previewMove(event.id, start).catch(() => {});
+          } catch (error) {
+            status.textContent = error?.message || 'Choose a valid local time for this move.';
+            status.setAttribute('role', 'alert');
+          }
+        });
+        form.append(label, button);
+        row.append(form);
+      }
+      return row;
+    }
+
+    function renderMovePreview(state) {
+      const proposal = state.previewProposal;
+      if (!proposal) return null;
+      const section = el('section', undefined, 'owned-plan-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-preview-title');
+      section.append(el('h4', 'Review this account-plan change', undefined));
+      section.lastChild.id = 'owned-plan-preview-title';
+      section.append(el('p', 'Nothing changes until you confirm this preview. The move is saved to your account plan only.', 'calendar-caption'));
+      const changes = el('ol', undefined, 'owned-plan-preview-changes');
+      for (const change of proposal.changes) {
+        const li = el('li');
+        li.append(el('strong', change.before.title));
+        li.append(el('span', `Before: ${formatTime(change.before.start)}–${formatTime(change.before.end)}`));
+        li.append(el('span', `After: ${formatTime(change.after.start)}–${formatTime(change.after.end)}`));
+        changes.append(li);
+      }
+      section.append(changes, el('p', proposal.explanation, 'calendar-caption'));
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.applyOutcomeUncertain ? 'Retry confirmation safely' : 'Confirm and save account plan', 'primary-button');
+      confirm.type = 'button';
+      confirm.disabled = state.applying || state.selecting;
+      confirm.addEventListener('click', () => controller?.confirmProposal({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel preview', 'cancel-button');
+      cancel.type = 'button';
+      cancel.disabled = state.applying || state.applyOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        const canceled = controller?.cancelProposal();
+        if (!canceled) status.textContent = 'This preview could not be canceled while its request is pending.';
+        else {
+          section.remove();
+          status.textContent = 'Preview canceled. The account plan was not changed.';
+        }
+      });
+      actions.append(confirm, cancel);
+      if (state.applyOutcomeUncertain) {
+        section.append(el('p', 'We could not confirm whether the server saved this move. Retry the same confirmation to safely check its result.', 'calendar-caption'));
+      }
+      section.append(actions);
+      return section;
+    }
+
     function render(state) {
       list.replaceChildren();
       detail.replaceChildren();
@@ -53,18 +137,23 @@
         loading: 'Loading account plans…',
         ready: `Loaded ${state.plans.length} account plan${state.plans.length === 1 ? '' : 's'}. Choose one to open it.`,
         empty: 'No saved account plans were found for this sign-in.',
-        error: state.error?.message || 'Saved account plans could not be loaded. Try again.',
+        error: state.notice || state.error?.message || 'Saved account plans could not be loaded. Try again.',
         unauthenticated: state.error?.message || 'Sign in again to view account plans.',
-        selection: state.selecting ? 'Opening the selected account plan…' : 'Choose a plan to see its events.'
+        selection: state.applying ? 'Saving this confirmed account-plan move…'
+          : state.selecting ? 'Opening or refreshing the selected account plan…'
+            : state.previewing ? 'Requesting a move preview from the account service…'
+              : state.applyOutcomeUncertain ? 'The apply result is uncertain; retry the same confirmation.'
+                : state.error?.message || state.notice || 'Choose a plan to see its events.'
       };
       status.textContent = messages[state.status] || 'Account plans are read-only here.';
-      if (state.status === 'error' || state.status === 'unauthenticated') status.setAttribute('role', 'alert');
+      if (state.status === 'error' || state.status === 'unauthenticated' || state.error) status.setAttribute('role', 'alert');
       else status.setAttribute('role', 'status');
-      loadButton.disabled = state.status === 'loading';
+      loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
       moreButton.hidden = !state.nextAfter;
-      moreButton.disabled = !!state.loadingMore;
+      moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
       if (state.loadingMore) moreButton.textContent = 'Loading…';
       else moreButton.textContent = 'Load more plans';
+      dateInput.disabled = state.selecting || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
 
       for (const plan of state.plans || []) {
         const item = el('li');
@@ -72,7 +161,7 @@
         button.type = 'button';
         button.className = 'owned-plan-choice';
         button.setAttribute('aria-pressed', String(state.selectedPlan?.plan_id === plan.plan_id));
-        button.disabled = !!state.selecting;
+        button.disabled = !!state.selecting || !!state.previewing || !!state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
         button.addEventListener('click', () => controller.selectPlan(plan.plan_id).catch(() => {}));
         item.append(button);
         list.append(item);
@@ -86,14 +175,12 @@
         if (!plan.items.length) detail.append(el('p', 'No events in this seven-day window.', 'calendar-caption'));
         else {
           const events = el('ul', undefined, 'owned-plan-events');
-          for (const event of plan.items) {
-            const row = el('li');
-            row.append(el('strong', event.title));
-            row.append(el('span', `${event.kind} · ${formatTime(event.start)}–${formatTime(event.end)}`));
-            events.append(row);
-          }
+          for (const event of plan.items) events.append(eventRow(event, state));
           detail.append(events);
         }
+        if (state.previewing) detail.append(el('p', 'Preparing a server-validated preview. The account plan has not changed.', 'calendar-caption'));
+        const preview = renderMovePreview(state);
+        if (preview) detail.append(preview);
       }
     }
 
