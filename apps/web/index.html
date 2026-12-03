@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-1"><link rel="stylesheet" href="owned-plans.css?v=owned-plan-browser-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=owned-plan-browser-1" defer></script><script src="owned-plan-browser.js?v=owned-plan-browser-1" defer></script><script src="owned-plans-ui.js?v=owned-plan-browser-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -81,6 +81,23 @@
           <div class="assistant-heading"><h2 id="assistant-title">Planning assistant</h2><span class="assistant-status">Not connected</span></div>
           <p>AI planning is not available in this calendar yet. This screen does not send your plans or messages to an AI service. Your calendar is saved only in this browser and is not connected to an account.</p>
           <details class="assistant-disclosure"><summary>What would be shared when AI is connected?</summary><p>After account sign-in and a saved plan are connected, you will see a clear choice before sending. A request would share every event in the selected plan (its identifier, title, category, start and end times, links to related events in that plan, and fixed-time setting), your message, your timezone, and the current date and time with the configured AI provider. The assistant could suggest a change, but it would not alter your plan until you review and confirm a preview.</p></details>
+        </section>
+        <section id="owned-plans" class="change-panel owned-plans" aria-labelledby="owned-plans-title">
+          <h2 id="owned-plans-title">Account-saved plans</h2>
+          <p class="helper">Browse plans saved to your account. This read-only view is separate from the calendar saved on this device; it never imports or changes local plans.</p>
+          <p id="owned-plans-availability" class="helper" role="status" aria-live="polite">Account sign-in is not configured here. No account request has been made.</p>
+          <div id="owned-plans-controls" hidden>
+            <button id="owned-plans-load" class="secondary-button" type="button">Load account plans</button>
+            <p id="owned-plans-status" class="calendar-caption" role="status" aria-live="polite"></p>
+            <ul id="owned-plans-list" class="owned-plan-list" aria-label="Saved plans"></ul>
+            <button id="owned-plans-more" class="secondary-button" type="button" hidden>Load more plans</button>
+            <div class="owned-plan-read">
+              <label for="owned-plan-week">Show saved plan events from this date</label>
+              <input id="owned-plan-week" type="date" min="2000-01-01" max="2100-12-31">
+              <p class="calendar-caption">Shows the following seven days. Times are displayed in this browser’s timezone. Opening a plan is read-only.</p>
+              <div id="owned-plan-detail" aria-live="polite"></div>
+            </div>
+          </div>
         </section>
       </div>
     </div>
