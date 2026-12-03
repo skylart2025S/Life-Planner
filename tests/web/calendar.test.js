@@ -65,12 +65,12 @@ test('stale, repeated, modified and forged proposals cannot apply', () => {
   const state = create(), proposal = D.propose(state, { type: 'delete', id: 'gym' });
   const applied = D.apply(state, proposal);
   assert.throws(() => D.apply(applied, proposal), /changed/);
-  assert.throws(() => D.apply({ ...state, events: [event('gym', { title: 'Different same revision' })] }, proposal), /changed/);
+  assert.throws(() => D.apply({ ...state, events: [event('gym', { title: 'Different same revision' })] }, proposal), /changed|snapshot/);
   const modified = JSON.parse(JSON.stringify(proposal)); modified.after.events.push(event('surprise'));
   assert.throws(() => D.apply(state, modified), /preview has changed/);
   const forged = JSON.parse(JSON.stringify(proposal)); forged.before.events[0].fixed = true;
   const fixedState = { ...state, events: [event('gym', { fixed: true })] };
-  assert.throws(() => D.apply(fixedState, forged), /fixed/);
+  assert.throws(() => D.apply(fixedState, forged), /fixed|snapshot/);
 });
 test('requires existing IDs for changes and rejects duplicate IDs or unknown operations', () => {
   const state = create();
@@ -81,7 +81,7 @@ test('requires existing IDs for changes and rejects duplicate IDs or unknown ope
 });
 test('strictly validates dates, event fields, state shapes and bounded revisions', () => {
   for (const changes of [{ title: '' }, { title: ' x ' }, { title: '\u0000' }, { title: 'x'.repeat(201) }, { id: 'a/b' }, { kind: 'unknown' }, { fixed: 'false' }, { extra: true }, { start: '2026-11-25T10:00:00Z' }, { start: '2026-02-30T10:00:00.000Z' }, { start: '1999-11-25T10:00:00.000Z' }, { end: '2101-01-01T00:00:00.000Z' }, { end: event().start }, { end: '2026-11-25T09:00:00.000Z' }]) assert.throws(() => create(D.empty(), event('gym', changes)));
-  for (const state of [null, [], {}, { ...D.empty(), version: 3 }, { ...D.empty(), revision: -1 }, { ...D.empty(), revision: 1.5 }, { ...D.empty(), revision: Number.MAX_SAFE_INTEGER + 1 }, { ...D.empty(), surprise: true }, { ...D.empty(), events: [event(), event()] }]) assert.throws(() => D.validate(state));
+  for (const state of [null, [], {}, { ...D.empty(), version: 4 }, { ...D.empty(), revision: -1 }, { ...D.empty(), revision: 1.5 }, { ...D.empty(), revision: Number.MAX_SAFE_INTEGER + 1 }, { ...D.empty(), surprise: true }, { ...D.empty(), events: [event(), event()] }]) assert.throws(() => D.validate(state));
   assert.throws(() => D.propose({ ...D.empty(), revision: Number.MAX_SAFE_INTEGER }, { type: 'create', event: event() }), /limit/);
 });
 test('enforces the 500 event limit without mutating the saved calendar', () => {
@@ -133,7 +133,7 @@ test('oversized serialized state is rejected before it can overwrite readable sa
     start: new Date(Date.UTC(2026, 0, 1, i)).toISOString(),
     end: new Date(Date.UTC(2026, 0, 1, i + 1)).toISOString()
   }));
-  const next = { ...saved.state, revision: saved.state.revision + 1, events };
+  const next = { version: 2, revision: saved.state.revision + 1, events };
   assert.equal(D.validate(next), next);
   assert.ok(JSON.stringify(next).length > 500000);
   assert.throws(() => store.save(next, saved.token), /too large to save/);
@@ -166,20 +166,114 @@ function sampleWardrobe() {
   return { version: 1, revision: 1, garments, outfits: [outfit] };
 }
 
-test('legacy v1 calendar remains readable and upgrades losslessly on its next confirmed write', () => {
+test('legacy v1 calendar remains readable and upgrades losslessly with a one-step journal on confirmed write', () => {
   const storage = memory(), store = D.createStore(storage), oldEvent = event('old', { title: 'Old appointment' });
   const legacy = { version: 1, revision: 4, events: [oldEvent] };
   storage.setItem(D.KEY, JSON.stringify(legacy));
   assert.deepEqual(store.load().state, legacy);
   const proposal = D.propose(legacy, { type: 'update', event: { ...oldEvent, title: 'Renamed appointment' } });
-  assert.equal(proposal.after.version, 2);
+  assert.equal(proposal.after.version, 3);
   assert.equal(proposal.after.events[0].start, oldEvent.start);
   assert.equal(proposal.after.events[0].kind, oldEvent.kind);
   assert.equal(proposal.after.events[0].fixed, oldEvent.fixed);
   const saved = store.save(D.apply(legacy, proposal), JSON.stringify(legacy));
-  assert.equal(saved.state.version, 2);
+  assert.equal(saved.state.version, 3);
   assert.equal(saved.state.revision, 5);
   assert.equal(saved.state.events[0].title, 'Renamed appointment');
+});
+
+test('v2 calendar stays readable without a journal and upgrades atomically on its first confirmed write', () => {
+  const storage = memory(), store = D.createStore(storage), oldEvent = event('old', { title: 'Old v2 plan' });
+  const legacy = { version: 2, revision: 8, events: [oldEvent] }, raw = JSON.stringify(legacy);
+  storage.setItem(D.KEY, raw);
+  const loaded = store.load();
+  assert.deepEqual(loaded.state, legacy);
+  assert.equal(loaded.token, raw);
+  assert.throws(() => D.proposeUndo(loaded.state), /no recent calendar change/);
+  assert.equal(storage.getItem(D.KEY), raw);
+  const proposal = D.propose(loaded.state, { type: 'update', event: { ...oldEvent, title: 'Edited v2 plan' } });
+  assert.equal(proposal.after.version, 3);
+  assert.equal(proposal.after.undo.baseRevision, 8);
+  assert.equal(proposal.after.undo.committedRevision, 9);
+  assert.equal(storage.getItem(D.KEY), raw); // preview is no-write
+  const saved = store.save(D.apply(loaded.state, proposal), loaded.token);
+  assert.equal(saved.state.revision, 9);
+  assert.deepEqual(store.load(), saved);
+  assert.deepEqual(D.apply(saved.state, D.proposeUndo(saved.state)).events, [oldEvent]);
+});
+
+test('one-step undo reverses create, edit/move, and delete while preserving unrelated plans', () => {
+  const original = event('gym', { title: 'Original gym' });
+  const unrelated = event('study', { title: 'Study', kind: 'study', start: '2026-11-25T11:00:00.000Z', end: '2026-11-25T12:00:00.000Z' });
+  const baseline = create(create(D.empty(), original), unrelated);
+  const move = { ...original, title: 'New gym', start: '2026-11-26T10:00:00.000Z', end: '2026-11-26T11:00:00.000Z' };
+  const edited = D.apply(baseline, D.propose(baseline, { type: 'update', event: move }));
+  const preview = D.proposeUndo(edited);
+  assert.equal(preview.after.revision, edited.revision + 1);
+  assert.deepEqual(preview.after.events.find(item => item.id === 'gym'), original);
+  assert.deepEqual(preview.after.events.find(item => item.id === 'study'), unrelated);
+  assert.deepEqual(edited.events.find(item => item.id === 'gym'), move); // preview does not mutate
+  const restored = D.apply(edited, preview);
+  assert.deepEqual(restored.events, baseline.events);
+  assert.deepEqual(restored.events.find(item => item.id === 'gym'), original);
+  assert.deepEqual(restored.events.find(item => item.id === 'study'), unrelated);
+  assert.equal(restored.undo, null);
+  assert.throws(() => D.proposeUndo(restored), /no recent calendar change/);
+
+  const deleted = D.apply(baseline, D.propose(baseline, { type: 'delete', id: 'gym' }));
+  const undelete = D.apply(deleted, D.proposeUndo(deleted));
+  assert.deepEqual(undelete.events, baseline.events);
+  assert.deepEqual(undelete.events.find(item => item.id === 'gym'), original);
+  assert.deepEqual(undelete.events.find(item => item.id === 'study'), unrelated);
+
+  const created = D.apply(D.empty(), D.propose(D.empty(), { type: 'create', event: original }));
+  const removeCreated = D.apply(created, D.proposeUndo(created));
+  assert.deepEqual(removeCreated.events, []);
+  assert.equal(removeCreated.revision, 2);
+});
+
+test('undo restores exact linked outfit snapshots and leaves no write until its preview is confirmed', () => {
+  const wardrobe = sampleWardrobe(), link = D.linkedOutfit('outfit-1', wardrobe);
+  const linked = event('gym', { outfit: link });
+  const prior = create(D.empty(), linked, wardrobe), storage = memory(), store = D.createStore(storage);
+  const first = store.save(prior, null), moved = { ...linked, title: 'Moved workout', start: '2026-11-26T10:00:00.000Z', end: '2026-11-26T11:00:00.000Z' };
+  const movedState = D.apply(first.state, D.propose(first.state, { type: 'update', event: moved }));
+  const committedMove = store.save(movedState, first.token), rawBeforeUndo = committedMove.token;
+  const preview = D.proposeUndo(committedMove.state);
+  assert.deepEqual(preview.after.events[0], linked);
+  assert.equal(storage.getItem(D.KEY), rawBeforeUndo); // cancel leaves storage exactly as-is
+  assert.deepEqual(store.load(), committedMove);
+  const confirmed = store.save(D.apply(committedMove.state, preview), rawBeforeUndo);
+  assert.deepEqual(confirmed.state.events[0].outfit, link);
+  assert.deepEqual(confirmed.state.events[0], linked);
+});
+
+test('undo rejects stale previews and storage tokens and repeat undo without overwriting newer data', () => {
+  const storage = memory(), firstTab = D.createStore(storage), secondTab = D.createStore(storage);
+  const staleSecondTab = secondTab.load();
+  const created = firstTab.save(create(), null);
+  const undoPreview = D.proposeUndo(created.state);
+  assert.throws(() => D.apply(D.apply(created.state, D.propose(created.state, { type: 'update', event: event('gym', { title: 'Changed again' }) })), undoPreview), /changed/);
+  const undone = D.apply(created.state, undoPreview);
+  assert.throws(() => secondTab.save(undone, staleSecondTab.token), /another tab/);
+  assert.deepEqual(firstTab.load(), created);
+  const confirmedUndo = firstTab.save(undone, created.token);
+  assert.throws(() => D.proposeUndo(confirmedUndo.state), /no recent calendar change/);
+  assert.throws(() => D.apply(confirmedUndo.state, undoPreview), /changed since this preview|no recent calendar change/);
+  assert.deepEqual(firstTab.load(), confirmedUndo);
+});
+
+test('invalid or corrupt undo journal and quota failures fail closed without changing saved data', () => {
+  const storage = memory(), store = D.createStore(storage), saved = store.save(create(), null), original = saved.token;
+  const malformed = JSON.parse(original); malformed.undo.afterEvent.title = 'different from saved event';
+  storage.setItem(D.KEY, JSON.stringify(malformed));
+  assert.throws(() => store.load(), /unreadable/);
+  assert.equal(storage.getItem(D.KEY), JSON.stringify(malformed));
+  storage.setItem(D.KEY, original);
+  const proposal = D.proposeUndo(store.load().state), next = D.apply(store.load().state, proposal);
+  storage.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => store.save(next, original), /Could not save/);
+  assert.equal(storage.getItem(D.KEY), original);
 });
 
 test('outfit preview is device-local and no calendar write occurs until explicit confirmation', () => {
@@ -287,8 +381,13 @@ test('calendar remains usable when wardrobe storage is unavailable and UI disclo
   const state = D.empty();
   assert.equal(D.apply(state, D.propose(state, { type: 'create', event: event() })).events.length, 1);
   const html = fs.readFileSync(path.resolve(__dirname, '../../apps/web/index.html'), 'utf8');
+  const app = fs.readFileSync(path.resolve(__dirname, '../../apps/web/app.js'), 'utf8');
   assert.match(html, /Saved outfit \(optional\)/);
   assert.match(html, /saved only in this browser on this device/i);
+  assert.match(html, /Undo latest change/);
+  assert.match(html, /one-step undo record/);
   assert.match(html, /Remove outfit link/);
   assert.match(html, /wardrobe-domain\.js/);
+  assert.match(app, /This plan is currently deleted\. Undo will restore its saved details\./);
+  assert.match(app, /version\('Current plan', before\)/);
 });

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=outfit-link-1">
-  <script src="calendar-domain.js?v=outfit-link-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="app.js?v=outfit-link-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=calendar-undo-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="app.js?v=calendar-undo-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -15,7 +15,7 @@
   <main>
     <div class="page-label"><div><h1>Calendar</h1><p class="device-label">Saved on this device</p></div><button id="add-plan" class="change-link" type="button">Add a plan <span aria-hidden="true">＋</span></button></div>
     <div id="calendar-error" class="calendar-error" role="alert" hidden></div>
-    <p id="calendar-status" role="status" aria-live="polite"></p>
+    <div class="calendar-status-row"><p id="calendar-status" role="status" aria-live="polite"></p><button id="undo-calendar-change" class="text-button" type="button" hidden>Undo latest change</button></div>
     <div class="planner-layout">
       <section class="calendar" id="week" aria-labelledby="week-title" tabindex="-1">
         <div class="calendar-toolbar"><button id="previous-month" class="month-arrow" type="button" aria-label="Previous month">‹</button><h2 id="week-title"></h2><button id="next-month" class="month-arrow" type="button" aria-label="Next month">›</button><button id="today" class="text-button" type="button">Today</button></div>
@@ -50,7 +50,7 @@
         </section>
       </div>
     </div>
-    <footer id="about"><p id="event-count"></p><details><summary>About saving on this device</summary><p>Plans are saved only in this browser, on this device. They are not backed up or synced to an account, your wardrobe, or an external calendar. Clearing site data removes them. Each plan reserves its time; overlapping plans are rejected. Dates use your browser’s timezone. Ambiguous or missing daylight-saving times must be changed before saving.</p><button id="reload-plans" class="text-button" type="button">Reload saved plans</button><p>Reloading discards unsaved form changes after confirmation.</p></details></footer>
+    <footer id="about"><p id="event-count"></p><details><summary>About saving on this device</summary><p>Plans and the one-step undo record are saved only in this browser, on this device. Undo is available for the latest confirmed calendar change until another change is confirmed. It previews the reversal and saves it as a new revision only after confirmation. This is not account sync, backup, or an external calendar connection. Clearing site data removes these records. Each plan reserves its time; overlapping plans are rejected. Dates use your browser’s timezone. Ambiguous or missing daylight-saving times must be changed before saving.</p><button id="reload-plans" class="text-button" type="button">Reload saved plans</button><p>Reloading discards unsaved form changes after confirmation.</p></details></footer>
   </main>
   <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-note">
     <h2 id="review-title">Review your change</h2><p id="review-note">Nothing changes until you confirm.</p><div id="review-diff"></div><p id="review-error" role="alert" hidden></p><div class="review-actions"><button id="review-cancel" type="button" class="cancel-button">Cancel</button><button id="review-confirm" type="button" class="primary-button">Confirm and save</button></div>
