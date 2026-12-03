@@ -1,10 +1,10 @@
 # LP-106A — weekly recurrence expansion core
 
 - Updated (UTC): 2026-12-03
-- Milestone/state: M3 prerequisite / LP-106A core accepted for PR
+- Milestone/state: M3 prerequisite / LP-106A integrated
 - Owner / independent reviewer / coordinator: weekly recurrence specialist / AI meeting reviewer / coordinator
 - Base branch/commit: `main` at `cf40f78bbe3f038b43519b77fd0abbe7a25f018b`
-- Task branch / implementation head: `agent/LP-106A-weekly-recurrence-core` / pending commit
+- Implementation branch / commit: `agent/LP-106A-weekly-recurrence-core` / `d17488085b5e1f7ac725a041ef77d2f1c6369750`
 - Owned files: `apps/web/recurrence-domain.js`, `tests/web/recurrence.test.js`; coordinator documentation in this report, backlog and status
 - Dependencies and contract decisions: LP-106A split from LP-106; weekly-only bounded expansion, explicit IANA timezone and DST ambiguity results, no persistence or UI
 - Authorization: user authorizes push, PR and normal merge after independent review and passing current-head checks; deployments and purchases are not authorized
@@ -32,11 +32,12 @@ This slice supplies a deterministic weekly recurrence expansion core for future 
 - Local browser checks: `node --check apps/web/recurrence-domain.js`; `node --test tests/web/*.test.js` — 55 passed, 0 failed; `git diff --check` — passed.
 - Python suite: `python3 -m unittest discover -s tests -v` attempted; 104 tests discovered, 29 skipped, 41 errors due missing environment dependencies `psycopg` and `httpx`. No dependency installation was attempted.
 - Independent review: accepted after verifying the exact source/test hashes and fixing two findings: DST gap options now report actual offsets at their candidate instants; UTC year range checks cover candidate instants, ambiguity options and duration ends. Reviewer independently ran 11/11 focused tests.
-- Remote CI / PR / integration: pending.
+- PR: [#25](https://github.com/skylart2025S/Life-Planner/pull/25), merged normally. Both required checks passed on exact head `d17488085b5e1f7ac725a041ef77d2f1c6369750` (runs [47027660106](https://github.com/skylart2025S/Life-Planner/actions/runs/47027660106) and [47027668712](https://github.com/skylart2025S/Life-Planner/actions/runs/47027668712)). Merge commit: `359d1f7a846283e1b9e40a5de61ecaaef0872ec1`. Merged-main workflow [run 47027822958](https://github.com/skylart2025S/Life-Planner/actions/runs/47027822958) passed on that commit.
+- Push/PR merge evidence follow-up: this documentation update is on a separate branch and will be sent as a docs-only PR; no further implementation changes.
 - Browser E2E: not performed.
 
 ## Risks, blockers and continuation
 
 - This foundation does not persist recurrence rules or protect against calendar conflicts. LP-106 remains open and explicitly depends on this core.
 - Local Python validation is incomplete because the environment lacks backend dependencies; remote CI should provide the repository's configured full suite.
-- Next: create and push the reviewed implementation branch, verify current-head PR checks and merge normally only after independent coverage and all required checks pass. Then update the report/status with observed integration evidence.
+- Next: continue LP-106 by adding persisted local recurrence rules and an accessible preview/confirm user journey, with stale-tab and storage-error tests; retain explicit device-only disclosure until account-backed storage is implemented.
