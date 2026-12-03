@@ -10,7 +10,7 @@ function rule(changes = {}) {
     durationMinutes: 60, weekdays: [1, 3, 5], ...changes
   };
 }
-function expand(r, start, end) { return R.expandWeekly(r, start, end); }
+function expand(r, start, end, skipped = []) { return R.expandWeekly(r, start, end, skipped); }
 
 test('expansion follows selected local weekdays, inclusive rule bounds and an independent requested range', () => {
   const r = rule({ startDate: '2026-01-07', endDate: '2026-01-14', weekdays: [1, 3, 5] });
@@ -18,6 +18,25 @@ test('expansion follows selected local weekdays, inclusive rule bounds and an in
   assert.deepEqual(expand(r, '2026-01-08', '2026-01-13').map(x => x.date), ['2026-01-09', '2026-01-12']);
   assert.deepEqual(expand(r, '2025-12-01', '2026-01-06'), []);
   assert.deepEqual(expand(r, '2026-01-15', '2026-02-01'), []);
+});
+
+test('per-date exceptions are sorted, bounded weekly dates and omit resolved and DST-unresolved occurrences', () => {
+  const weekly = rule({ startDate: '2026-03-02', endDate: '2026-03-13', weekdays: [1, 3, 5] });
+  const skipped = ['2026-03-09', '2026-03-04'];
+  assert.deepEqual(R.validateSkippedDates(weekly, skipped), ['2026-03-04', '2026-03-09']);
+  assert.deepEqual(expand(weekly, weekly.startDate, weekly.endDate, skipped).map(item => item.date), ['2026-03-02', '2026-03-06', '2026-03-11', '2026-03-13']);
+
+  const gap = rule({ startDate: '2026-03-08', endDate: '2026-03-08', weekdays: [0], localStartTime: '02:30' });
+  assert.equal(expand(gap, gap.startDate, gap.endDate)[0].reason, 'gap');
+  assert.deepEqual(expand(gap, gap.startDate, gap.endDate, ['2026-03-08']), []);
+});
+
+test('per-date exceptions reject invalid, duplicate, out-of-range, and unselected weekdays', () => {
+  const weekly = rule({ startDate: '2026-03-02', endDate: '2026-03-13', weekdays: [1, 3, 5] });
+  for (const dates of [
+    ['2026-02-30'], ['2026-03-04', '2026-03-04'], ['2026-03-16'], ['2026-03-03'], Array(367).fill('2026-03-04')
+  ]) assert.throws(() => R.validateSkippedDates(weekly, dates));
+  assert.throws(() => expand(weekly, weekly.startDate, weekly.endDate, ['2026-03-03']));
 });
 
 test('date expansion handles month/year edges and leap day without host-local date arithmetic', () => {

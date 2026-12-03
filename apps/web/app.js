@@ -43,6 +43,7 @@
     document.querySelectorAll('#calendar-error button').forEach(node => { node.disabled = busy || !!review; });
     const routineLocked = !state || !routineState || stale || routineStale || busy || !!review || !navigator.locks;
     document.querySelectorAll('#routine-form input, #routine-form select, #routine-form button, #routine-list button, #routine-confirm, #routine-preview-cancel').forEach(node => { node.disabled = routineLocked; });
+    document.querySelectorAll('#routine-preview-list input, #routine-preview-list select, #routine-preview-list button, #routine-preview button').forEach(node => { node.disabled = routineLocked; });
     $('routine-confirm').disabled = routineLocked || !routinePreview?.ready;
     if (!navigator.locks) $('routine-storage-help').textContent = 'This browser cannot safely coordinate device saving. Routines are read-only here; use a current browser over localhost or HTTPS.';
     else if (routineStale || stale) $('routine-storage-help').textContent = 'Saved plans or routines changed in another tab. Reload the changed data before continuing.';
@@ -113,6 +114,7 @@
       if (item.routineGenerated) {
         details.append(el('span', `Weekly · ${item.timeZone}`, 'fixed-tag'));
         actions.append(action('Edit routine', () => editRoutine(item.routineId), `Edit routine ${item.title}`));
+        actions.append(action('Skip this date', () => previewRoutineDateOperation('skip-date', item.routineId, item.recurrenceDate), `Skip ${item.recurrenceDate} for ${item.title}`));
       } else actions.append(action('Edit / move', () => editEvent(item), `Edit or move ${item.title}`), action('Delete', () => reviewOperation({ type: 'delete', id: item.id }), `Delete ${item.title}`));
       row.append(tile, details, actions); list.append(row);
     }
@@ -150,6 +152,15 @@
       details.append(el('h3', rule.title), el('p', `${weekdayNamesFor(rule.weekdays)} · ${rule.localStartTime} · ${rule.timeZone}`));
       details.append(el('p', `${rule.startDate} through ${rule.endDate} · ${item.paused ? 'Paused' : 'Repeats weekly on this device'}`));
       if (expanded.unresolved.length) details.append(el('span', `${expanded.unresolved.length} occurrence${expanded.unresolved.length === 1 ? '' : 's'} need a daylight-saving choice before overlapping plans can change.`, 'outfit-unavailable'));
+      if (item.skippedDates.length) {
+        const skipped = el('div', undefined, 'event-actions'); skipped.append(el('span', `Skipped dates: ${item.skippedDates.join(', ')}`));
+        for (const date of item.skippedDates) skipped.append(action(`Restore ${date}`, () => previewRoutineDateOperation('restore-date', rule.id, date), `Restore ${date} for ${rule.title}`));
+        details.append(skipped);
+      }
+      if (!item.paused) for (const occurrence of expanded.unresolved) {
+        const row = el('div', undefined, 'event-actions'); row.append(el('span', `${occurrence.date} · daylight-saving ${occurrence.reason}`));
+        row.append(action('Skip this date', () => previewRoutineDateOperation('skip-date', rule.id, occurrence.date), `Skip ${occurrence.date} for ${rule.title}`)); details.append(row);
+      }
       const actions = el('div', undefined, 'event-actions');
       actions.append(action('Edit routine', () => editRoutine(rule.id), `Edit routine ${rule.title}`));
       actions.append(action(item.paused ? 'Resume' : 'Pause', () => previewRoutineOperation(item.paused ? 'resume' : 'pause', rule.id), `${item.paused ? 'Resume' : 'Pause'} ${rule.title}`));
@@ -184,7 +195,9 @@
       localStartTime: $('routine-time').value, durationMinutes: Number($('routine-duration').value),
       weekdays: [...document.querySelectorAll('[name="routine-weekday"]:checked')].map(box => Number(box.value))
     });
-    return { rule, paused: $('routine-paused').checked, choices: (previous?.choices || []).filter(choice => choice.date >= rule.startDate && choice.date <= rule.endDate) };
+    const weekdays = RU.validateRule(rule).weekdays;
+    const skippedDates = (previous?.skippedDates || []).filter(date => date >= rule.startDate && date <= rule.endDate && weekdays.includes(new Date(`${date}T00:00:00Z`).getUTCDay()));
+    return { rule, paused: $('routine-paused').checked, choices: (previous?.choices || []).filter(choice => choice.date >= rule.startDate && choice.date <= rule.endDate), skippedDates };
   }
   function routineOptionLabel(occurrence, option) {
     const instant = instantLabel(option.instant), offset = option.offsetMinutes >= 0 ? `UTC+${(option.offsetMinutes / 60).toString()}` : `UTC${(option.offsetMinutes / 60).toString()}`;
@@ -198,6 +211,24 @@
       $('routine-preview-title').textContent = `Delete “${preview.title}”?`;
       $('routine-preview-note').textContent = 'This removes the device-only weekly rule and its generated calendar occurrences after you confirm.';
       list.append(el('p', 'No one-off plans are deleted.'));
+    } else if (preview.operation === 'skip-date' || preview.operation === 'restore-date') {
+      $('routine-preview-title').textContent = `${preview.operation === 'skip-date' ? 'Skip' : 'Restore'} ${preview.date} for “${preview.title}”?`;
+      $('routine-preview-note').textContent = preview.operation === 'skip-date' ? 'Only this scheduled local date will be skipped. The weekly rule remains unchanged.' : 'This date will return to the weekly schedule after confirmation. It must not conflict with another plan.';
+      preview.unresolved = preview.generated.filter(occurrence => occurrence.status !== 'resolved').length;
+      const saved = routineState.routines.find(item => item.rule.id === preview.id);
+      const before = saved && RU.previewOccurrences(saved).find(occurrence => occurrence.date === preview.date);
+      const affected = preview.generated.find(occurrence => occurrence.date === preview.date);
+      const beforeLabel = before ? `Before: ${before.status === 'resolved' ? `${instantLabel(before.start)} – ${instantLabel(before.end)}` : `daylight-saving ${before.reason} needs a choice`}. ` : '';
+      const afterLabel = affected ? `After: ${affected.status === 'resolved' ? `${instantLabel(affected.start)} – ${instantLabel(affected.end)}` : `daylight-saving ${affected.reason} needs a choice`}.` : 'After: this date is omitted from the generated calendar.';
+      list.append(el('p', `${beforeLabel}${afterLabel}`));
+      if (preview.operation === 'restore-date' && affected?.status === 'unresolved' && affected.options.length) {
+        const label = el('label', `Choose the time for ${preview.date}`), select = document.createElement('select'); select.required = true;
+        const placeholder = el('option', 'Choose one'); placeholder.value = ''; select.append(placeholder);
+        for (const option of affected.options) { const node = el('option', routineOptionLabel(affected, option)); node.value = option.instant; select.append(node); }
+        const selectedChoice = preview.candidate.choices.find(choice => choice.date === preview.date);
+        select.value = selectedChoice?.instant || '';
+        select.addEventListener('change', () => updateRoutineChoice(preview.date, select.value)); label.append(select); list.append(label);
+      }
     } else if (preview.paused) {
       $('routine-preview-title').textContent = `${preview.operation === 'pause' ? 'Pause' : preview.operation === 'resume' ? 'Resume' : 'Save'} “${preview.title}”`;
       $('routine-preview-note').textContent = preview.operation === 'pause' ? 'Generated weekly occurrences will disappear from the calendar after confirmation. The routine definition stays saved on this device.' : preview.operation === 'resume' ? 'Occurrences will return to the calendar after confirmation if none conflict.' : 'This routine will be saved paused and will not generate calendar occurrences.';
@@ -239,7 +270,7 @@
   }
   function applyRoutineOperation(current, preview) {
     if (preview.operation === 'delete') return RU.removeRoutine(current, preview.id);
-    if (preview.operation === 'pause' || preview.operation === 'resume' || preview.operation === 'save') return RU.replaceRoutine(current, preview.candidate);
+    if (preview.operation === 'pause' || preview.operation === 'resume' || preview.operation === 'save' || preview.operation === 'skip-date' || preview.operation === 'restore-date') return RU.replaceRoutine(current, preview.candidate);
     throw new Error('Unsupported routine operation.');
   }
   function updateRoutineChoice(date, instant) {
@@ -257,9 +288,27 @@
     routinePreview = { operation, id, title: item.rule.title, rule: item.rule, paused: candidate.paused, candidate, generated: RU.previewOccurrences(candidate), unresolved: 0 };
     renderRoutinePreview(); $('routine-preview-title').focus();
   }
+  function previewRoutineDateOperation(operation, id, date) {
+    if (!routineState || stale || routineStale || busy || review || !navigator.locks) return;
+    const item = routineState.routines.find(value => value.rule.id === id); if (!item) return;
+    const skippedDates = new Set(item.skippedDates || []);
+    if (operation === 'skip-date') skippedDates.add(date);
+    else skippedDates.delete(date);
+    const candidate = { ...item, skippedDates: [...skippedDates].sort() };
+    try {
+      candidate.skippedDates = RU.validateSkippedDates(item.rule, candidate.skippedDates);
+      const generated = RU.previewOccurrences(candidate);
+      routinePreview = { operation, id, date, title: item.rule.title, rule: item.rule, paused: candidate.paused, candidate, generated, unresolved: generated.filter(value => value.status !== 'resolved').length };
+      renderRoutinePreview(); $('routine-preview-title').focus();
+    } catch (e) { routineError(e.message); }
+  }
+  const snapshotRoutineConfirmation = preview => ({ ...preview, candidate: RU.snapshotRoutine(preview.candidate) });
   function saveRoutinePreview() {
     if (!routinePreview || !routinePreview.ready || stale || routineStale || busy || !navigator.locks) return;
-    const pending = routinePreview, oldRoutineToken = routineToken, oldCalendarToken = token;
+    let pending;
+    try { pending = snapshotRoutineConfirmation(routinePreview); }
+    catch (e) { $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; return; }
+    const oldRoutineToken = routineToken, oldCalendarToken = token;
     busy = true; controls();
     navigator.locks.request(RU.KEY, () => navigator.locks.request(D.KEY, async () => {
       const latestCalendar = D.createStore(window.localStorage).load();
@@ -273,7 +322,7 @@
       const saved = routineStore.save(next, oldRoutineToken);
       routineState = saved.state; routineToken = saved.token; routinePreview = null; busy = false; $('routine-preview').hidden = true;
       $('routine-error').hidden = true; resetRoutineForm(); renderRoutineList(); render();
-      message(pending.operation === 'delete' ? 'Weekly routine deleted from this device.' : pending.operation === 'pause' ? 'Weekly routine paused on this device.' : pending.operation === 'resume' ? 'Weekly routine resumed on this device.' : 'Weekly routine saved on this device.');
+      message(pending.operation === 'delete' ? 'Weekly routine deleted from this device.' : pending.operation === 'pause' ? 'Weekly routine paused on this device.' : pending.operation === 'resume' ? 'Weekly routine resumed on this device.' : pending.operation === 'skip-date' ? `${pending.date} skipped on this device.` : pending.operation === 'restore-date' ? `${pending.date} restored on this device.` : 'Weekly routine saved on this device.');
     })).catch(e => { routineError(e.message); $('routine-preview-error').textContent = e.message; $('routine-preview-error').hidden = false; }).finally(() => { busy = false; controls(); });
   }
   $('routine-form').addEventListener('submit', event => {

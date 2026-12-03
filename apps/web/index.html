@@ -4,7 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
   <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=calendar-undo-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-core-1" defer></script><script src="recurrence-ui.js?v=weekly-ui-1" defer></script><script src="app.js?v=weekly-ui-1" defer></script>
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=weekly-exceptions-1" defer></script><script src="app.js?v=weekly-exceptions-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -46,7 +46,7 @@
         <section class="change-panel" id="routine-panel" aria-labelledby="routine-title">
           <h2 id="routine-title">Weekly routines</h2>
           <p class="helper">Create a repeating schedule, preview each occurrence, then confirm. Routines are saved only in this browser on this device; they are not account-synced or backed up.</p>
-          <p id="routine-storage-help" class="helper">Routines and DST choices stay in this browser on this device. Clearing site data removes them.</p>
+          <p id="routine-storage-help" class="helper">Routines, skipped dates, and DST choices stay in this browser on this device. Clearing site data removes them. Use “Skip this date” on a routine occurrence to preview a one-date exception.</p>
           <div id="routine-error" class="calendar-error" role="alert" hidden></div>
           <div id="routine-list" aria-live="polite"></div>
           <form id="routine-form">

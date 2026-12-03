@@ -10,6 +10,7 @@
   const KINDS = Object.freeze(['workout', 'study', 'meal', 'clothing', 'personal']);
   const MAX_RANGE_DAYS = 366;
   const MAX_OCCURRENCES = 256;
+  const MAX_SKIPPED_DATES = 366;
   const MIN_YEAR = 2000;
   const MAX_YEAR = 2100;
   const RULE_KEYS = Object.freeze(['id', 'title', 'kind', 'timeZone', 'startDate', 'endDate', 'localStartTime', 'durationMinutes', 'weekdays']);
@@ -111,6 +112,20 @@
       _start: startDate.getTime(), _end: endDate.getTime()
     };
   }
+  function validateSkippedDates(ruleInput, input) {
+    const rule = validateRule(ruleInput);
+    if (!Array.isArray(input) || input.length > MAX_SKIPPED_DATES) fail(`A routine can have no more than ${MAX_SKIPPED_DATES} skipped dates.`);
+    const weekdays = new Set(rule.weekdays), seen = new Set();
+    const skippedDates = input.map(value => {
+      const date = parseDate(value, 'Skipped date');
+      if (value < rule.startDate || value > rule.endDate) fail('A skipped date must be within the routine dates.');
+      if (!weekdays.has(date.getUTCDay())) fail('A skipped date must fall on a selected routine weekday.');
+      if (seen.has(value)) fail('A skipped date cannot be repeated.');
+      seen.add(value);
+      return value;
+    });
+    return skippedDates.sort();
+  }
   function validateRange(rangeStart, rangeEnd) {
     const start = parseDate(rangeStart, 'Range start');
     const end = parseDate(rangeEnd, 'Range end');
@@ -131,8 +146,9 @@
       durationMinutes: rule.durationMinutes
     };
   }
-  function expandWeekly(ruleInput, rangeStart, rangeEnd) {
+  function expandWeekly(ruleInput, rangeStart, rangeEnd, skippedDatesInput = []) {
     const rule = validateRule(ruleInput);
+    const skippedDates = new Set(validateSkippedDates(ruleInput, skippedDatesInput));
     const range = validateRange(rangeStart, rangeEnd);
     const formatter = zoneFormatter(rule.timeZone);
     const [hour, minute] = rule.localStartTime.split(':').map(Number);
@@ -146,6 +162,7 @@
       const date = new Date(day).toISOString().slice(0, 10);
       const utcDate = new Date(day);
       if (!weekdays.has(utcDate.getUTCDay())) continue;
+      if (skippedDates.has(date)) continue;
       const base = occurrenceBase(rule, date);
       const resolved = wallTimeCandidates(utcDate, hour, minute, formatter);
       const inUtcBounds = epoch => {
@@ -177,8 +194,9 @@
   }
 
   return Object.freeze({
-    MAX_RANGE_DAYS, MAX_OCCURRENCES,
+    MAX_RANGE_DAYS, MAX_OCCURRENCES, MAX_SKIPPED_DATES,
     validateRule,
+    validateSkippedDates,
     expandWeekly
   });
 });
