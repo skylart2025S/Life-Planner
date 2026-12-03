@@ -1,7 +1,9 @@
 (function () {
   'use strict';
   const D = window.CalendarDomain;
+  const W = window.Wardrobe;
   const $ = id => document.getElementById(id);
+  const KEEP_EXISTING_SNAPSHOT = '__keep_existing_outfit_snapshot__';
   const kinds = { workout: 'Workout', study: 'Focus', meal: 'Meal', clothing: 'Clothing', personal: 'Personal' };
   const icons = {
     workout: 'M6 6v12m-3-9v6m15-9v12m3-9v6M6 12h12',
@@ -11,6 +13,7 @@
     personal: 'm4 19 5-6 4 3 7-10m-6 0h6v6'
   };
   let state = null, token, store, stale = false, busy = false, editing = null, review = null;
+  let wardrobeState = null, wardrobeError = 'Wardrobe has not been loaded.';
   const today = new Date(); today.setHours(12, 0, 0, 0);
   let selected = bounded(today), month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12);
   function bounded(date) { return new Date(Math.max(new Date(2000, 0, 1, 12).getTime(), Math.min(new Date(2100, 11, 31, 12).getTime(), date.getTime()))); }
@@ -87,23 +90,43 @@
       const row = el('article', undefined, 'agenda-item'), tile = el('div', undefined, `agenda-icon ${item.kind}`); tile.append(icon(item.kind));
       const details = el('div', undefined, 'agenda-details'); details.append(el('h3', item.title), el('p', `${instantLabel(item.start)} – ${instantLabel(item.end)}`));
       if (item.fixed) details.append(el('span', 'Fixed time', 'fixed-tag'));
+      const outfit = D.outfitStatus(item, wardrobeState);
+      if (outfit.status !== 'none') {
+        const linked = el('div', undefined, `event-outfit ${outfit.status}`);
+        linked.append(el('strong', `Outfit: ${outfit.link.name}`), el('span', outfit.link.garments.map(garment => garment.name).join(' · ')));
+        if (outfit.status === 'unavailable') linked.append(el('span', 'Unavailable in the saved wardrobe. These recorded details remain with this plan.', 'outfit-unavailable'));
+        else if (outfit.status === 'changed') linked.append(el('span', 'The saved outfit has changed. This plan keeps the outfit and garment details recorded when it was linked.', 'outfit-changed'));
+        details.append(linked);
+      }
       const actions = el('div', undefined, 'event-actions'); actions.append(action('Edit / move', () => editEvent(item), `Edit or move ${item.title}`), action('Delete', () => reviewOperation({ type: 'delete', id: item.id }), `Delete ${item.title}`)); row.append(tile, details, actions); list.append(row);
     }
   }
   function resetForm(focus = false) {
     editing = null; $('plan-form').reset(); $('editor-title').textContent = 'Add a plan'; $('preview-plan').textContent = 'Review new plan'; $('cancel-edit').hidden = true;
+    renderOutfitOptions(null);
     $('plan-start').value = `${key(selected)}T09:00`; $('plan-end').value = `${key(selected)}T10:00`; controls();
     if (focus) $('plan-title').focus();
   }
   function editEvent(item) {
     if (!state || stale || busy || review) return;
     editing = item.id; $('plan-title').value = item.title; $('plan-kind').value = item.kind; $('plan-start').value = D.isoToLocal(item.start); $('plan-end').value = D.isoToLocal(item.end); $('plan-fixed').checked = item.fixed;
+    refreshWardrobe(); renderOutfitOptions(item);
     $('editor-title').textContent = 'Edit or move plan'; $('preview-plan').textContent = 'Review changes'; $('cancel-edit').hidden = false; controls(); $('plan-title').focus();
   }
   function version(label, item) {
     const section = el('section', undefined, 'review-version'); section.append(el('h3', label));
     if (!item) section.append(el('p', label === 'Before' ? 'No plan yet' : 'Plan will be removed'));
-    else section.append(el('strong', item.title), el('p', `${instantLabel(item.start)} – ${instantLabel(item.end)}`), el('p', `${kinds[item.kind]} · ${item.fixed ? 'Fixed time' : 'Flexible time'}`));
+    else {
+      section.append(el('strong', item.title), el('p', `${instantLabel(item.start)} – ${instantLabel(item.end)}`), el('p', `${kinds[item.kind]} · ${item.fixed ? 'Fixed time' : 'Flexible time'}`));
+      if (item.outfit) {
+        const linked = el('div', undefined, 'event-outfit');
+        linked.append(el('strong', `Outfit: ${item.outfit.name}`), el('span', item.outfit.garments.map(garment => garment.name).join(' · ')));
+        const status = D.outfitStatus(item, wardrobeState).status;
+        if (status === 'unavailable') linked.append(el('span', 'Unavailable in the saved wardrobe; the recorded link will be preserved.', 'outfit-unavailable'));
+        else if (status === 'changed') linked.append(el('span', 'The saved outfit has changed; this preview keeps the recorded details.', 'outfit-changed'));
+        section.append(linked);
+      } else section.append(el('p', 'No linked outfit'));
+    }
     return section;
   }
   function openReview(details, title, note, label) {
@@ -114,10 +137,31 @@
   function reviewOperation(operation) {
     if (!state || stale || busy || review || !navigator.locks) return;
     try {
-      const proposal = D.propose(state, operation), before = state.events.find(item => item.id === (operation.id || operation.event.id));
+      const existing = state.events.find(item => item.id === (operation.id || operation.event.id));
+      if (operation.type !== 'delete') D.validateNewOutfitReference(existing, operation.event, wardrobeState);
+      const proposal = D.propose(state, operation, wardrobeState), before = state.events.find(item => item.id === (operation.id || operation.event.id));
       $('review-diff').replaceChildren(version('Before', before), version('After', operation.type === 'delete' ? null : operation.event));
-      openReview({ proposal, operation }, operation.type === 'delete' ? 'Delete this plan?' : operation.type === 'create' ? 'Add this plan?' : 'Save these changes?', 'Nothing changes until you confirm. All times use your browser’s timezone.', operation.type === 'delete' ? 'Confirm deletion' : 'Confirm and save');
+      const outfitNote = operation.event?.outfit ? ' The outfit and garment names are saved only in this browser on this device.' : '';
+      openReview({ proposal, operation }, operation.type === 'delete' ? 'Delete this plan?' : operation.type === 'create' ? 'Add this plan?' : 'Save these changes?', `Nothing changes until you confirm. All times use your browser’s timezone.${outfitNote}`, operation.type === 'delete' ? 'Confirm deletion' : 'Confirm and save');
     } catch (e) { error(e.message); }
+  }
+  function hasNewOutfitLink(previous, next) {
+    return !!next?.outfit && JSON.stringify(previous?.outfit || null) !== JSON.stringify(next.outfit);
+  }
+  async function saveCalendarChange(pending) {
+    const save = () => navigator.locks.request(D.KEY, () => {
+      const next = D.apply(state, pending.proposal, wardrobeState);
+      return store.save(next, pending.token);
+    });
+    const previous = pending.operation.type === 'delete' ? null : state.events.find(item => item.id === pending.operation.event.id);
+    if (!hasNewOutfitLink(previous, pending.operation.event)) return save();
+    // Lock wardrobe first, then calendar, matching the one-way dependency. This
+    // prevents another tab invalidating the selected outfit between its final
+    // validation and the calendar write.
+    return navigator.locks.request(W.KEY, async () => {
+      refreshWardrobe();
+      return save();
+    });
   }
   function closeReview() {
     if (!review || busy) return;
@@ -129,18 +173,51 @@
     $('review-diff').replaceChildren(); openReview({ reload: true }, 'Reload saved plans?', 'Unsaved form changes will be discarded. Saved plans will not be deleted.', 'Reload saved plans');
   }
   function load() {
+    refreshWardrobe();
     stale = false; state = null; token = undefined;
     try { store ||= D.createStore(window.localStorage); const saved = store.load(); state = saved.state; token = saved.token; message('Your plans are saved on this device.'); }
     catch (e) { error(e.message); }
     if (!navigator.locks && state) error('This browser cannot safely coordinate device saving. Use a current browser over localhost or HTTPS. Your saved plans remain readable.');
     resetForm(); render();
   }
+  function refreshWardrobe() {
+    try {
+      const saved = W.createStore(window.localStorage).read();
+      wardrobeState = saved.state; wardrobeError = '';
+    } catch (e) { wardrobeState = null; wardrobeError = e.message; }
+  }
+  function renderOutfitOptions(original) {
+    const select = $('plan-outfit'); select.replaceChildren();
+    const none = el('option', wardrobeState?.outfits.length ? 'No linked outfit' : 'No saved outfits on this device'); none.value = ''; select.append(none);
+    if (wardrobeState) for (const outfit of wardrobeState.outfits) {
+      const link = D.linkedOutfit(outfit.id, wardrobeState);
+      const option = el('option', `${link.name} · ${link.garments.map(garment => garment.name).join(' / ')}`); option.value = outfit.id; select.append(option);
+    }
+    const current = original?.outfit;
+    const currentStatus = original?.outfit ? D.outfitStatus(original, wardrobeState).status : 'none';
+    if (current && currentStatus !== 'available') {
+      const label = currentStatus === 'changed' ? `Keep recorded outfit: ${current.name} (saved outfit changed)` : `Keep unavailable outfit: ${current.name}`;
+      const option = el('option', label); option.value = KEEP_EXISTING_SNAPSHOT; select.append(option);
+      select.value = KEEP_EXISTING_SNAPSHOT;
+    } else if (current) select.value = current.id;
+    $('remove-outfit-link').hidden = !current;
+    $('outfit-choice-help').textContent = wardrobeError
+      ? 'The saved wardrobe cannot be read. Existing outfit details stay attached; new links are disabled.'
+      : currentStatus === 'changed'
+        ? 'The saved outfit has changed. This plan keeps the recorded outfit details unless you choose a current outfit or remove the link.'
+        : currentStatus === 'unavailable'
+          ? 'This outfit is no longer available. Its recorded details stay with the plan unless you choose a current outfit or remove the link.'
+          : 'Optional. Only currently saved outfits can be linked. This link and its garment names stay in this browser only.';
+  }
   $('plan-form').addEventListener('submit', event => {
     event.preventDefault(); if (!state || stale || busy || review) return;
     try {
       // Preserve exact instants of fixed events while explicitly unlocking them.
       const existing = state.events.find(item => item.id === editing);
+      const choice = $('plan-outfit').value;
+      const outfit = choice === KEEP_EXISTING_SNAPSHOT ? existing?.outfit : choice ? D.linkedOutfit(choice, wardrobeState) : undefined;
       const next = { id: editing || crypto.randomUUID(), title: $('plan-title').value.trim(), kind: $('plan-kind').value, start: existing?.fixed ? existing.start : D.localToISO($('plan-start').value), end: existing?.fixed ? existing.end : D.localToISO($('plan-end').value), fixed: $('plan-fixed').checked };
+      if (outfit) next.outfit = outfit;
       reviewOperation({ type: editing ? 'update' : 'create', event: next });
     } catch (e) { error(e.message); }
   });
@@ -152,8 +229,7 @@
     if (!state || stale || !navigator.locks) return;
     busy = true; controls();
     try {
-      const next = D.apply(state, pending.proposal);
-      const saved = await navigator.locks.request(D.KEY, () => store.save(next, pending.token));
+      const saved = await saveCalendarChange(pending);
       state = saved.state; token = saved.token; busy = false; closeReview();
       if (pending.operation.type !== 'delete') { const start = new Date(pending.operation.event.start); selected = bounded(new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12)); month = new Date(selected.getFullYear(), selected.getMonth(), 1, 12); }
       resetForm(); render(); message(pending.operation.type === 'delete' ? 'Plan deleted from this device.' : 'Plan saved on this device.'); $('plan-title').focus();
@@ -164,8 +240,24 @@
   $('review-dialog').addEventListener('cancel', event => { event.preventDefault(); closeReview(); });
   $('review-dialog').addEventListener('close', () => { if (!$('review-dialog').open && review && !busy) closeReview(); });
   $('add-plan').addEventListener('click', () => resetForm(true)); $('cancel-edit').addEventListener('click', () => resetForm(true));
+  $('plan-outfit').addEventListener('change', () => {
+    const original = state?.events.find(item => item.id === editing);
+    $('remove-outfit-link').hidden = !$('plan-outfit').value;
+    if (!$('plan-outfit').value && original?.outfit) $('outfit-choice-help').textContent = 'The outfit link will be removed when you confirm this calendar change.';
+  });
+  $('remove-outfit-link').addEventListener('click', () => {
+    $('plan-outfit').value = ''; $('remove-outfit-link').hidden = true;
+    $('outfit-choice-help').textContent = 'The outfit link will be removed when you confirm this calendar change.';
+    $('plan-outfit').focus();
+  });
   $('previous-month').addEventListener('click', () => shiftMonth(-1)); $('next-month').addEventListener('click', () => shiftMonth(1)); $('today').addEventListener('click', () => chooseDate(today, true)); $('reload-plans').addEventListener('click', reviewReload);
   window.addEventListener('storage', event => {
+    if (event.key === W.KEY || event.key === null) {
+      refreshWardrobe(); renderAgenda();
+      if (editing) renderOutfitOptions(state?.events.find(item => item.id === editing));
+      message('Wardrobe updated. Existing calendar links stay attached; unavailable outfits are shown with their recorded details.');
+      if (event.key === W.KEY) return;
+    }
     if (event.key !== D.KEY && event.key !== null) return;
     stale = true; if (!busy) closeReview(); error('Your calendar changed in another tab. Reload saved plans to continue. Your unsaved form stays here until you choose to reload.'); controls();
   });

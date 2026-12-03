@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=ai-disclosure-1">
-  <script src="calendar-domain.js?v=saved-1" defer></script><script src="app.js?v=saved-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=outfit-link-1">
+  <script src="calendar-domain.js?v=outfit-link-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="app.js?v=outfit-link-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -32,6 +32,10 @@
           <form id="plan-form">
             <label for="plan-title">Plan name</label><input id="plan-title" name="title" maxlength="120" required autocomplete="off" placeholder="e.g. Evening gym">
             <label for="plan-kind">Category</label><select id="plan-kind" name="kind"><option value="personal">Personal</option><option value="workout">Workout</option><option value="study">Focus</option><option value="meal">Meal</option><option value="clothing">Clothing</option></select>
+            <label for="plan-outfit">Saved outfit (optional)</label><select id="plan-outfit" name="outfit"><option value="">No linked outfit</option></select>
+            <p id="outfit-choice-help" class="helper">Only outfits already saved in your wardrobe can be linked.</p>
+            <button id="remove-outfit-link" class="cancel-button" type="button" hidden>Remove outfit link</button>
+            <p class="calendar-caption outfit-device-note">Outfit links and recorded garment names are saved only in this browser on this device. They are not account-synced.</p>
             <label for="plan-start">Starts</label><input id="plan-start" name="start" type="datetime-local" min="2000-01-01T00:00" max="2100-12-31T23:59" required>
             <label for="plan-end">Ends</label><input id="plan-end" name="end" type="datetime-local" min="2000-01-01T00:00" max="2100-12-31T23:59" required>
             <label class="fixed-control" for="plan-fixed"><input id="plan-fixed" name="fixed" type="checkbox">Keep this time fixed</label>
