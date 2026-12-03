@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-03
 
-**Status:** Implementation and independent review complete; pull request/CI pending.
+**Status:** Merged after independent review; implementation and merged-main CI passed.
 
 ## Acceptance
 
@@ -34,4 +34,6 @@ This is an unused transport module: the visible calendar and wardrobe remain dev
 
 ## Integration
 
-PR, remote checks, merge, and merged-main checks will be recorded here after observation.
+- PR [#19](https://github.com/skylart2025S/Life-Planner/pull/19) merged normally on 2026-12-03. Reviewed implementation head: `b15c4720960912369562540942a8c35c120d6f7f`; merge commit: `19d494d54a76b509b7cd1f4a4366f6ad6bec2cab`.
+- Both required PR checks passed before merge (runs `47002422979` and `47002380775`). Merged-main run [`47002575629`](https://github.com/skylart2025S/Life-Planner/actions/runs/47002575629) completed successfully with all jobs green.
+- Integration is limited to the reusable transport module and offline tests. The product UI remains device-only; no session issuer, browser wiring, live provider call, paid usage, or deployment was added.
