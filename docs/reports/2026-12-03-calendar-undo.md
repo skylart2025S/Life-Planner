@@ -26,7 +26,13 @@ Independent review accepted the final implementation with no blocking findings a
 | `apps/web/calendar.css` | `b580e84d5d66e66ac0b3934e92b47e6426e2da7cadf8adbb6e146df1ceb01d8d` |
 | `tests/web/calendar.test.js` | `312c964787943610370776ec43407a72c80a5878089d8086fb498d220493f895` |
 
-Local validation: `node --test tests/web/*.test.js` passed **44/44**; `node --check apps/web/app.js` and `node --check apps/web/calendar-domain.js` passed; `git diff --check` passed. No interactive-browser end-to-end test was performed. Remote PR checks have not yet been observed.
+Local validation: `node --test tests/web/*.test.js` passed **44/44**; `node --check apps/web/app.js` and `node --check apps/web/calendar-domain.js` passed; `git diff --check` passed. No interactive-browser end-to-end test was performed.
+
+## Integration
+
+- PR [#23](https://github.com/skylart2025S/Life-Planner/pull/23) merged normally on 2026-12-03 as `e5f654c9fa288e68453ef2f861201f0d139a0752`; the reviewed implementation head was `5e3972ecf209fd77be7dd6217ab2b81bab28be9a`.
+- Both required PR test workflows passed on that head: [47019426782](https://github.com/skylart2025S/Life-Planner/actions/runs/47019426782) and [47019473360](https://github.com/skylart2025S/Life-Planner/actions/runs/47019473360). The merged-main Foundation checks [run 47019652877](https://github.com/skylart2025S/Life-Planner/actions/runs/47019652877) also passed, including PostgreSQL, browser, and demo checks.
+- Integration remains limited to device-local one-operation undo. No live AI, paid usage, account-backed persistence, cross-device history, or deployment was added.
 
 ## Limits
 
