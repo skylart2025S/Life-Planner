@@ -21,7 +21,7 @@
   function notice(message) { $('error').hidden = true; $('feedback').textContent = message; }
   function controls() {
     const locked = !state || stale || busy || !!confirmation || !navigator.locks;
-    document.querySelectorAll('#item-form input, #item-form select, #item-form button, #outfit-form input, #outfit-form select, #outfit-form button, #garments button, #outfits button, #confirm-outfit').forEach(node => { node.disabled = locked; });
+    document.querySelectorAll('#item-form input, #item-form select, #item-form button, #outfit-form input, #outfit-form select, #outfit-form button, #finder-form select, #finder-form button, #suggestions button, #garments button, #outfits button, #confirm-outfit').forEach(node => { node.disabled = locked; });
     $('clear').disabled = token === undefined || stale || busy || !!confirmation || !navigator.locks;
     $('reload').disabled = busy || !!confirmation;
   }
@@ -50,6 +50,17 @@
   $('confirmation-dialog').addEventListener('cancel', event => { event.preventDefault(); confirmation?.(false); });
   $('confirmation-dialog').addEventListener('close', () => { if (!$('confirmation-dialog').open) confirmation?.(false); });
   function cancelPreview() { preview = null; $('outfit-preview').hidden = true; }
+  function showPreview(outfit) {
+    preview = outfit;
+    $('preview-title').textContent = outfit.name; $('preview-items').replaceChildren();
+    for (const garmentId of Object.values(outfit.items)) {
+      const g = state.garments.find(item => item.id === garmentId);
+      if (g) $('preview-items').append(el('li', `${g.name} · ${g.color}`));
+    }
+    $('outfit-preview').hidden = false;
+    notice('Preview ready. The exact garments are listed below and have not been saved.');
+    $('confirm-outfit').focus();
+  }
   function resetItem() { editing = null; $('item-form').reset(); $('item-form-title').textContent = 'Add an item'; $('cancel-edit').hidden = true; }
   function resetOutfit() { outfitId = null; $('outfit-form').reset(); $('new-outfit').hidden = true; cancelPreview(); baseFields(); }
   function baseFields() {
@@ -85,6 +96,8 @@
       card.append(art, el('h3', garment.name), el('p', `${garment.color} · ${labels[garment.category]}`), el('p', garment.occasion === 'any' ? 'Any occasion' : garment.occasion[0].toUpperCase() + garment.occasion.slice(1)), actions);
       $('garments').append(card);
     }
+    $('suggestions').replaceChildren();
+    $('suggestion-message').textContent = '';
     for (const [slot, category] of Object.entries(D.SLOTS)) {
       const select = $(`outfit-${slot}`), selected = select.value;
       select.replaceChildren();
@@ -138,6 +151,23 @@
     for (const slot of Object.keys(D.SLOTS)) $(`outfit-${slot}`).value = o.items[slot] || '';
     $('new-outfit').hidden = false; $('outfit-name').focus(); notice('Outfit opened. Changes are saved only after preview and confirmation.');
   }
+  $('finder-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if (!state || stale || busy || confirmation) return;
+    try {
+      const result = D.suggestOutfits(state, $('finder-occasion').value);
+      $('suggestions').replaceChildren();
+      $('suggestion-message').textContent = result.outfits.length ? `${result.outfits.length} rule-based option${result.outfits.length === 1 ? '' : 's'} from available clothes marked for this occasion or any occasion.` : result.reason;
+      for (const suggestion of result.outfits) {
+        const card = el('article', undefined, 'suggestion-card');
+        const garments = Object.values(suggestion.items).map(id => state.garments.find(g => g.id === id)).filter(Boolean);
+        card.append(el('h3', suggestion.name), el('p', garments.map(g => `${g.name} · ${g.color}`).join(' + ')), action('Preview this outfit', () => showPreview({ id: crypto.randomUUID(), name: suggestion.name, items: { ...suggestion.items } })));
+        $('suggestions').append(card);
+      }
+      if (!result.outfits.length) $('suggestion-message').setAttribute('data-no-match', 'true');
+      else $('suggestion-message').removeAttribute('data-no-match');
+    } catch (e) { $('suggestions').replaceChildren(); $('suggestion-message').textContent = e.message; }
+  });
   async function removeOutfit(o) {
     if (!state || stale || busy || confirmation) return;
     const expected = token;
@@ -160,10 +190,8 @@
     try {
       const slots = $('outfit-base').value === 'onePiece' ? ['onePiece', 'shoes', 'layer'] : ['top', 'bottom', 'shoes', 'layer'];
       const items = Object.fromEntries(slots.filter(slot => $(`outfit-${slot}`).value).map(slot => [slot, $(`outfit-${slot}`).value]));
-      preview = D.validateOutfit({ id: outfitId || crypto.randomUUID(), name: $('outfit-name').value.trim(), items }, state.garments);
-      $('preview-title').textContent = preview.name; $('preview-items').replaceChildren();
-      for (const id of Object.values(items)) { const g = state.garments.find(g => g.id === id); $('preview-items').append(el('li', `${g.name} · ${g.color}`)); }
-      $('outfit-preview').hidden = false; notice('Preview ready. This outfit has not been saved.'); $('confirm-outfit').focus();
+      const outfit = D.validateOutfit({ id: outfitId || crypto.randomUUID(), name: $('outfit-name').value.trim(), items }, state.garments);
+      showPreview(outfit); notice('Preview ready. This outfit has not been saved.');
     } catch (e) { cancelPreview(); error(e.message); }
   });
   $('outfit-form').addEventListener('input', cancelPreview);

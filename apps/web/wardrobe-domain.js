@@ -63,6 +63,66 @@
     validate(state); validateOutfit(outfit, state.garments);
     return validate({ ...state, outfits: state.outfits.filter(o => o.id !== outfit.id).concat(outfit) });
   }
+  // Small, deterministic search over a fixed prefix of each slot. This is a
+  // rule-based convenience, not an AI or a claim about weather or personal taste.
+  function suggestOutfits(state, occasion, limit = 6) {
+    validate(state);
+    if (!['casual', 'work', 'workout'].includes(occasion)) fail('Choose an occasion to find outfits.');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 6) fail('Suggestion limit must be between 1 and 6.');
+    const compatible = g => g.available && (g.occasion === 'any' || g.occasion === occasion);
+    const byCategory = category => state.garments.filter(g => g.category === category && compatible(g)).slice(0, 8);
+    const tops = byCategory('top'), bottoms = byCategory('bottom'), onePieces = byCategory('one-piece');
+    const shoes = byCategory('shoes'), layers = byCategory('layer');
+    const results = [];
+    const seen = new Set();
+    function add(items) {
+      const signature = Object.keys(items).sort().map(slot => `${slot}:${items[slot]}`).join('|');
+      if (seen.has(signature)) return;
+      seen.add(signature);
+      results.push({ name: `${occasion[0].toUpperCase()}${occasion.slice(1)} outfit ${results.length + 1}`, items });
+    }
+    // Bound both search size and results. When both bases are possible, reserve
+    // room for each so a closet with many separates does not hide dresses.
+    let examined = 0;
+    function separates(quota) {
+      const start = results.length;
+      search: for (const top of tops) for (const bottom of bottoms) for (const pair of shoes) {
+        if (examined >= 512 || results.length >= limit || results.length - start >= quota) break search;
+        examined++;
+        const items = { top: top.id, bottom: bottom.id, shoes: pair.id };
+        if (layers.length && results.length % 2 === 1) items.layer = layers[(results.length) % layers.length].id;
+        add(items);
+      }
+    }
+    function onePiece(quota) {
+      const start = results.length;
+      search: for (const piece of onePieces) for (const pair of shoes) {
+        if (examined >= 512 || results.length >= limit || results.length - start >= quota) break search;
+        examined++;
+        const items = { onePiece: piece.id, shoes: pair.id };
+        if (layers.length && results.length % 2 === 1) items.layer = layers[(results.length) % layers.length].id;
+        add(items);
+      }
+    }
+    if (tops.length && bottoms.length && onePieces.length && shoes.length) {
+      separates(Math.ceil(limit / 2)); onePiece(Math.floor(limit / 2));
+    }
+    separates(limit - results.length); onePiece(limit - results.length);
+    let reason = '';
+    if (!results.length) {
+      const hasBase = tops.length && bottoms.length || onePieces.length;
+      if (!hasBase) {
+        const missing = [];
+        if (!tops.length) missing.push('a top');
+        if (!bottoms.length) missing.push('a bottom');
+        if (!onePieces.length) missing.push('a one-piece option');
+        if (!shoes.length) missing.unshift('available shoes');
+        reason = `No complete ${occasion} outfit yet. Add ${missing.join(', ')} marked for ${occasion} or any occasion.`;
+      } else if (!shoes.length) reason = `No available shoes for ${occasion} or any occasion. Add or mark a pair available.`;
+      else reason = `No complete ${occasion} outfit could be assembled from the available items.`;
+    }
+    return { outfits: results, reason };
+  }
   function createStore(storage) {
     function raw() {
       try { return storage.getItem(KEY); } catch (_) { fail('Device storage is unavailable. Enable storage to save your wardrobe.'); }
@@ -94,5 +154,5 @@
     }
     return { read, write, clear };
   }
-  return { KEY, CATEGORIES, OCCASIONS, SLOTS, empty, validate, validateGarment, validateOutfit, updateGarment, deleteGarment, saveOutfit, createStore };
+  return { KEY, CATEGORIES, OCCASIONS, SLOTS, empty, validate, validateGarment, validateOutfit, updateGarment, deleteGarment, saveOutfit, suggestOutfits, createStore };
 });
