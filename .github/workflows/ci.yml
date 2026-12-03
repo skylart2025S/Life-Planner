@@ -47,6 +47,8 @@ jobs:
           node --check apps/web/wardrobe.js
           node --check apps/web/wardrobe-domain.js
           node --test tests/web/*.test.js
+      - name: Run Chrome wardrobe and calendar browser journey
+        run: node --test tests/browser/*.test.mjs
       - name: Run synthetic planning demo
         run: python -m life_planner.demo
       - name: Build local review context
