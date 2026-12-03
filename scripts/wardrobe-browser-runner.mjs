@@ -23,8 +23,35 @@ function jsonRequest(url) {
       });
     });
     request.on('error', reject);
-    request.setTimeout(1500, () => request.destroy(new Error('Chrome debugging endpoint timed out')));
+    request.setTimeout(1500, () => {
+      const error = new Error('Chrome debugging endpoint timed out');
+      error.code = 'ETIMEDOUT';
+      request.destroy(error);
+    });
   });
+}
+
+export async function waitForPageTarget(endpoint, { request = jsonRequest, sleep = delay, timeoutMs = 15000, isRunning = () => true } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let backoffMs = 100;
+  let lastError;
+  while (Date.now() < deadline) {
+    if (!isRunning()) throw new Error('Chrome exited before its debugging page target became available');
+    try {
+      const targets = await request(`${endpoint}/json/list`);
+      const target = targets.find(item => item.type === 'page' && item.webSocketDebuggerUrl);
+      if (target) return target;
+    } catch (error) {
+      lastError = error;
+      if (!['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'EPIPE'].includes(error.code)) throw error;
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await sleep(Math.min(backoffMs, remainingMs));
+    backoffMs = Math.min(backoffMs * 2, 1000);
+  }
+  const detail = lastError ? `: ${lastError.message}` : '';
+  throw new Error(`Chrome debugging page target was not ready within ${timeoutMs}ms${detail}`);
 }
 
 function startServer() {
@@ -164,8 +191,7 @@ export async function startWardrobeBrowser() {
       await delay(50);
     }
     if (!endpoint) throw new Error(`Chrome did not expose its debugging endpoint. ${stderr}`);
-    const targets = await jsonRequest(`${endpoint}/json/list`); const target = targets.find(item => item.type === 'page' && item.webSocketDebuggerUrl);
-    if (!target) throw new Error('Chrome did not create an initial page target');
+    const target = await waitForPageTarget(endpoint, { isRunning: () => browser.exitCode === null && browser.signalCode === null });
     const socket = new WebSocket(target.webSocketDebuggerUrl);
     await new Promise((resolvePromise, reject) => {
       const timeout = setTimeout(() => reject(new Error('Timed out connecting to Chrome DevTools')), 5000);
