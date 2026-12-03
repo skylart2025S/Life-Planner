@@ -126,6 +126,12 @@ function normalizeProposal(proposal, plan, itemId, newStart) {
     if (before.id !== after.id || seen.has(before.id)) {
       throw Object.assign(new Error('Invalid move preview.'), { kind: 'response' });
     }
+    const beforeDuration = Date.parse(before.end) - Date.parse(before.start);
+    const afterDuration = Date.parse(after.end) - Date.parse(after.start);
+    if (before.title !== after.title || before.kind !== after.kind || before.linked_to !== after.linked_to
+        || before.fixed !== after.fixed || beforeDuration !== afterDuration) {
+      throw Object.assign(new Error('Invalid move preview.'), { kind: 'response' });
+    }
     seen.add(before.id);
     const current = plan.items.find(item => item.id === before.id);
     // The requested root must be part of the selected window and must match the

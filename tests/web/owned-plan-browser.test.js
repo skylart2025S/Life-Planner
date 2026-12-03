@@ -345,6 +345,38 @@ test('fixed and dependent account events cannot be moved by this workflow', asyn
   }
 });
 
+test('move preview rejects silent non-time changes and duration changes', async () => {
+  const newStart = '2026-12-02T12:00:00Z';
+  const mutations = [
+    after => { after.title = 'Unreviewed title change'; },
+    after => { after.kind = 'work'; },
+    after => { after.linked_to = 'another-item'; },
+    after => { after.fixed = true; },
+    after => { after.end = new Date(Date.parse(after.start) + 2 * 60 * 60 * 1000).toISOString(); },
+  ];
+  for (const mutate of mutations) {
+    const remote = movedPlan(2);
+    let applies = 0;
+    const apiClient = {
+      async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+      async readPlan(id) { return { ...remote, plan_id: id }; },
+      async previewMove(id, change) {
+        const proposal = proposalFor(remote, change.new_start);
+        mutate(proposal.changes[0].after);
+        return proposal;
+      },
+      async applyProposal() { applies++; return { plan_id: 'plan-a', proposal_id: 'proposal-1', applied_revision: 3 }; },
+    };
+    const controller = await selectedPlanController(apiClient, { createIdempotencyKey: () => 'invalid-preview-key' });
+    assert.equal(await controller.previewMove('evt-1', newStart), false);
+    assert.equal(controller.getState().previewProposal, null);
+    assert.equal(controller.getState().error.kind, 'response');
+    assert.equal(await controller.confirmProposal({ confirmed: true }), false);
+    assert.equal(applies, 0, 'an invalid preview cannot reach the apply adapter');
+    controller.destroy();
+  }
+});
+
 test('stale preview/apply conflicts refresh the selected plan and session loss clears account state', async () => {
   let remote = movedPlan(2);
   let failPreview = true;
