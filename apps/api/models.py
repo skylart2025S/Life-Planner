@@ -182,6 +182,88 @@ class ApplyResponse(StrictModel):
     applied_revision: int
 
 
+# These transport contracts intentionally match apps/web/wardrobe-domain.js.
+# The authenticated owner is supplied by the token dependency, never by JSON.
+WardrobeCategory = Literal["top", "bottom", "one-piece", "shoes", "layer"]
+WardrobeOccasion = Literal["casual", "work", "workout", "any"]
+WardrobeSlot = Literal["top", "bottom", "onePiece", "shoes", "layer"]
+WardrobeID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
+                                  pattern=r"^[A-Za-z0-9-]{1,64}$")]
+
+
+class WardrobeGarment(StrictModel):
+    id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    category: WardrobeCategory
+    color: Annotated[str, Field(strict=True, min_length=1, max_length=40)]
+    occasion: WardrobeOccasion
+    available: StrictBool
+
+    @field_validator("name", "color")
+    @classmethod
+    def valid_text(cls, value):
+        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Text must be trimmed and contain no control characters")
+        return value
+
+
+class WardrobeOutfit(StrictModel):
+    id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    items: dict[WardrobeSlot, WardrobeID]
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value):
+        if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("Name must be trimmed and contain no control characters")
+        return value
+
+    @model_validator(mode="after")
+    def complete_slots(self):
+        slots = self.items
+        if len(set(slots.values())) != len(slots):
+            raise ValueError("A garment cannot fill more than one outfit slot")
+        if slots.get("onePiece"):
+            if "top" in slots or "bottom" in slots:
+                raise ValueError("Choose a one-piece or top and bottom")
+        elif not slots.get("top") or not slots.get("bottom"):
+            raise ValueError("Choose a top and bottom, or a one-piece")
+        if not slots.get("shoes"):
+            raise ValueError("Choose shoes to complete the outfit")
+        return self
+
+
+class WardrobePutRequest(StrictModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    garments: Annotated[list[WardrobeGarment], Field(max_length=200)]
+    outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
+
+    @model_validator(mode="after")
+    def unique_and_grounded(self):
+        garment_ids = [item.id for item in self.garments]
+        outfit_ids = [item.id for item in self.outfits]
+        if len(set(garment_ids)) != len(garment_ids) or len(set(outfit_ids)) != len(outfit_ids):
+            raise ValueError("Duplicate wardrobe record IDs")
+        garments = {item.id: item for item in self.garments}
+        expected_category = {"top": "top", "bottom": "bottom", "onePiece": "one-piece",
+                             "shoes": "shoes", "layer": "layer"}
+        for outfit in self.outfits:
+            for slot, garment_id in outfit.items.items():
+                garment = garments.get(garment_id)
+                if (garment is None or not garment.available
+                        or garment.category != expected_category[slot]):
+                    raise ValueError("Outfit selections must reference available garments in the matching category")
+        return self
+
+
+class WardrobeResponse(StrictModel):
+    version: Literal[1] = 1
+    revision: Annotated[int, Field(strict=True, ge=0)]
+    garments: Annotated[list[WardrobeGarment], Field(max_length=200)]
+    outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
+
+
 class ErrorDetail(StrictModel):
     code: str
     message: str
