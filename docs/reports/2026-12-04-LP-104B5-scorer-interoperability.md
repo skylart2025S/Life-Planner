@@ -5,6 +5,8 @@
 **Base:** `2d0a1d3fa71a8884907f34886f1fd4a624f27883`  
 **Acceptance:** allow future review-authorized recorded outputs to be scored against the public synthetic candidate set, without network/provider access, while preserving legacy scorer behavior and avoiding disclosure of candidate messages or plan context in score reports.
 
+**Pull request:** [#49](https://github.com/skylart2025S/Life-Planner/pull/49), reviewed head `b1effe2216902bb38b2ab5ce67fc2f05397d350b`; both required Foundation checks were still running when this report was updated.
+
 ## Delivered
 
 - Extended `evals/score_intent.py` to detect candidate records (or the explicit candidate path), invoke the existing strict validator before scoring, enforce exact prediction coverage, and add deterministically ordered per-category counts.
