@@ -50,7 +50,7 @@ class RequestBoundsMiddleware:
                             break
             except TimeoutError:
                 return await reject(408, "request_timeout", "Request body was not received in time")
-            if scope["method"] == "POST":
+            if scope["method"] in {"POST", "PUT", "PATCH"}:
                 types = [value for name, value in headers if name.lower() == b"content-type"]
                 if len(types) != 1 or types[0].split(b";", 1)[0].strip().lower() != b"application/json":
                     return await reject(415, "unsupported_media_type", "Use application/json")
