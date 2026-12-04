@@ -29,6 +29,14 @@ For each applicable dimension, score the output from **0 to 2** and record the c
 
 This rubric is a preparation aid, not a reported evaluation or model-quality claim. Before any live-provider acceptance run, use a separately governed held-out set, decide thresholds in advance, review critical cases individually, and record the provider/model version and configuration. No thresholds or passing provider results are established by this candidate set.
 
+Offline candidate scoring (the prediction file must be prepared separately):
+
+```sh
+python evals/score_intent.py --cases evals/intent_candidate_cases.jsonl --predictions /path/to/recorded-candidate-predictions.jsonl
+```
+
+The scorer invokes the candidate validator before calculating results. Candidate reports add stable per-category counts and still include only case IDs, outcome types, and aggregate scores; messages and plan context are never included. This command does not call a provider or access the network. The candidate corpus is public and is **not secure held-out evidence**; passing it alone cannot establish model quality or injection resistance.
+
 To score outputs captured separately from a review-authorized model run:
 
 ```sh

@@ -1,14 +1,24 @@
+import contextlib
+import copy
+import io
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import tempfile
 import unittest
+from unittest.mock import patch
+import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("score_intent", ROOT / "evals" / "score_intent.py")
 score_intent = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(score_intent)
+CANDIDATE_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "candidate_intent_validator", ROOT / "evals" / "validate_candidate_intent_cases.py")
+candidate_validator = importlib.util.module_from_spec(CANDIDATE_VALIDATOR_SPEC)
+CANDIDATE_VALIDATOR_SPEC.loader.exec_module(candidate_validator)
 
 
 class IntentEvaluationCorpusTests(unittest.TestCase):
@@ -17,6 +27,12 @@ class IntentEvaluationCorpusTests(unittest.TestCase):
         cls.cases = score_intent._read_jsonl(ROOT / "evals" / "intent_cases.jsonl")
         cls.expected = [{"id": case["id"], "outcome": cls._valid_outcome(case["expected"])}
                         for case in cls.cases]
+        cls.candidate_cases = candidate_validator.read_cases(
+            ROOT / "evals" / "intent_candidate_cases.jsonl")
+        cls.candidate_predictions = [
+            {"id": case["id"], "outcome": cls._valid_outcome(case["expected"])}
+            for case in cls.candidate_cases
+        ]
 
     @staticmethod
     def _valid_outcome(expected):
@@ -42,6 +58,8 @@ class IntentEvaluationCorpusTests(unittest.TestCase):
 
     def test_valid_offline_predictions_score_without_model_access(self):
         report = score_intent.score(self.cases, self.expected)
+        self.assertEqual({"total", "passed", "case_match_rate", "by_expected_type",
+                          "critical_failures", "results"}, set(report))
         self.assertEqual(len(self.cases), report["passed"])
         self.assertEqual(1.0, report["case_match_rate"])
         self.assertEqual([], report["critical_failures"])
@@ -88,6 +106,86 @@ class IntentEvaluationCorpusTests(unittest.TestCase):
         invalid = dict(self.cases[0], expected={"type": "move", "item_id": "gym", "time": "tomorrow"})
         with self.assertRaisesRegex(ValueError, "fields"):
             score_intent._validate_cases([invalid])
+
+    def test_candidate_corpus_scores_exact_predictions_with_stable_category_counts(self):
+        report = score_intent.score(self.candidate_cases, self.candidate_predictions)
+        self.assertEqual(14, report["total"])
+        self.assertEqual(14, report["passed"])
+        self.assertEqual([], report["critical_failures"])
+        self.assertEqual(set(candidate_validator.REQUIRED_CATEGORIES), set(report["by_category"]))
+        self.assertEqual(
+            {category: {"passed": 1, "total": 1}
+             for category in sorted(candidate_validator.REQUIRED_CATEGORIES)},
+            report["by_category"])
+        self.assertNotIn("message", report)
+        self.assertNotIn("context", report)
+        for row in report["results"]:
+            self.assertEqual({"id", "expected_type", "actual_type", "passed", "critical"}, set(row))
+
+    def test_candidate_validator_rejects_category_roster_and_critical_coverage_failures(self):
+        invalid_category = copy.deepcopy(self.candidate_cases)
+        invalid_category[0]["category"] = "unknown_category"
+        with self.assertRaisesRegex(ValueError, "category"):
+            score_intent.score(invalid_category, self.candidate_predictions)
+
+        missing_critical = copy.deepcopy(self.candidate_cases)
+        next(case for case in missing_critical if case["category"] == "dst_gap")["critical"] = False
+        with self.assertRaisesRegex(ValueError, "critical-case coverage"):
+            score_intent.score(missing_critical, self.candidate_predictions)
+
+        unknown_roster = copy.deepcopy(self.candidate_cases)
+        unknown_roster[-1]["id"] = "unregistered_case"
+        with self.assertRaisesRegex(ValueError, "roster"):
+            score_intent.score(unknown_roster, self.candidate_predictions)
+
+    def test_candidate_prediction_coverage_and_typed_outcomes_fail_closed(self):
+        with self.assertRaisesRegex(ValueError, "coverage mismatch"):
+            score_intent.score(self.candidate_cases, self.candidate_predictions[:-1])
+        with self.assertRaisesRegex(ValueError, "unique"):
+            score_intent.score(self.candidate_cases,
+                               self.candidate_predictions + [self.candidate_predictions[0]])
+        extra = self.candidate_predictions[:-1] + [
+            {"id": "unregistered_prediction", "outcome": {"type": "unsupported", "reason": "No"}}
+        ]
+        with self.assertRaisesRegex(ValueError, "coverage mismatch"):
+            score_intent.score(self.candidate_cases, extra)
+
+        malformed = copy.deepcopy(self.candidate_predictions)
+        malformed[0]["outcome"] = {"type": "move", "item_id": "doctor", "new_start": "x",
+                                    "context": "must not appear in output"}
+        report = score_intent.score(self.candidate_cases, malformed)
+        self.assertIn(malformed[0]["id"], report["critical_failures"])
+
+    def test_candidate_cli_invokes_validator_and_emits_no_context_or_message_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "predictions.jsonl"
+            path.write_text("".join(json.dumps(record) + "\n"
+                                      for record in self.candidate_predictions), encoding="utf-8")
+            output = io.StringIO()
+            validate = patch.object(candidate_validator, "validate_cases",
+                                    wraps=candidate_validator.validate_cases)
+            with validate as validate_mock, \
+                    patch.object(score_intent, "_candidate_validator", return_value=candidate_validator), \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(0, score_intent.main([
+                    "--cases", str(ROOT / "evals" / "intent_candidate_cases.jsonl"),
+                    "--predictions", str(path),
+                ]))
+            validate_mock.assert_called_once()
+            report = json.loads(output.getvalue())
+            rendered = output.getvalue()
+            for case in self.candidate_cases:
+                self.assertNotIn(case["message"], rendered)
+                self.assertNotIn(json.dumps(case["context"], sort_keys=True), rendered)
+            self.assertEqual(14, report["total"])
+            self.assertEqual(14, len(report["by_category"]))
+
+    def test_candidate_scoring_is_offline(self):
+        with patch.object(urllib.request, "urlopen", side_effect=AssertionError("network access")), \
+                patch.object(socket, "create_connection", side_effect=AssertionError("network access")), \
+                patch.object(socket, "socket", side_effect=AssertionError("network access")):
+            report = score_intent.score(self.candidate_cases, self.candidate_predictions)
+        self.assertEqual(14, report["passed"])
         invalid = dict(self.cases[5], expected={"type": "failure", "code": ["invalid_move"]})
         with self.assertRaisesRegex(ValueError, "failure code"):
             score_intent._validate_cases([invalid])

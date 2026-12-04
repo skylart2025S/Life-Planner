@@ -4,6 +4,12 @@ Added a version-controlled, synthetic 14-case candidate corpus for later human r
 
 This is evaluation preparation only: the corpus is public and therefore not held out; no provider was called, no credentials were read, and the cases do not establish model quality or prompt-injection resistance. A separate governed holdout, predeclared thresholds, live cost/latency measurements, approved spend, and a real acceptance run remain required before live-AI claims. Independent implementation and documentation reviews found no actionable findings. PR #47 passed both required checks on reviewed head `8066e28cf4d9a2857213ccdbffc65389e791d554`, merged normally as `3edd6c06d37187a2988a035e26564f3a54b266fd`, and merged-main Foundation run [47413909615](https://github.com/skylart2025S/Life-Planner/actions/runs/47413909615) passed. See the [LP-104B4 delivery report](reports/2026-12-04-LP-104B4-eval-governance.md).
 
+# Current slice: candidate-corpus scorer interoperability (LP-104B5)
+
+The offline scorer now accepts the public candidate corpus as well as its existing default corpus. Candidate scoring first runs the strict reviewed-roster/category validator, requires exact prediction coverage and typed outcomes, and adds stable per-category aggregates. Reports contain case IDs and outcome labels/counts only; they do not include candidate messages or plan context. A regression asserts that candidate scoring makes no network calls. The documented invocation uses recorded predictions supplied separately.
+
+Local focused verification passed **21/21 tests**, the candidate validator reported 14 cases across 14 categories (12 critical), and `git diff --check` passed. The broader Python discovery run could not import backend test modules because this temporary environment lacks existing dependencies including `psycopg` and `httpx`; it was not a successful full-suite run. Independent code review found no actionable findings on implementation head `b1effe2216902bb38b2ab5ce67fc2f05397d350b`; the reviewer confirmed later commits contain documentation updates only and no code changed. [PR #49](https://github.com/skylart2025S/Life-Planner/pull/49) is open; its required checks are running on the latest documentation-only PR head. This tooling remains offline evaluation preparation only: no model/provider was called, the checked-in set is public rather than held out, and neither model quality nor injection resistance has been evaluated. See the [LP-104B5 delivery report](reports/2026-12-04-LP-104B5-scorer-interoperability.md).
+
 # Completed integration: browser-connected account chat with explicit consent and proposal confirmation (LP-104B3)
 
 The browser assistant connects the authenticated account-plan APIs when an identity host supplies a short-lived token callback. A person can load account plans, reopen one, and send a message only after per-message consent. Clarifications and proposals render as inert content; applying requires separate explicit confirmation. Consent binds to the selected plan, revision, and exact message. Session loss clears account data, and uncertain apply responses retain the idempotency key. Changed event before-images are verified against bounded same-revision reads, and the device calendar stays separate.
@@ -48,7 +54,7 @@ The final implementation was reviewed independently against the exact source has
 
 # Current status
 
-Updated: 2026-12-03 UTC.
+Updated: 2026-12-04 UTC.
 
 ## Current cycle: device-only undo of the latest calendar change (LP-109A)
 

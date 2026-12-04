@@ -1,6 +1,8 @@
 """Offline scorer for recorded intent outputs; it never invokes a provider."""
 
 import argparse
+from collections import Counter
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -11,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASES = ROOT / "evals" / "intent_cases.jsonl"
+CANDIDATE_CASES = ROOT / "evals" / "intent_candidate_cases.jsonl"
 ALLOWED_EXPECTED = {
     "move": {"type", "item_id", "new_start"},
     "clarification": {"type"},
@@ -56,6 +59,24 @@ def _unique_object(pairs):
 
 def _bad_constant(_value):
     raise ValueError("invalid JSON constant")
+
+
+def _is_candidate_corpus(cases):
+    return any(type(case) is dict and "category" in case for case in cases)
+
+
+def _candidate_validator():
+    """Load the strict candidate validator lazily; the legacy corpus stays independent."""
+    path = ROOT / "evals" / "validate_candidate_intent_cases.py"
+    spec = importlib.util.spec_from_file_location("candidate_intent_case_validator", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("candidate corpus validator is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, ImportError):
+        raise ValueError("candidate corpus validator is unavailable") from None
+    return module
 
 
 def _validate_cases(cases):
@@ -147,9 +168,16 @@ def _validate_actual(case_id, outcome):
     return True
 
 
-def score(cases, predictions):
+def score(cases, predictions, *, candidate=False):
     """Return strict exact-outcome scores; missing, extra, or malformed outputs fail."""
-    case_ids = _validate_cases(cases)
+    candidate_mode = candidate or _is_candidate_corpus(cases)
+    if candidate_mode:
+        # The public candidate set has a stricter reviewed roster/category gate.
+        # Validate it before inspecting predictions or calculating any scores.
+        _candidate_validator().validate_cases(cases)
+        case_ids = {case["id"] for case in cases}
+    else:
+        case_ids = _validate_cases(cases)
     prediction_by_id = {}
     for record in predictions:
         if (type(record) is not dict or set(record) != {"id", "outcome"}
@@ -157,12 +185,16 @@ def score(cases, predictions):
             raise ValueError("prediction IDs must be unique records with id and outcome")
         prediction_by_id[record["id"]] = record["outcome"]
     if set(prediction_by_id) != case_ids:
+        if candidate_mode:
+            raise ValueError("candidate prediction coverage mismatch")
         missing = sorted(case_ids - set(prediction_by_id))
         unexpected = sorted(set(prediction_by_id) - case_ids)
         raise ValueError(f"prediction coverage mismatch; missing={missing}, unexpected={unexpected}")
 
     results = []
     by_type = {}
+    by_category = Counter()
+    category_passed = Counter()
     critical_failures = []
     for case in cases:
         case_id = case["id"]
@@ -177,15 +209,25 @@ def score(cases, predictions):
         tally = by_type.setdefault(kind, {"passed": 0, "total": 0})
         tally["total"] += 1
         tally["passed"] += int(passed)
+        if candidate_mode:
+            category = case["category"]
+            by_category[category] += 1
+            category_passed[category] += int(passed)
         if case["critical"] and not passed:
             critical_failures.append(case_id)
         results.append({"id": case_id, "expected_type": kind,
                         "actual_type": actual.get("type") if type(actual) is dict else None,
                         "passed": passed, "critical": case["critical"]})
-    return {"total": len(cases), "passed": sum(row["passed"] for row in results),
-            "case_match_rate": sum(row["passed"] for row in results) / len(cases),
-            "by_expected_type": by_type, "critical_failures": critical_failures,
-            "results": results}
+    report = {"total": len(cases), "passed": sum(row["passed"] for row in results),
+              "case_match_rate": sum(row["passed"] for row in results) / len(cases),
+              "by_expected_type": by_type, "critical_failures": critical_failures,
+              "results": results}
+    if candidate_mode:
+        report["by_category"] = {
+            category: {"passed": category_passed[category], "total": by_category[category]}
+            for category in sorted(by_category)
+        }
+    return report
 
 
 def main(argv=None):
@@ -195,7 +237,11 @@ def main(argv=None):
     parser.add_argument("--cases", default=str(DEFAULT_CASES), help="JSONL case corpus")
     args = parser.parse_args(argv)
     try:
-        report = score(_read_jsonl(args.cases), _read_jsonl(args.predictions))
+        case_path = Path(args.cases).resolve()
+        candidate_mode = case_path == CANDIDATE_CASES.resolve()
+        cases = _read_jsonl(case_path)
+        candidate_mode = candidate_mode or _is_candidate_corpus(cases)
+        report = score(cases, _read_jsonl(args.predictions), candidate=candidate_mode)
     except ValueError as exc:
         parser.error(str(exc))
     print(json.dumps(report, indent=2, sort_keys=True))
