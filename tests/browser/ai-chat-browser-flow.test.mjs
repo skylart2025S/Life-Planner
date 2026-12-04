@@ -39,7 +39,10 @@ test('assistant consent, inert proposal confirmation, account refresh, sign-out 
         return { plan_id: id, revision: entry.revision, items: [{ ...entry.item }] };
       },
       async chatIntent(id, options) {
-        window.__aiCalls.push({ method: 'chatIntent', id, message: options.message, consent: options.sharePlanWithAI });
+        window.__aiCalls.push({ method: 'chatIntent', id, message: options.message,
+          continuation: options.continuation || null, consent: options.sharePlanWithAI });
+        if (window.__aiCalls.filter(call => call.method === 'chatIntent').length <= 2)
+          return { type: 'clarification', question: 'Which workout should move?' };
         const entry = window.__aiPlans[id];
         return { type: 'proposal', plan_id: id, proposal_id: 'proposal-' + id, base_revision: entry.revision,
           changes: [{ before: { ...entry.item }, after: { ...entry.item, start: '2026-12-04T12:00:00Z', end: '2026-12-04T13:00:00Z' } }],
@@ -81,18 +84,42 @@ test('assistant consent, inert proposal confirmation, account refresh, sign-out 
 
   await page.check('ai-chat-share', true);
   await page.click('#ai-chat-send');
+  await page.waitFor('document.querySelector("#ai-chat-answer") !== null', 'clarification answer field');
+  assert.match(await page.evaluate('document.querySelector("#ai-chat-result").textContent'), /Which workout should move\?/);
+  await page.evaluate(`(() => { const a=document.querySelector('#ai-chat-answer'); a.value='Gym on Friday at noon'; a.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await page.check('ai-chat-share', true);
+  await page.clickButton('Start a different request');
+  assert.equal(await page.evaluate('document.querySelector("#ai-chat-share").checked'), false,
+    'abandoning the clarification revokes the checked per-message consent');
+  await page.evaluate(`(() => { const m=document.querySelector('#ai-chat-message'); m.value='Move my workout to noon'; m.dispatchEvent(new Event('input',{bubbles:true})); document.querySelector('#ai-chat-form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true})); })()`);
+  await page.waitFor('document.querySelector("#ai-chat-result").textContent.includes("Choose to share")', 'consent required for the restarted request');
+  assert.equal(await page.evaluate('window.__aiCalls.filter(c => c.method === "chatIntent").length'), 1,
+    'restarting cannot reuse clarification consent');
+  await page.check('ai-chat-share', true);
+  await page.click('#ai-chat-send');
+  await page.waitFor('document.querySelector("#ai-chat-answer") !== null', 'fresh clarification answer field');
+  await page.evaluate(`(() => { const a=document.querySelector('#ai-chat-answer'); a.value='Gym on Friday at noon'; a.dispatchEvent(new Event('input',{bubbles:true})); })()`);
+  await page.check('ai-chat-share', true);
+  await page.click('#ai-chat-send');
   await page.waitFor('document.querySelector("#ai-chat-result").textContent.includes("Confirm and save proposal")', 'validated proposal');
   const preview = await page.evaluate(`(() => ({
     text: document.querySelector('#ai-chat-result').textContent,
     executable: !!document.querySelector('#ai-chat-result img'),
     applyCount: window.__aiCalls.filter(c => c.method === 'applyProposal').length,
     chat: window.__aiCalls.find(c => c.method === 'chatIntent'),
+    continuation: window.__aiCalls.filter(c => c.method === 'chatIntent')[2],
     device: JSON.stringify(Object.keys(localStorage).sort().map(k => [k, localStorage.getItem(k)]))
   }))()`);
   assert.equal(preview.executable, false, 'untrusted explanation is rendered as text');
   assert.match(preview.text, /<img src=x onerror=alert\(1\)>/);
   assert.equal(preview.applyCount, 0, 'proposals are preview-only until confirmation');
-  assert.deepEqual(preview.chat, { method: 'chatIntent', id: 'plan-a', message: 'Move my workout to noon', consent: true });
+  assert.deepEqual(preview.chat, { method: 'chatIntent', id: 'plan-a', message: 'Move my workout to noon', continuation: null, consent: true });
+  assert.deepEqual(preview.continuation, {
+    method: 'chatIntent', id: 'plan-a', message: 'Gym on Friday at noon',
+    continuation: { plan_id: 'plan-a', revision: 7,
+      original_request: 'Move my workout to noon', question: 'Which workout should move?',
+      answer: 'Gym on Friday at noon' }, consent: true,
+  });
   assert.equal(preview.device, deviceBefore, 'AI preview does not touch local calendar storage');
 
   await page.clickButton('Confirm and save proposal to my account plan');

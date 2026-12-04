@@ -19,7 +19,8 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanListResponse, PlanResponse, ProposalResponse,
                              WardrobePutRequest, WardrobeResponse, parse_time)
-from life_planner.intent import IntentContext, IntentFailure, Unsupported, interpret
+from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
+                                 Unsupported, interpret)
 from life_planner.intent_handoff import persist_validated_move
 from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.ports import Clarification
@@ -194,6 +195,9 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         # calendar data is accessed or sent in this case.
         if provider is None:
             raise APIError(503, "ai_unavailable", "AI planning is temporarily unavailable")
+        if body.continuation is not None and body.continuation.plan_id != plan_id:
+            raise APIError(409, "plan_conflict",
+                           "The plan changed. Reload it before answering the clarification")
         # A trusted daily request cap is enforced atomically before reading private
         # plan data. Zero is the default and denies all provider requests. This is
         # a request-count limit, not a dollar budget.
@@ -206,6 +210,12 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
             raise APIError(429, "ai_request_limit", "AI request limit reached")
 
         snapshot = await run_in_threadpool(storage_call, "read", storage.read_plan, user_id, plan_id)
+        continuation = None
+        if body.continuation is not None:
+            if body.continuation.revision != snapshot.revision:
+                raise APIError(409, "plan_conflict",
+                               "The plan changed. Reload it before answering the clarification")
+            continuation = ClarificationContinuation(**body.continuation.model_dump())
         try:
             context = IntentContext(
                 owner_id=user_id,
@@ -221,7 +231,8 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         # Provider I/O is asynchronous and deliberately runs after the storage read
         # transaction has ended. The adapter cannot mutate persistence.
         try:
-            result = await interpret(provider, body.message, context)
+            result = await interpret(provider, body.message, context,
+                                     continuation=continuation)
         except Exception:
             # Covers invalid stored context/request-size failures without exposing
             # persisted calendar text, message contents, or adapter errors.

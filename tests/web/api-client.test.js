@@ -67,7 +67,9 @@ test('uses the exact owned plan routes, query parameters, encoded identifiers, a
   await client.previewMove('plan-a', { type: 'move_item', item_id: 'gym', new_start: '2026-12-01T09:00:00Z' });
   assert.equal((await client.applyProposal('plan-a', 'preview', { confirmed: true, idempotencyKey: 'stable-key' })).applied_revision, 4);
   assert.equal((await client.chatIntent('plan-a', { message: 'Move gym', timezone: 'America/New_York', sharePlanWithAI: true })).type, 'clarification');
-  assert.equal((await client.chatIntent('plan-a', { message: 'Move gym later', timezone: 'America/New_York', sharePlanWithAI: true })).type, 'proposal');
+  const continuation = { plan_id: 'plan-a', revision: 3,
+    original_request: 'Move gym', question: 'When?', answer: 'Move gym later' };
+  assert.equal((await client.chatIntent('plan-a', { message: 'Move gym later', timezone: 'America/New_York', sharePlanWithAI: true, continuation })).type, 'proposal');
 
   assert.match(calls[0].url, /^\/api\/v1\/plans\?limit=5&after=p-0$/);
   assert.match(calls[1].url, /^\/api\/v1\/plans\/plan-a\?from=.*&to=/);
@@ -76,11 +78,23 @@ test('uses the exact owned plan routes, query parameters, encoded identifiers, a
   assert.equal(calls[4].url, '/api/v1/plans/plan-a/proposals/preview/apply');
   assert.equal(calls[4].init.headers['Idempotency-Key'], 'stable-key');
   assert.deepEqual(JSON.parse(calls[5].init.body), { message: 'Move gym', timezone: 'America/New_York', share_plan_with_ai: true });
+  assert.deepEqual(JSON.parse(calls[6].init.body), { message: 'Move gym later', timezone: 'America/New_York', share_plan_with_ai: true, continuation });
   assert.equal(calls[5].url, '/api/v1/plans/plan-a/chat-intents');
   assert.equal(calls[6].url, '/api/v1/plans/plan-a/chat-intents');
   assert.equal(calls.every(call => call.init.method !== 'POST' || call.init.headers['Content-Type'] === 'application/json'), true);
   assert.deepEqual(calls.map(call => call.init.headers.Authorization), Array.from({ length: 7 }, (_, i) => `Bearer token-${i + 1}`));
   assert.equal(tokenCount, 7, 'fetches a fresh ephemeral access token for each request');
+});
+
+test('rejects unbound continuation context before fetching', () => {
+  let requests = 0;
+  const client = createApiClient({ getAccessToken: () => 'token', fetchImpl: async () => { requests++; } });
+  assert.throws(() => client.chatIntent('plan-a', {
+    message: 'Friday', timezone: 'UTC', sharePlanWithAI: true,
+    continuation: { plan_id: 'plan-b', revision: 4, original_request: 'Move gym',
+      question: 'When?', answer: 'Friday' },
+  }), /Clarification no longer matches/);
+  assert.equal(requests, 0);
 });
 
 test('uses a same-origin relative base by default and propagates caller abort signals', async () => {

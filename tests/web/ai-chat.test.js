@@ -54,6 +54,20 @@ function consent(c, message) {
     },
   };
 }
+function continuationConsent(c, answer) {
+  const selected = c.getState().selectedPlan;
+  const continuation = { ...c.getState().pendingClarification, answer };
+  return {
+    message: answer,
+    sharePlanWithAI: true,
+    consentBinding: {
+      planId: selected.plan_id,
+      revision: selected.revision,
+      message: answer,
+      continuation,
+    },
+  };
+}
 function fake(overrides = {}) {
   const calls = [];
   const api = {
@@ -150,6 +164,48 @@ test('clarification and unsupported responses are typed and rendered as inert te
     assert.equal(text, reply.type === 'clarification' ? '<img src=x>' : '<script>blocked</script>');
     c.destroy();
   }
+});
+test('clarification answer keeps structured original context and requires fresh consent', async () => {
+  const { api, calls } = fake({
+    async chatIntent(id, options) {
+      calls.push(['chat', id, options]);
+      return options.continuation ? proposal() : { type: 'clarification', question: 'Which workout?' };
+    },
+  });
+  const c = await loaded(api);
+  assert.equal(await c.send(consent(c, 'Move my workout to Friday')), true);
+  assert.deepEqual(c.getState().pendingClarification, {
+    plan_id: 'plan-a', revision: 7,
+    original_request: 'Move my workout to Friday', question: 'Which workout?',
+  });
+  const count = calls.filter((x) => x[0] === 'chat').length;
+  assert.equal(await c.send({ message: 'Gym at noon', sharePlanWithAI: false }), false);
+  assert.equal(calls.filter((x) => x[0] === 'chat').length, count);
+  assert.equal(await c.send(continuationConsent(c, 'Gym at noon')), true);
+  const followup = calls.filter((x) => x[0] === 'chat')[1][2];
+  assert.deepEqual(followup.continuation, {
+    plan_id: 'plan-a', revision: 7,
+    original_request: 'Move my workout to Friday', question: 'Which workout?', answer: 'Gym at noon',
+  });
+  assert.equal(c.getState().result.type, 'proposal');
+  assert.equal(c.getState().pendingClarification, null);
+  assert.equal(calls.filter((x) => x[0] === 'apply').length, 0);
+  assert.equal(await c.confirmProposal({ confirmed: false }), false);
+  assert.equal(await c.confirmProposal({ confirmed: true }), true);
+  assert.equal(calls.filter((x) => x[0] === 'apply').length, 1);
+  c.destroy();
+});
+test('clearing a clarification invalidates its continuation before any provider call', async () => {
+  const { api, calls } = fake();
+  const c = await loaded(api);
+  await c.send(consent(c, 'Move my workout to Friday'));
+  assert.ok(c.getState().pendingClarification);
+  assert.equal(c.clearClarification(), true);
+  assert.equal(c.getState().pendingClarification, null);
+  const count = calls.filter((x) => x[0] === 'chat').length;
+  assert.equal(await c.send(continuationConsent(c, 'Gym at noon')), false);
+  assert.equal(calls.filter((x) => x[0] === 'chat').length, count);
+  c.destroy();
 });
 test('valid move proposal is bound to selected plan revision and exact fetched before image', async () => {
   const n = normalizeProposal(proposal(), plan);
@@ -594,6 +650,7 @@ test('browser UI clears loaded account data and proposal content after authentic
     'ai-chat-status',
     'ai-chat-form',
     'ai-chat-message',
+    'ai-chat-message-label',
     'ai-chat-share',
     'ai-chat-send',
     'ai-chat-cancel-request',
@@ -698,6 +755,11 @@ test('browser rendering uses textContent only and consent is cleared when messag
   assert.match(html, /server also validates the full plan/);
   assert.match(
     source,
-    /message\.addEventListener\('input',\s*\(\)\s*=>\s*\{\s*consentBinding\s*=\s*null;\s*share\.checked\s*=\s*false;/,
+    /message\.addEventListener\('input',\s*\(\)\s*=>\s*\{\s*consentBinding\s*=\s*null;\s*share\.checked\s*=\s*false;\s*ctl\?\.clearClarification\(\);/,
   );
+  assert.match(html, /ai-chat-message-label/);
+  assert.match(source, /s\.pendingClarification\.original_request/);
+  assert.match(source, /answerInput\.addEventListener\('input'/);
+  assert.match(source, /restart\.addEventListener\('click',[\s\S]*consentBinding = null;[\s\S]*share\.checked = false;/);
+  assert.match(html, /clarification reply also sends the original request and the assistant's question/i);
 });

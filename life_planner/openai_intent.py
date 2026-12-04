@@ -73,6 +73,16 @@ def _bounded_text(value, chars):
     return value
 
 
+def _clarification(value):
+    data = _json(value)
+    if type(data) is not dict or set(data) != {"original_request", "question", "answer"}:
+        raise ValueError("Invalid clarification context")
+    _bounded_text(data["original_request"], MAX_MESSAGE_CHARS)
+    _bounded_text(data["question"], MAX_REPLY_CHARS)
+    _bounded_text(data["answer"], MAX_MESSAGE_CHARS)
+    return data
+
+
 def _unwrap(data):
     if (type(data) is not dict or data.get("object") != "response"
             or data.get("status") != "completed" or data.get("error") is not None
@@ -141,6 +151,8 @@ class OpenAIIntentProvider:
             raise ValueError("Unsupported intent request")
         _bounded_text(request.message, MAX_MESSAGE_CHARS)
         _bounded_text(request.context_json, MAX_REQUEST_BYTES)
+        if request.clarification_json is not None:
+            _bounded_text(request.clarification_json, MAX_REQUEST_BYTES)
         if len(json.dumps(request.__dict__, ensure_ascii=False).encode("utf-8")) > MAX_REQUEST_BYTES:
             raise ValueError("Request too large")
         context = _json(request.context_json)
@@ -151,8 +163,10 @@ class OpenAIIntentProvider:
         for item in context["items"]:
             if type(item) is not dict or set(item) != {"id", "title", "kind", "start", "end", "linked_to", "fixed"}:
                 raise ValueError("Invalid item fields")
-        data = json.dumps({"message": request.message, "context": context}, ensure_ascii=False,
-                          separators=(",", ":"))
+        data = {"message": request.message, "context": context}
+        if request.clarification_json is not None:
+            data["clarification"] = _clarification(request.clarification_json)
+        data = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         return {"model": self._model, "instructions": INSTRUCTIONS + _WRAPPER_INSTRUCTION,
                 "input": [{"role": "user", "content": [{"type": "input_text", "text": data}]}],
                 "text": {"format": {"type": "json_schema", "name": "planner_intent_v1",

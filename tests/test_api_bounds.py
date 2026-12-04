@@ -146,6 +146,15 @@ class ChatIntentRequestBoundsTests(unittest.TestCase):
             {"message": "Move my gym session", "timezone": "America/New_York",
              "share_plan_with_ai": True})
         self.assertEqual("America/New_York", valid.timezone)
+        continuation = {
+            "plan_id": "week", "revision": 7,
+            "original_request": "Move my workout to Friday",
+            "question": "Which workout?", "answer": "Gym at 6 pm",
+        }
+        bound = ChatIntentRequest.model_validate(
+            {"message": "Gym at 6 pm", "timezone": "UTC", "share_plan_with_ai": True,
+             "continuation": continuation})
+        self.assertEqual(7, bound.continuation.revision)
         for payload in (
                 {"message": "", "timezone": "UTC", "share_plan_with_ai": True},
                 {"message": " \t", "timezone": "UTC", "share_plan_with_ai": True},
@@ -158,6 +167,14 @@ class ChatIntentRequestBoundsTests(unittest.TestCase):
                 {"message": "x", "timezone": "UTC"},
                 {"message": "x", "timezone": "UTC", "share_plan_with_ai": False},
                 {"message": "x", "timezone": "UTC", "share_plan_with_ai": "true"},
+                {"message": "other", "timezone": "UTC", "share_plan_with_ai": True,
+                 "continuation": continuation},
+                {"message": "Gym at 6 pm", "timezone": "UTC", "share_plan_with_ai": True,
+                 "continuation": {**continuation, "revision": True}},
+                {"message": "Gym at 6 pm", "timezone": "UTC", "share_plan_with_ai": True,
+                 "continuation": {**continuation, "answer": "x" * 4_001}},
+                {"message": "Gym at 6 pm", "timezone": "UTC", "share_plan_with_ai": True,
+                 "continuation": {**continuation, "extra": "rejected"}},
         ):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 ChatIntentRequest.model_validate(payload)
@@ -339,6 +356,43 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
             self.assertEqual(expected, response.json()["type"])
             self.propose.assert_not_called()
             self.apply.assert_not_called()
+
+    def test_continuation_is_plan_revision_bound_and_structured_for_interpreter(self):
+        from datetime import datetime
+        from life_planner.planning import Planner
+
+        body = {**self.body, "message": "Gym at 6 pm", "continuation": {
+            "plan_id": "week", "revision": 7,
+            "original_request": "Move my workout to Friday",
+            "question": "Which workout?", "answer": "Gym at 6 pm",
+        }}
+        proposal = Planner(self.owner, list(self.items)).propose_move(
+            self.owner, "gym", datetime.fromisoformat("2026-11-27T18:00:00-05:00"))
+        self.propose.return_value = replace(proposal, base_revision=7)
+        self.app.state.intent_provider = self.FakeProvider(json.dumps({
+            "type": "move", "item_id": "gym", "new_start": "2026-11-27T18:00:00-05:00"}))
+        response = self.client.post(self.url, headers=self.headers, json=body)
+        self.assertEqual(200, response.status_code, response.text)
+        self.assertEqual("proposal", response.json()["type"])
+        request = self.app.state.intent_provider.requests[0]
+        self.assertEqual("Gym at 6 pm", request.message)
+        self.assertEqual({"original_request": "Move my workout to Friday",
+                          "question": "Which workout?", "answer": "Gym at 6 pm"},
+                         json.loads(request.clarification_json))
+        self.propose.assert_called_once()
+        self.apply.assert_not_called()
+
+        self.app.state.intent_provider = self.FakeProvider(
+            '{"type":"clarification","question":"unused"}')
+        stale = {**body, "continuation": {**body["continuation"], "revision": 6}}
+        response = self.client.post(self.url, headers=self.headers, json=stale)
+        self.assertEqual(409, response.status_code)
+        self.assertEqual([], self.app.state.intent_provider.requests)
+
+        mismatched = {**body, "continuation": {**body["continuation"], "plan_id": "other"}}
+        response = self.client.post(self.url, headers=self.headers, json=mismatched)
+        self.assertEqual(409, response.status_code)
+        self.assertEqual([], self.app.state.intent_provider.requests)
 
     def test_unowned_plan_is_indistinguishable_and_provider_failure_is_sanitized(self):
         self.read.side_effect = KeyError("PRIVATE EVENT TITLE")

@@ -8,7 +8,7 @@ import unittest
 
 from life_planner.demo import example_plan
 from life_planner.intent import (INSTRUCTIONS, MAX_ITEMS, MAX_MESSAGE_CHARS,
-                                 MAX_OUTPUT_BYTES, SCHEMA_VERSION, IntentContext,
+                                 MAX_OUTPUT_BYTES, SCHEMA_VERSION, ClarificationContinuation, IntentContext,
                                  IntentFailure, Unsupported, interpret)
 from life_planner.planning import PlanItem, utc
 from life_planner.ports import Clarification, MoveIntent
@@ -100,6 +100,31 @@ class IntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Clarification("Which gym session?"), result.outcome)
         result = await self.run_output({"type": "unsupported", "reason": "Purchases are unsupported."})
         self.assertEqual(Unsupported("Purchases are unsupported."), result.outcome)
+
+    async def test_structured_clarification_continuation_reaches_interpreter_without_scope_ids(self):
+        continuation = ClarificationContinuation(
+            "private-plan-id", 7, "Move my workout to Friday", "Which workout?", "Gym at 6 pm")
+        provider = Provider(MOVE)
+        result = await interpret(provider, "Gym at 6 pm", self.context, continuation=continuation)
+        self.assertIsInstance(result.outcome, MoveIntent)
+        request = provider.calls[0]
+        self.assertEqual("Gym at 6 pm", request.message)
+        self.assertEqual({"original_request": "Move my workout to Friday",
+                          "question": "Which workout?", "answer": "Gym at 6 pm"},
+                         json.loads(request.clarification_json))
+        self.assertNotIn("private-plan-id", request.clarification_json)
+        self.assertNotIn(OWNER, request.clarification_json)
+
+    async def test_stale_or_mismatched_continuation_is_rejected_before_provider(self):
+        provider = Provider()
+        for continuation in (
+            ClarificationContinuation("private-plan-id", 6, "Move gym", "Which?", "Friday"),
+            ClarificationContinuation("another-plan", 7, "Move gym", "Which?", "Friday"),
+            ClarificationContinuation("private-plan-id", 7, "Move gym", "Which?", "Friday"),
+        ):
+            with self.subTest(continuation=continuation), self.assertRaises(ValueError):
+                await interpret(provider, "Monday", self.context, continuation=continuation)
+        self.assertEqual([], provider.calls)
 
     async def test_provider_prose_is_data_not_executed_or_treated_as_confirmation(self):
         prose = '<script>apply()</script> I have saved every change.'
