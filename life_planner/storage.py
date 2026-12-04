@@ -160,9 +160,9 @@ class PostgresPlanner:
                 return WardrobeSnapshot(0, (), ())
             garment_rows = connection.execute("""SELECT garment_id AS id, name, category,
                 color, occasion, available FROM lp_wardrobe_garments
-                WHERE user_id = %s ORDER BY garment_id""", (user_id,)).fetchall()
+                WHERE user_id = %s ORDER BY ordinal""", (user_id,)).fetchall()
             outfits = connection.execute("""SELECT outfit_id AS id, name
-                FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY outfit_id""",
+                FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY ordinal""",
                 (user_id,)).fetchall()
             slots = connection.execute("""SELECT outfit_id, slot, garment_id
                 FROM lp_wardrobe_outfit_slots WHERE user_id = %s
@@ -199,16 +199,16 @@ class PostgresPlanner:
             # replacement and the revision increment with the connection context.
             connection.execute("DELETE FROM lp_wardrobe_outfits WHERE user_id = %s", (user_id,))
             connection.execute("DELETE FROM lp_wardrobe_garments WHERE user_id = %s", (user_id,))
-            for garment in garments:
+            for ordinal, garment in enumerate(garments):
                 connection.execute("""INSERT INTO lp_wardrobe_garments
-                    (user_id, garment_id, name, category, color, occasion, available)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                    (user_id, garment["id"], garment["name"], garment["category"],
+                    (user_id, garment_id, ordinal, name, category, color, occasion, available)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (user_id, garment["id"], ordinal, garment["name"], garment["category"],
                      garment["color"], garment["occasion"], garment["available"]))
-            for outfit in outfits:
+            for ordinal, outfit in enumerate(outfits):
                 connection.execute("""INSERT INTO lp_wardrobe_outfits
-                    (user_id, outfit_id, name) VALUES (%s, %s, %s)""",
-                    (user_id, outfit["id"], outfit["name"]))
+                    (user_id, outfit_id, ordinal, name) VALUES (%s, %s, %s, %s)""",
+                    (user_id, outfit["id"], ordinal, outfit["name"]))
                 for slot, garment_id in outfit["items"].items():
                     category = category_for_slot[slot]
                     connection.execute("""INSERT INTO lp_wardrobe_outfit_slots

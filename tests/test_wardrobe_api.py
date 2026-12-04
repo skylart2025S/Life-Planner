@@ -24,8 +24,12 @@ GARMENTS = [
     {"id": "sneakers", "name": "Sneakers", "category": "shoes", "color": "white",
      "occasion": "casual", "available": True},
 ]
-OUTFITS = [{"id": "look-1", "name": "Weekend", "items": {
-    "top": "tee", "bottom": "pants", "shoes": "sneakers"}}]
+OUTFITS = [
+    {"id": "look-z", "name": "Weekend", "items": {
+        "top": "tee", "bottom": "pants", "shoes": "sneakers"}},
+    {"id": "look-a", "name": "Workday", "items": {
+        "top": "tee", "bottom": "pants", "shoes": "sneakers"}},
+]
 
 
 class LocalASGIClient:
@@ -194,11 +198,17 @@ class WardrobePostgresTests(unittest.TestCase):
     def test_owner_isolation_and_revision_checked_atomic_replace(self):
         first = self.planner.put_wardrobe("alice", 0, GARMENTS, OUTFITS)
         self.assertEqual(1, first.revision)
+        self.assertEqual([item["id"] for item in GARMENTS],
+                         [item["id"] for item in first.garments])
+        self.assertEqual([item["id"] for item in OUTFITS],
+                         [item["id"] for item in first.outfits])
         self.planner.put_wardrobe("bob", 0, GARMENTS, OUTFITS)
         from life_planner.storage import StaleWardrobeError
         with self.assertRaises(StaleWardrobeError):
             self.planner.put_wardrobe("alice", 0, [], [])
         self.assertEqual(first, self.planner.read_wardrobe("alice"))
+        # Reads use fresh connections, so this also guards against losing order
+        # after the original write transaction has ended.
         self.assertEqual(first, self.planner.read_wardrobe("bob"))
         second = self.planner.put_wardrobe("alice", 1, [GARMENTS[0]], [])
         self.assertEqual(2, second.revision)
