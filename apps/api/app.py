@@ -17,13 +17,14 @@ from apps.api.middleware import RequestBoundsMiddleware
 from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
-                             MoveRequest, PlanListResponse, PlanResponse, ProposalResponse, parse_time)
+                             MoveRequest, PlanListResponse, PlanResponse, ProposalResponse,
+                             WardrobePutRequest, WardrobeResponse, parse_time)
 from life_planner.intent import IntentContext, IntentFailure, Unsupported, interpret
 from life_planner.intent_handoff import persist_validated_move
 from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
-from life_planner.storage import PostgresPlanner
+from life_planner.storage import PostgresPlanner, StaleWardrobeError
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -152,6 +153,34 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         revision = storage_call("apply", storage.apply, user_id, plan_id, proposal_id,
                                 idempotency_key=idempotency_key, confirmed=body.confirmed)
         return {"plan_id": plan_id, "proposal_id": proposal_id, "applied_revision": revision}
+
+    @app.get("/v1/wardrobe", response_model=WardrobeResponse,
+             description="Read only the authenticated owner's saved wardrobe.")
+    def read_wardrobe(request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Wardrobe does not accept query parameters")
+        snapshot = storage_call("wardrobe_read", storage.read_wardrobe, user_id)
+        return {"version": 1, "revision": snapshot.revision,
+                "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
+
+    @app.put("/v1/wardrobe", response_model=WardrobeResponse,
+             description="Atomically replace the authenticated owner's wardrobe if the supplied revision matches.",
+             responses={409: {"model": ErrorResponse}})
+    def write_wardrobe(body: WardrobePutRequest, request: Request,
+                       user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Wardrobe does not accept query parameters")
+        try:
+            snapshot = storage_call("wardrobe_put", storage.put_wardrobe, user_id,
+                                    body.expected_revision,
+                                    [garment.model_dump() for garment in body.garments],
+                                    [{**outfit.model_dump(), "items": dict(outfit.items)}
+                                     for outfit in body.outfits])
+        except StaleWardrobeError:
+            raise APIError(409, "wardrobe_conflict",
+                           "The wardrobe changed. Reload before saving again") from None
+        return {"version": 1, "revision": snapshot.revision,
+                "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
 
     @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
               responses={503: {"model": ErrorResponse}},

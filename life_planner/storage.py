@@ -45,6 +45,17 @@ class PlanPage:
     next_after: str | None
 
 
+@dataclass(frozen=True)
+class WardrobeSnapshot:
+    revision: int
+    garments: tuple[dict, ...]
+    outfits: tuple[dict, ...]
+
+
+class StaleWardrobeError(ValueError):
+    """The wardrobe changed after the caller read its current revision."""
+
+
 def _required(value: str, label: str) -> None:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} is required")
@@ -136,6 +147,78 @@ class PostgresPlanner:
             start_at AS start, end_at AS end, linked_to, fixed FROM lp_items
             WHERE user_id = %s AND plan_id = %s ORDER BY start_at, item_id""", scope).fetchall()
         return tuple(PlanItem(**row) for row in rows)
+
+    def read_wardrobe(self, user_id: str) -> WardrobeSnapshot:
+        """Return an owner-only wardrobe snapshot, with an empty revision-zero default."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            root = connection.execute(
+                "SELECT revision FROM lp_wardrobes WHERE user_id = %s", (user_id,)
+            ).fetchone()
+            if root is None:
+                return WardrobeSnapshot(0, (), ())
+            garment_rows = connection.execute("""SELECT garment_id AS id, name, category,
+                color, occasion, available FROM lp_wardrobe_garments
+                WHERE user_id = %s ORDER BY ordinal""", (user_id,)).fetchall()
+            outfits = connection.execute("""SELECT outfit_id AS id, name
+                FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY ordinal""",
+                (user_id,)).fetchall()
+            slots = connection.execute("""SELECT outfit_id, slot, garment_id
+                FROM lp_wardrobe_outfit_slots WHERE user_id = %s
+                ORDER BY outfit_id, slot""", (user_id,)).fetchall()
+        by_outfit = {outfit["id"]: {**outfit, "items": {}} for outfit in outfits}
+        for slot in slots:
+            by_outfit[slot["outfit_id"]]["items"][slot["slot"]] = slot["garment_id"]
+        return WardrobeSnapshot(root["revision"], tuple(garment_rows),
+                                tuple(by_outfit.values()))
+
+    def put_wardrobe(self, user_id: str, expected_revision: int,
+                     garments: list[dict], outfits: list[dict]) -> WardrobeSnapshot:
+        """Replace one owner's wardrobe atomically after an exact revision match."""
+        _required(user_id, "User ID")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 2:
+            raise ValueError("Invalid wardrobe revision")
+        if not isinstance(garments, list) or len(garments) > 200:
+            raise ValueError("Wardrobe supports at most 200 garments")
+        if not isinstance(outfits, list) or len(outfits) > 100:
+            raise ValueError("Wardrobe supports at most 100 outfits")
+        category_for_slot = {"top": "top", "bottom": "bottom", "onePiece": "one-piece",
+                             "shoes": "shoes", "layer": "layer"}
+        with self._connect() as connection:
+            # Create-and-lock is serialized by the owner PK, including the first write.
+            connection.execute("""INSERT INTO lp_wardrobes (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            root = connection.execute("""SELECT revision FROM lp_wardrobes
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            revision = root["revision"]
+            if revision != expected_revision:
+                raise StaleWardrobeError("Stale wardrobe; reload before saving")
+
+            # Delete dependents in FK order. Any failure below rolls back both this
+            # replacement and the revision increment with the connection context.
+            connection.execute("DELETE FROM lp_wardrobe_outfits WHERE user_id = %s", (user_id,))
+            connection.execute("DELETE FROM lp_wardrobe_garments WHERE user_id = %s", (user_id,))
+            for ordinal, garment in enumerate(garments):
+                connection.execute("""INSERT INTO lp_wardrobe_garments
+                    (user_id, garment_id, ordinal, name, category, color, occasion, available)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (user_id, garment["id"], ordinal, garment["name"], garment["category"],
+                     garment["color"], garment["occasion"], garment["available"]))
+            for ordinal, outfit in enumerate(outfits):
+                connection.execute("""INSERT INTO lp_wardrobe_outfits
+                    (user_id, outfit_id, ordinal, name) VALUES (%s, %s, %s, %s)""",
+                    (user_id, outfit["id"], ordinal, outfit["name"]))
+                for slot, garment_id in outfit["items"].items():
+                    category = category_for_slot[slot]
+                    connection.execute("""INSERT INTO lp_wardrobe_outfit_slots
+                        (user_id, outfit_id, slot, garment_id, category, available)
+                        VALUES (%s, %s, %s, %s, %s, true)""",
+                        (user_id, outfit["id"], slot, garment_id, category))
+            updated_revision = revision + 1
+            connection.execute("UPDATE lp_wardrobes SET revision = %s WHERE user_id = %s",
+                               (updated_revision, user_id))
+        return WardrobeSnapshot(updated_revision, tuple(garments), tuple(outfits))
 
     def create_plan(self, user_id: str, plan_id: str, items: list[PlanItem]) -> None:
         scope = self._scope(user_id, plan_id)
