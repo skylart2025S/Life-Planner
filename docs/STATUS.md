@@ -1,8 +1,8 @@
-# Current cycle: public candidate corpus and human rubric for future AI evaluation (LP-104B4)
+# Completed slice: public candidate corpus and human rubric for future AI evaluation (LP-104B4)
 
 Added a version-controlled, synthetic 14-case candidate corpus for later human review of calendar-move intent outputs, plus a strict offline validator and scoring rubric. The cases cover ambiguous/missing target and time, daylight-saving gaps/folds, injected instructions in a message or event title, unsupported wardrobe/meal requests, fixed/dependent/conflicting moves, unknown events, and the input-length boundary. Twelve cases are marked critical, including every safety-sensitive category.
 
-This is evaluation preparation only: the corpus is public and therefore not held out; no provider was called, no credentials were read, and the cases do not establish model quality or prompt-injection resistance. A separate governed holdout, predeclared thresholds, live cost/latency measurements, approved spend, and a real acceptance run remain required before live-AI claims. See the [LP-104B4 delivery report](reports/2026-12-04-LP-104B4-eval-governance.md).
+This is evaluation preparation only: the corpus is public and therefore not held out; no provider was called, no credentials were read, and the cases do not establish model quality or prompt-injection resistance. A separate governed holdout, predeclared thresholds, live cost/latency measurements, approved spend, and a real acceptance run remain required before live-AI claims. Independent implementation and documentation reviews found no actionable findings. PR #47 passed both required checks on reviewed head `8066e28cf4d9a2857213ccdbffc65389e791d554`, merged normally as `3edd6c06d37187a2988a035e26564f3a54b266fd`, and merged-main Foundation run [47413909615](https://github.com/skylart2025S/Life-Planner/actions/runs/47413909615) passed. See the [LP-104B4 delivery report](reports/2026-12-04-LP-104B4-eval-governance.md).
 
 # Completed integration: browser-connected account chat with explicit consent and proposal confirmation (LP-104B3)
 

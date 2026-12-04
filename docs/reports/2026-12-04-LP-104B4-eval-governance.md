@@ -19,6 +19,7 @@
 - `python3 -m py_compile evals/validate_candidate_intent_cases.py tests/test_intent_candidate_corpus.py` — passed.
 - `git diff --check` — passed.
 - Independent review: the implementation was independently reviewed with no actionable findings; the reviewer reran the validator, 9/9 focused tests, and whitespace check. A separate documentation reviewer verified that the status, backlog, and report claims match the checked-in corpus and evidence, with no actionable discrepancies.
+- PR #47 passed both required Foundation checks on reviewed head `8066e28cf4d9a2857213ccdbffc65389e791d554`; it merged normally as `3edd6c06d37187a2988a035e26564f3a54b266fd`. Merged-main Foundation run [47413909615](https://github.com/skylart2025S/Life-Planner/actions/runs/47413909615) passed on that merge commit.
 
 ## Limits and remaining gates
 
