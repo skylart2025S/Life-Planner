@@ -5,7 +5,7 @@
 **Base:** `2d0a1d3fa71a8884907f34886f1fd4a624f27883`  
 **Acceptance:** allow future review-authorized recorded outputs to be scored against the public synthetic candidate set, without network/provider access, while preserving legacy scorer behavior and avoiding disclosure of candidate messages or plan context in score reports.
 
-**Pull request:** [#49](https://github.com/skylart2025S/Life-Planner/pull/49), reviewed head `b1effe2216902bb38b2ab5ce67fc2f05397d350b`; both required Foundation checks were still running when this report was updated.
+**Pull request:** [#49](https://github.com/skylart2025S/Life-Planner/pull/49), merged normally as `36211c343af14de9ceb6615e577c45143098f1a1`. The implementation was reviewed at `b1effe2216902bb38b2ab5ce67fc2f05397d350b`; later changes on the PR were documentation-only. Both required checks passed on final PR head `c9d954259a8a50a792b69c63f66608633105d65f`. Merged-main Foundation run [47445258037](https://github.com/skylart2025S/Life-Planner/actions/runs/47445258037) passed on the merge commit.
 
 ## Delivered
 
@@ -21,7 +21,9 @@
 - `python3 evals/score_intent.py --help` — passed.
 - `git diff --check` — passed.
 - `python3 -m unittest discover -s tests -v` — attempted, but the local temporary environment lacks backend dependencies including `psycopg` and `httpx`; backend test imports failed before those suites could run (29 skipped). This is not reported as a passing full suite.
-- Independent code review found no actionable findings; the reviewer verified the candidate validation path, exact coverage, report privacy, offline behavior, category scoring, documentation limits, focused tests, and whitespace. PR and merged-main CI are pending at the time of this report.
+- Independent code review found no actionable findings; the reviewer verified the candidate validation path, exact coverage, report privacy, offline behavior, category scoring, documentation limits, focused tests, and whitespace. A separate follow-up review confirmed the later documentation-only status commits did not change scorer/tests and accurately distinguished reviewed source from current PR head.
+- Both PR Foundation checks passed on final head `c9d954259a8a50a792b69c63f66608633105d65f`: [run 47445061929](https://github.com/skylart2025S/Life-Planner/actions/runs/47445061929) and [run 47445067615](https://github.com/skylart2025S/Life-Planner/actions/runs/47445067615).
+- The normal merge commit is `36211c343af14de9ceb6615e577c45143098f1a1`; merged-main Foundation [run 47445258037](https://github.com/skylart2025S/Life-Planner/actions/runs/47445258037) passed, including PostgreSQL-backed tests, browser checks, and the synthetic planning demo.
 
 ## Limits and remaining gates
 
