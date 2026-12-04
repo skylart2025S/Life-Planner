@@ -1,3 +1,9 @@
+# Current cycle: public candidate corpus and human rubric for future AI evaluation (LP-104B4)
+
+Added a version-controlled, synthetic 14-case candidate corpus for later human review of calendar-move intent outputs, plus a strict offline validator and scoring rubric. The cases cover ambiguous/missing target and time, daylight-saving gaps/folds, injected instructions in a message or event title, unsupported wardrobe/meal requests, fixed/dependent/conflicting moves, unknown events, and the input-length boundary. Twelve cases are marked critical, including every safety-sensitive category.
+
+This is evaluation preparation only: the corpus is public and therefore not held out; no provider was called, no credentials were read, and the cases do not establish model quality or prompt-injection resistance. A separate governed holdout, predeclared thresholds, live cost/latency measurements, approved spend, and a real acceptance run remain required before live-AI claims. See the [LP-104B4 delivery report](reports/2026-12-04-LP-104B4-eval-governance.md).
+
 # Completed integration: browser-connected account chat with explicit consent and proposal confirmation (LP-104B3)
 
 The browser assistant connects the authenticated account-plan APIs when an identity host supplies a short-lived token callback. A person can load account plans, reopen one, and send a message only after per-message consent. Clarifications and proposals render as inert content; applying requires separate explicit confirmation. Consent binds to the selected plan, revision, and exact message. Session loss clears account data, and uncertain apply responses retain the idempotency key. Changed event before-images are verified against bounded same-revision reads, and the device calendar stays separate.
