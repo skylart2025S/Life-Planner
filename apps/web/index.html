@@ -88,11 +88,11 @@
             <p id="ai-chat-status" class="calendar-caption" role="status" aria-live="polite"></p>
             <p class="calendar-caption">The browser starts with a 31-day snapshot. For returned changes outside that window, it makes up to seven additional 31-day account-plan reads and checks every event before-image at the same selected-plan revision before showing a proposal. Unknown, excessive, or mismatched references are rejected; the server also validates the full plan before saving.</p>
             <form id="ai-chat-form" hidden>
-              <label for="ai-chat-message">What would you like help planning?</label>
+              <label id="ai-chat-message-label" for="ai-chat-message">What would you like help planning?</label>
               <textarea id="ai-chat-message" maxlength="4000" rows="4" required></textarea>
-              <p class="calendar-caption">Each request sends one message. Replies are not threaded server-side yet, so include the needed context in each new request.</p>
-              <label class="ai-share-consent" for="ai-chat-share"><input id="ai-chat-share" type="checkbox">For this message only, I agree to share the selected account plan and my message with the configured AI provider.</label>
-              <p class="calendar-caption">The provider can receive the full selected account plan, your message, timezone, and current date/time. Nothing is sent until you check this box and choose Send.</p>
+              <p class="calendar-caption">If the assistant asks a question, answer it in the separate reply box. The next send includes the original request, question, and your answer as structured context for the same plan revision.</p>
+              <label class="ai-share-consent" for="ai-chat-share"><input id="ai-chat-share" type="checkbox">For this message only, I agree to share the selected account plan and this message with the configured AI provider. For a clarification reply, this also includes my original request and the assistant's question.</label>
+              <p class="calendar-caption">The provider can receive the full selected account plan, this message, timezone, and current date/time. A clarification reply also sends the original request and the assistant's question. Nothing is sent until you check this box and choose Send.</p>
               <div class="ai-chat-actions"><button id="ai-chat-send" class="primary-button" type="submit">Send this message</button><button id="ai-chat-cancel-request" class="cancel-button" type="button" hidden>Cancel request</button></div>
             </form>
             <section id="ai-chat-result" class="ai-chat-result" aria-live="polite" hidden></section>

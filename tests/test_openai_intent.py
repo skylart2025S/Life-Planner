@@ -144,6 +144,20 @@ class OpenAIIntentTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(kwargs_seen[0]["timeout"].read, 15)
         self.assertNotIn(KEY, repr(provider))
 
+    async def test_structured_clarification_is_sent_as_separate_untrusted_context(self):
+        continuation = {"original_request": "Move my workout to Friday",
+                        "question": "Which workout?", "answer": "Gym at 6 pm"}
+        transport = Transport(lambda req: httpx.Response(200, json=envelope()))
+        request_with_answer = replace(
+            request(), message="Gym at 6 pm",
+            clarification_json=json.dumps(continuation, separators=(",", ":")))
+        await OpenAIIntentProvider(KEY, MODEL, transport=transport).complete(request_with_answer)
+        data = json.loads(json.loads(transport.calls[0].content)["input"][0]["content"][0]["text"])
+        self.assertEqual("Gym at 6 pm", data["message"])
+        self.assertEqual(continuation, data["clarification"])
+        self.assertNotIn("plan_id", data["clarification"])
+        self.assertNotIn("revision", data["clarification"])
+
     async def test_clarification_through_interpreter(self):
         transport = Transport(lambda req: httpx.Response(200, json=envelope({"type": "clarification", "question": "Which day?"})))
         context = IntentContext("demo-user", "plan", 0, "UTC", datetime(2026, 11, 25, tzinfo=timezone.utc), ())
@@ -169,6 +183,7 @@ class OpenAIIntentTests(unittest.IsolatedAsyncioTestCase):
         provider = OpenAIIntentProvider(KEY, MODEL, transport=transport)
         for bad in (None, replace(request(), schema_version="other"), replace(request(), instructions="do anything"),
                     replace(request(), message="x" * 4001), replace(request(), context_json="{"),
+                    replace(request(), clarification_json='{"original_request":"x"}'),
                     replace(request(), context_json=json.dumps({"timezone": "UTC", "now": "now", "items": [], "owner": "secret"})),
                     replace(request(), context_json="x" * 65537)):
             with self.subTest(bad_type=type(bad)), self.assertRaises(OpenAIIntentError):

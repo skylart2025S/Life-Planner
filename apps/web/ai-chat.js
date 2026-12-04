@@ -264,6 +264,7 @@
       plans: Object.freeze([]),
       selectedPlan: null,
       snapshotRange: null,
+      pendingClarification: null,
       result: null,
       pending: false,
       applying: false,
@@ -301,21 +302,25 @@
           selectedPlan: null,
           snapshotRange: null,
           result: null,
+          pendingClarification: null,
           pending: false,
           applying: false,
           uncertainApply: false,
           error: Object.freeze(x),
           notice: null,
         });
-      } else {
-        publish({
-          ...state,
-          status: 'error',
-          pending: false,
-          applying: false,
-          uncertainApply: uncertain,
-          error: Object.freeze(x),
-        });
+    } else {
+      publish({
+        ...state,
+        status: 'error',
+        pending: false,
+        applying: false,
+        uncertainApply: uncertain,
+        ...(x.kind === 'conflict'
+          ? { result: null, pendingClarification: null }
+          : {}),
+        error: Object.freeze(x),
+      });
       }
       return false;
     }
@@ -331,6 +336,7 @@
         selectedPlan: null,
         snapshotRange: null,
         result: null,
+        pendingClarification: null,
         pending: true,
         error: null,
         notice: null,
@@ -382,6 +388,7 @@
         selectedPlan: null,
         snapshotRange: r,
         result: null,
+        pendingClarification: null,
         pending: true,
         error: null,
         notice: null,
@@ -398,6 +405,7 @@
           status: 'plan-ready',
           selectedPlan: p,
           snapshotRange: r,
+          pendingClarification: null,
           pending: false,
           error: null,
           notice: `Loaded account plan ${planId}, revision ${p.revision}.`,
@@ -411,10 +419,26 @@
     }
     async function send({ message, sharePlanWithAI, consentBinding } = {}) {
       const selected = state.selectedPlan;
+      const pendingClarification = state.pendingClarification;
+      const answer = typeof message === 'string' ? message.trim() : message;
+      const continuation = pendingClarification
+        ? Object.freeze({ ...pendingClarification, answer })
+        : null;
+      const validBinding = pendingClarification
+        ? exact(consentBinding, ['planId', 'revision', 'message', 'continuation']) &&
+          exact(consentBinding.continuation, [
+            'plan_id', 'revision', 'original_request', 'question', 'answer',
+          ]) &&
+          consentBinding.continuation.plan_id === pendingClarification.plan_id &&
+          consentBinding.continuation.revision === pendingClarification.revision &&
+          consentBinding.continuation.original_request === pendingClarification.original_request &&
+          consentBinding.continuation.question === pendingClarification.question &&
+          consentBinding.continuation.answer === answer
+        : exact(consentBinding, ['planId', 'revision', 'message']);
       if (
         sharePlanWithAI !== true ||
         !selected ||
-        !exact(consentBinding, ['planId', 'revision', 'message']) ||
+        !validBinding ||
         consentBinding.planId !== selected.plan_id ||
         consentBinding.revision !== selected.revision ||
         consentBinding.message !== message
@@ -424,7 +448,7 @@
       }
       if (!apiClient || dead || state.pending || state.applying || uncertain || !state.selectedPlan)
         return false;
-      if (typeof message !== 'string' || !message.trim() || message.length > 4000) {
+      if (typeof message !== 'string' || !answer || answer.length > 4000) {
         publish({ ...state, error: Object.freeze({ kind: 'request', message: MSG.request }) });
         return false;
       }
@@ -433,7 +457,9 @@
       publish({
         ...state,
         status: 'sending',
-        result: null,
+        // Keep the clarification visible while its answer is in flight so a
+        // transient failure can be retried without losing the question.
+        result: continuation ? state.result : null,
         pending: true,
         error: null,
         notice: null,
@@ -441,9 +467,10 @@
       try {
         const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
         const raw = await apiClient.chatIntent(p.plan_id, {
-          message: message.trim(),
+          message: answer,
           timezone: tz,
           sharePlanWithAI: true,
+          ...(continuation ? { continuation } : {}),
           signal: op.controller.signal,
         });
         if (!op.current()) return false;
@@ -458,10 +485,19 @@
         if (!op.current()) return false;
         key = null;
         uncertain = false;
+        const nextClarification = result.type === 'clarification' && !continuation
+          ? Object.freeze({
+              plan_id: p.plan_id,
+              revision: p.revision,
+              original_request: answer,
+              question: result.question,
+            })
+          : null;
         publish({
           ...state,
           status: result.type === 'proposal' ? 'proposal-ready' : result.type,
           result,
+          pendingClarification: nextClarification,
           pending: false,
           error: null,
           uncertainApply: false,
@@ -483,6 +519,7 @@
         status: state.selectedPlan ? 'plan-ready' : state.plans.length ? 'plans-ready' : 'empty',
         pending: false,
         result: null,
+        pendingClarification: null,
         error: Object.freeze({ kind: 'canceled', message: MSG.canceled }),
       });
       return true;
@@ -497,6 +534,7 @@
         selectedPlan: null,
         snapshotRange: null,
         result: null,
+        pendingClarification: null,
         error: null,
         notice: null,
         uncertainApply: false,
@@ -511,9 +549,23 @@
         ...state,
         status: state.selectedPlan ? 'plan-ready' : state.plans.length ? 'plans-ready' : 'empty',
         result: null,
+        pendingClarification: null,
         error: null,
         notice: null,
         uncertainApply: false,
+      });
+      return true;
+    }
+    function clearClarification() {
+      if (dead || state.pending || state.applying || uncertain || !state.pendingClarification)
+        return false;
+      publish({
+        ...state,
+        status: state.selectedPlan ? 'plan-ready' : state.plans.length ? 'plans-ready' : 'empty',
+        result: null,
+        pendingClarification: null,
+        error: null,
+        notice: null,
       });
       return true;
     }
@@ -613,8 +665,9 @@
           publish({
             ...state,
             status: 'saved-needs-reload',
-            selectedPlan: null,
-            result: null,
+          selectedPlan: null,
+          result: null,
+          pendingClarification: null,
             pending: false,
             applying: false,
             error: Object.freeze({
@@ -638,6 +691,7 @@
             selectedPlan: null,
             snapshotRange: null,
             result: null,
+            pendingClarification: null,
             pending: false,
             applying: false,
             uncertainApply: false,
@@ -683,6 +737,7 @@
       send,
       cancelPending,
       clearResult,
+      clearClarification,
       confirmProposal,
       destroy,
     });
@@ -700,13 +755,15 @@
       status = $('ai-chat-status'),
       form = $('ai-chat-form'),
       message = $('ai-chat-message'),
+      messageLabel = $('ai-chat-message-label'),
       share = $('ai-chat-share'),
       sendButton = $('ai-chat-send'),
       cancel = $('ai-chat-cancel-request'),
       resultNode = $('ai-chat-result');
     let ctl = null,
       ever = false,
-      consentBinding = null;
+      consentBinding = null,
+      answerInput = null;
     const el = (tag, text, cls) => {
       const n = document.createElement(tag);
       if (text !== undefined) n.textContent = text;
@@ -730,6 +787,7 @@
         message.value = '';
         share.checked = false;
         consentBinding = null;
+        answerInput = null;
         form.hidden = true;
         resultNode.replaceChildren();
         resultNode.hidden = true;
@@ -740,12 +798,22 @@
       }
       controls.hidden = false;
       const chosen = s.selectedPlan?.plan_id || sel.value;
+      const consentMessage = s.pendingClarification ? answerInput?.value || '' : message.value;
       if (
         consentBinding &&
         (!s.selectedPlan ||
           consentBinding.planId !== s.selectedPlan.plan_id ||
           consentBinding.revision !== s.selectedPlan.revision ||
-          consentBinding.message !== message.value)
+          consentBinding.message !== consentMessage ||
+          (s.pendingClarification &&
+            (!exact(consentBinding.continuation, [
+              'plan_id', 'revision', 'original_request', 'question', 'answer',
+            ]) ||
+              consentBinding.continuation.plan_id !== s.pendingClarification.plan_id ||
+              consentBinding.continuation.revision !== s.pendingClarification.revision ||
+              consentBinding.continuation.original_request !== s.pendingClarification.original_request ||
+              consentBinding.continuation.question !== s.pendingClarification.question ||
+              consentBinding.continuation.answer !== consentMessage.trim())))
       ) {
         consentBinding = null;
         share.checked = false;
@@ -788,21 +856,54 @@
       message.disabled = !enabled;
       share.disabled = !enabled;
       cancel.hidden = !s.pending || s.applying;
+      const priorAnswer = answerInput?.value || '';
       resultNode.replaceChildren();
+      answerInput = null;
       resultNode.hidden = !s.result && !s.error;
       if (s.result?.type === 'clarification') {
-        resultNode.append(
-          el('h3', 'One detail is needed'),
-          el('p', s.result.question),
-          el(
-            'p',
-            'Replies are not threaded server-side yet. Include the answer and relevant context in your next message.',
-            'calendar-caption',
-          ),
-        );
+        resultNode.append(el('h3', 'One detail is needed'), el('p', s.result.question));
+        if (s.pendingClarification) {
+          resultNode.append(el('p', `Original request: ${s.pendingClarification.original_request}`));
+          const answerLabel = el('label', 'Your answer to this question');
+          answerInput = el('textarea');
+          answerInput.id = 'ai-chat-answer';
+          answerLabel.htmlFor = answerInput.id;
+          answerInput.value = priorAnswer;
+          answerInput.maxLength = 4000;
+          answerInput.rows = 3;
+          answerInput.required = true;
+          answerInput.addEventListener('input', () => {
+            consentBinding = null;
+            share.checked = false;
+          });
+          const restart = el('button', 'Start a different request', 'cancel-button');
+          restart.type = 'button';
+          restart.addEventListener('click', () => {
+            consentBinding = null;
+            share.checked = false;
+            ctl?.clearClarification();
+          });
+          resultNode.append(answerLabel, answerInput, restart);
+          message.disabled = true;
+          message.hidden = true;
+          if (messageLabel) messageLabel.hidden = true;
+        } else {
+          resultNode.append(
+            el('p', 'I still need more detail. Start a new request and include the information above.', 'calendar-caption'),
+          );
+          message.disabled = false;
+          message.hidden = false;
+          if (messageLabel) messageLabel.hidden = false;
+        }
       } else if (s.result?.type === 'unsupported') {
+        message.disabled = false;
+        message.hidden = false;
+        if (messageLabel) messageLabel.hidden = false;
         resultNode.append(el('h3', 'This request is not supported yet'), el('p', s.result.reason));
       } else if (s.result?.type === 'proposal') {
+        message.disabled = false;
+        message.hidden = false;
+        if (messageLabel) messageLabel.hidden = false;
         resultNode.append(
           el('h3', 'Review the proposed account-plan change'),
           el(
@@ -855,7 +956,17 @@
               'calendar-caption',
             ),
           );
-      } else if (s.error) resultNode.append(el('p', s.error.message));
+      } else if (s.error) {
+        message.disabled = false;
+        message.hidden = false;
+        if (messageLabel) messageLabel.hidden = false;
+        resultNode.append(el('p', s.error.message));
+      } else {
+        message.disabled = false;
+        message.hidden = false;
+        if (messageLabel) messageLabel.hidden = false;
+      }
+      message.required = !s.pendingClarification;
     }
     function disconnect() {
       consentBinding = null;
@@ -865,6 +976,7 @@
       sel.value = '';
       status.textContent = '';
       resultNode.replaceChildren();
+      answerInput = null;
       resultNode.hidden = true;
       message.value = '';
       share.checked = false;
@@ -922,24 +1034,44 @@
     message.addEventListener('input', () => {
       consentBinding = null;
       share.checked = false;
+      ctl?.clearClarification();
     });
     share.addEventListener('change', () => {
       const selected = ctl?.getState().selectedPlan;
+      const pendingClarification = ctl?.getState().pendingClarification;
+      const outgoing = pendingClarification ? answerInput?.value || '' : message.value;
       consentBinding =
         share.checked && selected
-          ? { planId: selected.plan_id, revision: selected.revision, message: message.value }
+          ? {
+              planId: selected.plan_id,
+              revision: selected.revision,
+              message: outgoing,
+              ...(pendingClarification
+                ? {
+                    continuation: {
+                      ...pendingClarification,
+                      answer: outgoing.trim(),
+                    },
+                  }
+                : {}),
+            }
           : null;
     });
     form.addEventListener('submit', (e) => {
       e.preventDefault();
       const consent = share.checked;
       const binding = consentBinding;
+      const pendingClarification = ctl?.getState().pendingClarification;
+      const outgoing = pendingClarification ? answerInput?.value || '' : message.value;
       share.checked = false;
       consentBinding = null;
       ctl
-        ?.send({ message: message.value, sharePlanWithAI: consent, consentBinding: binding })
+        ?.send({ message: outgoing, sharePlanWithAI: consent, consentBinding: binding })
         .then((ok) => {
-          if (ok) message.value = '';
+          if (ok) {
+            message.value = '';
+            if (answerInput) answerInput.value = '';
+          }
         })
         .catch(() => {});
     });

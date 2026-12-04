@@ -325,13 +325,31 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       });
     },
     /** @returns {Promise<ChatIntentResult>} */
-    chatIntent(planId, { message, timezone, sharePlanWithAI, signal } = {}) {
+    chatIntent(planId, { message, timezone, sharePlanWithAI, continuation, signal } = {}) {
       if (sharePlanWithAI !== true) {
         throw new ApiClientError('Choose to share this plan with AI before sending.', { kind: 'consent' });
       }
       const id = safeIdentifier(planId, 'plan identifier');
+      let clarification;
+      if (continuation !== undefined && continuation !== null) {
+        const fields = ['plan_id', 'revision', 'original_request', 'question', 'answer'];
+        if (!continuation || typeof continuation !== 'object' || Array.isArray(continuation) ||
+            Object.keys(continuation).length !== fields.length ||
+            fields.some((field) => !Object.hasOwn(continuation, field)) ||
+            continuation.plan_id !== id || !Number.isSafeInteger(continuation.revision) ||
+            continuation.revision < 0 || typeof continuation.original_request !== 'string' ||
+            !continuation.original_request.trim() || continuation.original_request.length > 4000 ||
+            typeof continuation.question !== 'string' || !continuation.question.trim() ||
+            continuation.question.length > 500 || typeof continuation.answer !== 'string' ||
+            !continuation.answer.trim() || continuation.answer.length > 4000 ||
+            continuation.answer !== message) {
+          throw new ApiClientError('Clarification no longer matches this plan and answer.', { kind: 'request' });
+        }
+        clarification = Object.freeze({ ...continuation });
+      }
       return request(`/v1/plans/${id}/chat-intents`, {
-        method: 'POST', body: { message, timezone, share_plan_with_ai: true }, signal, expected: 'chat',
+        method: 'POST', body: { message, timezone, share_plan_with_ai: true,
+          ...(clarification ? { continuation: clarification } : {}) }, signal, expected: 'chat',
       });
     },
   });

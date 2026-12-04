@@ -68,10 +68,30 @@ class MoveRequest(StrictModel):
     new_start: Timestamp
 
 
+class ChatClarificationContinuation(StrictModel):
+    plan_id: Identifier
+    revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    original_request: Annotated[str, Field(strict=True, min_length=1, max_length=4_000)]
+    question: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+    answer: Annotated[str, Field(strict=True, min_length=1, max_length=4_000)]
+
+    @field_validator("original_request", "question", "answer")
+    @classmethod
+    def valid_continuation_text(cls, value):
+        if not value.strip() or "\x00" in value:
+            raise ValueError("Continuation text must be non-empty text")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Continuation text must be valid text") from None
+        return value
+
+
 class ChatIntentRequest(StrictModel):
     message: Annotated[str, Field(strict=True, min_length=1, max_length=4_000)]
     timezone: Annotated[str, Field(strict=True, min_length=1, max_length=128)]
     share_plan_with_ai: StrictBool
+    continuation: ChatClarificationContinuation | None = None
 
     @field_validator("message")
     @classmethod
@@ -99,6 +119,12 @@ class ChatIntentRequest(StrictModel):
         if value is not True:
             raise ValueError("Explicit AI sharing consent is required")
         return value
+
+    @model_validator(mode="after")
+    def answer_matches_message(self):
+        if self.continuation is not None and self.continuation.answer != self.message:
+            raise ValueError("Continuation answer must match the message")
+        return self
 
 
 class ApplyRequest(StrictModel):
