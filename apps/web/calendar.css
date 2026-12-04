@@ -6,3 +6,83 @@
 
 .assistant-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.assistant-status{font-size:13px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 9px;white-space:nowrap}.assistant-disclosure{margin-top:12px}.assistant-disclosure summary{min-height:44px;display:flex;align-items:center;cursor:pointer;text-decoration:underline;text-underline-offset:3px}.assistant-disclosure p{max-width:62ch;margin:10px 0 0}
 .outfit-device-note{padding:10px 12px;background:var(--soft);border-radius:6px}.event-outfit{display:grid;gap:3px;margin-top:8px;padding:9px 11px;border-left:3px solid var(--camel);background:var(--soft);font-size:14px}.event-outfit span{overflow-wrap:anywhere}.event-outfit.changed{border-left-color:#927653}.event-outfit.unavailable{border-left-color:#9a624f}.outfit-unavailable{color:#7a4436;font-size:13px}.outfit-changed{color:#765f35;font-size:13px}
+
+#assistant label:not(.ai-share-consent) {
+  display: block;
+  margin: 14px 0 5px;
+}
+#assistant select,
+#assistant textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 44px;
+  background: var(--paper);
+  border: 1px solid #cdbfb4;
+  border-radius: 6px;
+  padding: 10px;
+  font: inherit;
+  color: var(--ink);
+}
+#assistant textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+.ai-share-consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 14px 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--ink);
+  line-height: 1.5;
+}
+.ai-share-consent input {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  accent-color: var(--ink);
+}
+.ai-chat-actions {
+  display: flex;
+  gap: 10px;
+  margin: 12px 0;
+}
+.ai-chat-actions button {
+  min-height: 44px;
+}
+.ai-chat-result {
+  margin-top: 18px;
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 8px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.ai-chat-result h3 {
+  margin: 0 0 9px;
+  font-size: 16px;
+}
+.ai-chat-result p {
+  line-height: 1.5;
+}
+.ai-proposal-changes {
+  padding-left: 22px;
+}
+.ai-proposal-changes > li {
+  margin: 10px 0;
+  padding: 10px;
+  background: var(--paper);
+  border-radius: 6px;
+}
+.ai-proposal-changes > li p {
+  margin: 4px 0;
+  font-size: 14px;
+}
+.ai-chat-result button {
+  margin: 6px 8px 0 0;
+  min-height: 42px;
+}

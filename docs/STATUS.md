@@ -1,4 +1,12 @@
-# Current cycle: owner-backed wardrobe API (LP-107B1)
+# Current cycle: browser-connected account chat with explicit consent and proposal confirmation (LP-104B3)
+
+The browser assistant connects the authenticated account-plan APIs when an identity host supplies a short-lived token callback. A person can load account plans, reopen one, and send a message only after per-message consent. Clarifications and proposals render as inert content; applying requires separate explicit confirmation. Consent binds to the selected plan, revision, and exact message. Session loss clears account data, and uncertain apply responses retain the idempotency key. Changed event before-images are verified against bounded same-revision reads, and the device calendar stays separate.
+
+This integration does not configure identity, provider credentials, a positive account quota, or a spend budget. AI remains default-deny. No provider call or live-quality claim is part of the slice.
+
+Independent review accepted the implementation after resolving a boundary-date defect; see the [LP-104B3 review report](reports/2026-12-04-LP-104B3-review.md). Local web/browser tests passed **124/124**, including Chrome consent, confirmation, session-loss, and device-isolation flows. On PR #43's original head `60f89df`, one Foundation run failed because three Chrome journeys could not expose Chrome's debugging endpoint; the parallel Foundation run passed, and no application assertion failed in the unsuccessful run. PR #43 was then marked dirty after main advanced through PRs #44 and #45. The current main merge and refreshed CI result will be recorded after verification.
+
+# Completed integration: owner-backed wardrobe API (LP-107B1)
 
 Added authenticated `GET`/`PUT /v1/wardrobe` for an account-owned wardrobe snapshot. Ownership comes only from the verified bearer identity; requests cannot choose an owner. The API enforces the browser wardrobe v1 schema, count limits, complete outfits, and same-owner available garment/category references. Writes lock the owner's wardrobe revision and replace garments/outfits atomically only when `expected_revision` matches. Same-owner composite foreign keys reinforce outfit references in PostgreSQL. Local device wardrobe data is not imported, calendar event snapshots are not part of this API slice, and no AI/provider or identity configuration is added.
 
