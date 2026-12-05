@@ -18,7 +18,8 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              AttachOutfitRequest, OutfitAttachmentResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
-                             MoveRequest, PlanListResponse, PlanResponse, ProposalResponse,
+                             MoveRequest, PlanListResponse, PlanResponse, PreferencesPutRequest,
+                             PreferencesResponse, ProposalResponse,
                              WardrobePutRequest, WardrobeResponse, parse_time)
 from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
                                  Unsupported, interpret)
@@ -27,7 +28,7 @@ from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
-                                  StaleWardrobeError)
+                                  StalePreferencesError, StaleWardrobeError)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -228,6 +229,32 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
                            "The wardrobe changed. Reload before saving again") from None
         return {"version": 1, "revision": snapshot.revision,
                 "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
+
+    @app.get("/v1/preferences", response_model=PreferencesResponse,
+             description="Read only explicitly saved preferences for the authenticated owner.")
+    def read_preferences(request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Preferences do not accept query parameters")
+        snapshot = storage_call("preferences_read", storage.read_preferences, user_id)
+        return {"revision": snapshot.revision, "meal": snapshot.meal,
+                "wardrobe": snapshot.wardrobe}
+
+    @app.put("/v1/preferences", response_model=PreferencesResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Atomically replace explicitly entered owner preferences at the expected revision.")
+    def write_preferences(body: PreferencesPutRequest, request: Request,
+                          user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Preferences do not accept query parameters")
+        try:
+            snapshot = storage_call("preferences_put", storage.put_preferences, user_id,
+                                    body.expected_revision, body.meal.model_dump(),
+                                    body.wardrobe.model_dump())
+        except StalePreferencesError:
+            raise APIError(409, "preferences_conflict",
+                           "Preferences changed. Reload before saving again") from None
+        return {"revision": snapshot.revision, "meal": snapshot.meal,
+                "wardrobe": snapshot.wardrobe}
 
     @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
               responses={503: {"model": ErrorResponse}},
