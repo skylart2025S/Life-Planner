@@ -59,6 +59,13 @@ class WardrobeSnapshot:
 
 
 @dataclass(frozen=True)
+class PreferencesSnapshot:
+    revision: int
+    meal: dict
+    wardrobe: dict
+
+
+@dataclass(frozen=True)
 class OutfitAttachmentResult:
     applied_revision: int
     snapshot: OutfitSnapshot
@@ -66,6 +73,32 @@ class OutfitAttachmentResult:
 
 class StaleWardrobeError(ValueError):
     """The wardrobe changed after the caller read its current revision."""
+
+
+class StalePreferencesError(ValueError):
+    """Account preferences changed after the caller read their current revision."""
+
+
+_EMPTY_MEAL_PREFERENCES = {
+    "dietary_restrictions": [], "allergies": [], "avoided_ingredients": [],
+    "preferred_cuisines": []
+}
+_EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
+
+
+def _validate_preference_group(value, keys):
+    if not isinstance(value, dict) or set(value) != set(keys):
+        raise ValueError("Invalid preference group")
+    validated = {}
+    for key in keys:
+        values = value[key]
+        if not isinstance(values, list) or len(values) > 50:
+            raise ValueError("Invalid preference values")
+        if any(type(item) is not str or not 1 <= len(item) <= 100
+               or not item.strip() or "\x00" in item for item in values):
+            raise ValueError("Invalid preference values")
+        validated[key] = list(values)
+    return validated
 
 
 def _required(value: str, label: str) -> None:
@@ -301,6 +334,46 @@ class PostgresPlanner:
             connection.execute("UPDATE lp_wardrobes SET revision = %s WHERE user_id = %s",
                                (updated_revision, user_id))
         return WardrobeSnapshot(updated_revision, tuple(garments), tuple(outfits))
+
+    def read_preferences(self, user_id: str) -> PreferencesSnapshot:
+        """Read only one owner's explicitly saved preferences; absent rows are empty."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = connection.execute("""SELECT revision, meal, wardrobe
+                FROM lp_account_preferences WHERE user_id = %s""", (user_id,)).fetchone()
+            if row is None:
+                return PreferencesSnapshot(0, _validate_preference_group(
+                    _EMPTY_MEAL_PREFERENCES, _EMPTY_MEAL_PREFERENCES.keys()),
+                    _validate_preference_group(_EMPTY_WARDROBE_PREFERENCES,
+                                               _EMPTY_WARDROBE_PREFERENCES.keys()))
+            return PreferencesSnapshot(
+                row["revision"],
+                _validate_preference_group(row["meal"], _EMPTY_MEAL_PREFERENCES.keys()),
+                _validate_preference_group(row["wardrobe"], _EMPTY_WARDROBE_PREFERENCES.keys()))
+
+    def put_preferences(self, user_id: str, expected_revision: int,
+                        meal: dict, wardrobe: dict) -> PreferencesSnapshot:
+        """Replace explicit preference groups using a serialized revision check."""
+        _required(user_id, "User ID")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 2:
+            raise ValueError("Invalid preference revision")
+        meal = _validate_preference_group(meal, _EMPTY_MEAL_PREFERENCES.keys())
+        wardrobe = _validate_preference_group(wardrobe, _EMPTY_WARDROBE_PREFERENCES.keys())
+        with self._connect() as connection:
+            # Insert-and-lock serializes the first writer as well as later CAS updates.
+            connection.execute("""INSERT INTO lp_account_preferences (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            row = connection.execute("""SELECT revision FROM lp_account_preferences
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            revision = row["revision"]
+            if revision != expected_revision:
+                raise StalePreferencesError("Stale preferences; reload before saving")
+            updated_revision = revision + 1
+            connection.execute("""UPDATE lp_account_preferences
+                SET revision = %s, meal = %s, wardrobe = %s WHERE user_id = %s""",
+                (updated_revision, Jsonb(meal), Jsonb(wardrobe), user_id))
+        return PreferencesSnapshot(updated_revision, meal, wardrobe)
 
     def create_plan(self, user_id: str, plan_id: str, items: list[PlanItem]) -> None:
         scope = self._scope(user_id, plan_id)

@@ -331,6 +331,50 @@ class WardrobeResponse(StrictModel):
     outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
 
 
+# Preferences are explicit account-provided strings. They are not normalized,
+# inferred, or expanded with defaults; unknown fields are rejected by StrictModel.
+PreferenceText = Annotated[str, Field(strict=True, min_length=1, max_length=100)]
+PreferenceValues = Annotated[list[PreferenceText], Field(max_length=50)]
+
+
+class MealPreferences(StrictModel):
+    dietary_restrictions: PreferenceValues
+    allergies: PreferenceValues
+    avoided_ingredients: PreferenceValues
+    preferred_cuisines: PreferenceValues
+
+    @field_validator("dietary_restrictions", "allergies", "avoided_ingredients", "preferred_cuisines")
+    @classmethod
+    def valid_preference_text(cls, values):
+        if any(not value.strip() or "\x00" in value for value in values):
+            raise ValueError("Preference values must be nonblank and contain no NUL")
+        return values
+
+
+class WardrobePreferences(StrictModel):
+    preferred_colors: PreferenceValues
+    preferred_styles: PreferenceValues
+
+    @field_validator("preferred_colors", "preferred_styles")
+    @classmethod
+    def valid_preference_text(cls, values):
+        if any(not value.strip() or "\x00" in value for value in values):
+            raise ValueError("Preference values must be nonblank and contain no NUL")
+        return values
+
+
+class PreferencesPutRequest(StrictModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    meal: MealPreferences
+    wardrobe: WardrobePreferences
+
+
+class PreferencesResponse(StrictModel):
+    revision: Annotated[int, Field(strict=True, ge=0)]
+    meal: MealPreferences
+    wardrobe: WardrobePreferences
+
+
 class ErrorDetail(StrictModel):
     code: str
     message: str
