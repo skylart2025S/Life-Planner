@@ -18,8 +18,15 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
     window.__savedPlanTokenCalls = 0;
     window.__applyKeys = [];
     window.__applyAttempts = 0;
+    window.__outfitKeys = [];
+    window.__outfitWrites = [];
     window.__accountRevision = 8;
     window.__accountEvent = { id: 'event-one', title: '<img src=x onerror=alert(1)>', kind: 'personal', start: '2026-12-01T12:00:00Z', end: '2026-12-01T13:00:00Z', linked_to: null, fixed: false };
+    window.__accountWardrobe = { version: 1, revision: 3, garments: [
+      { id: 'shirt-a', name: 'Cream shirt', category: 'top', color: 'Cream', occasion: 'any', available: true },
+      { id: 'pants-a', name: 'Navy trousers', category: 'bottom', color: 'Navy', occasion: 'work', available: true },
+      { id: 'shoes-a', name: 'Brown shoes', category: 'shoes', color: 'Brown', occasion: 'any', available: true }
+    ], outfits: [{ id: 'look-a', name: 'Work look', items: { top: 'shirt-a', bottom: 'pants-a', shoes: 'shoes-a' } }] };
     Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: { createApiClient: ({ getAccessToken }) => ({
       async listPlans({ limit, after, signal }) {
         if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
@@ -58,6 +65,31 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
         window.__accountEvent = { ...window.__accountEvent, start: preview.new_start, end: new Date(Date.parse(preview.new_start) + 60 * 60 * 1000).toISOString() };
         window.__accountRevision += 1;
         return { plan_id: planId, proposal_id: proposalId, applied_revision: window.__accountRevision };
+      },
+      async getWardrobe({ signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanTokenCalls += 1;
+        if (await getAccessToken() !== 'ephemeral-test-token') throw new Error('test token mismatch');
+        window.__savedPlanApiCalls.push({ method: 'getWardrobe' });
+        return structuredClone(window.__accountWardrobe);
+      },
+      async attachOutfit(planId, itemId, selection, options) {
+        if (options.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanTokenCalls += 1;
+        if (await getAccessToken() !== 'ephemeral-test-token') throw new Error('test token mismatch');
+        window.__outfitKeys.push(options.idempotencyKey);
+        window.__outfitWrites.push({ planId, itemId, selection, expectedPlanRevision: options.expectedPlanRevision,
+          expectedWardrobeRevision: options.expectedWardrobeRevision, confirmed: options.confirmed });
+        window.__savedPlanApiCalls.push({ method: 'attachOutfit' });
+        const outfit = window.__accountWardrobe.outfits.find(candidate => candidate.id === selection.outfit_id);
+        const garments = new Map(window.__accountWardrobe.garments.map(garment => [garment.id, garment]));
+        const snapshot = { wardrobe_revision: window.__accountWardrobe.revision, occasion: selection.occasion,
+          outfit_id: outfit.id, name: outfit.name, items: Object.entries(outfit.items).map(([slot, id]) => {
+            const garment = garments.get(id); return { slot, garment_id: id, name: garment.name, category: garment.category, color: garment.color };
+          }) };
+        window.__accountRevision += 1;
+        window.__accountEvent = { ...window.__accountEvent, outfit_snapshot: snapshot };
+        return { plan_id: planId, item_id: itemId, applied_revision: window.__accountRevision, snapshot };
       }
     }) } });
     window.LifePlannerSessionProvider = { getAccessToken: async () => 'ephemeral-test-token', apiBaseUrl: '/' };
@@ -143,6 +175,58 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
   assert.equal(afterApply.calls.filter(call => call.method === 'readPlan').length, 2, 'confirmation reloads the account plan after retry');
   assert.match(afterApply.eventStart, /Sat, Mar 7, 12:00 PM/);
   assert.equal(afterApply.deviceRecords, before, 'confirmed account moves never write the device calendar');
+
+  await page.clickButton('Load account wardrobe');
+  await page.waitFor('document.querySelector("#owned-plans-status").textContent.includes("Loaded account wardrobe revision 3")', 'explicit account wardrobe load');
+  await page.evaluate(`(() => {
+    const choice = document.querySelector('#owned-plan-outfit-choice-event-one');
+    choice.value = 'look-a'; choice.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await page.clickButton('Review outfit for this event');
+  await page.waitFor('document.querySelector("#owned-plans-status").getAttribute("role") === "alert"', 'occasion mismatch rejected');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")'), false,
+    'a work-only garment cannot be attached while the default casual occasion is selected');
+  await page.evaluate(`(() => {
+    const occasion = document.querySelector('#owned-plan-outfit-occasion-event-one');
+    const choice = document.querySelector('#owned-plan-outfit-choice-event-one');
+    occasion.value = 'work'; choice.value = 'look-a';
+  })()`);
+  await page.clickButton('Review outfit for this event');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")', 'copied outfit preview');
+  const outfitPreview = await page.evaluate(`(() => ({
+    text: document.querySelector('#owned-plan-detail').textContent,
+    writes: window.__outfitWrites.length,
+    device: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))
+  }))()`);
+  assert.match(outfitPreview.text, /Plan revision 9 · wardrobe revision 3/);
+  assert.match(outfitPreview.text, /Cream shirt/);
+  assert.equal(outfitPreview.writes, 0, 'preview is read-only');
+  assert.equal(outfitPreview.device, before, 'preview does not change the device calendar');
+  await page.clickButton('Cancel outfit preview', 'document.querySelector("#owned-plan-detail")');
+  assert.equal(await page.evaluate('window.__outfitWrites.length'), 0, 'cancel writes nothing');
+
+  await page.evaluate(`(() => {
+    document.querySelector('#owned-plan-outfit-occasion-event-one').value = 'work';
+    document.querySelector('#owned-plan-outfit-choice-event-one').value = 'look-a';
+  })()`);
+  await page.clickButton('Review outfit for this event');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")', 'second outfit preview');
+  await page.clickButton('Confirm and attach outfit', 'document.querySelector("#owned-plan-detail")');
+  await page.waitFor('document.querySelector("#owned-plans-status").textContent.includes("Outfit attached to the account plan")', 'confirmed account outfit attachment and refresh');
+  const attached = await page.evaluate(`(() => ({
+    writes: window.__outfitWrites, keys: window.__outfitKeys,
+    text: document.querySelector('#owned-plan-detail').textContent,
+    calls: window.__savedPlanApiCalls.filter(call => call.method === 'attachOutfit').length,
+    device: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))
+  }))()`);
+  assert.equal(attached.writes.length, 1);
+  assert.equal(attached.writes[0].expectedPlanRevision, 9);
+  assert.equal(attached.writes[0].expectedWardrobeRevision, 3);
+  assert.equal(attached.writes[0].confirmed, true);
+  assert.match(attached.text, /Cream shirt · Navy trousers · Brown shoes/);
+  assert.equal(attached.calls, 1);
+  assert.equal(attached.device, before, 'account outfit attachment never changes device calendar storage');
+  assert.ok(attached.keys[0], 'confirmation carries an idempotency key');
 
   await page.evaluate(`(() => {
     Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: { createApiClient: () => { throw new TypeError('baseUrl must be same-origin'); } } });

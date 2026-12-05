@@ -226,3 +226,49 @@ test('sanitizes account wardrobe conflicts and rechecks cancellation after ephem
   await assert.rejects(client.getWardrobe({ signal: abort.signal }), error => error.kind === 'aborted');
   assert.equal(fetchCalls, 0);
 });
+
+test('attaches an owned wardrobe outfit with both reviewed revisions and fresh-token idempotency', async () => {
+  const snapshot = { wardrobe_revision: 4, occasion: 'work', outfit_id: 'look-1', name: 'Work look', items: [
+    { slot: 'top', garment_id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream' },
+    { slot: 'bottom', garment_id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy' },
+    { slot: 'shoes', garment_id: 'shoe-1', name: 'Shoes', category: 'shoes', color: 'Brown' },
+  ] };
+  const calls = []; let token = 0;
+  const client = createApiClient({ getAccessToken: () => `fresh-${++token}`,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return response({ plan_id: 'plan-a', item_id: 'event-a', applied_revision: 10, snapshot });
+    } });
+  const result = await client.attachOutfit('plan-a', 'event-a', { outfit_id: 'look-1', occasion: 'work' }, {
+    expectedPlanRevision: 9, expectedWardrobeRevision: 4, confirmed: true, idempotencyKey: 'same-key' });
+  assert.deepEqual(result.snapshot, snapshot);
+  assert.equal(calls[0].url, '/v1/plans/plan-a/items/event-a/outfit');
+  assert.equal(calls[0].init.method, 'PUT');
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer fresh-1');
+  assert.equal(calls[0].init.headers['Idempotency-Key'], 'same-key');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { outfit_id: 'look-1', occasion: 'work',
+    expected_plan_revision: 9, expected_wardrobe_revision: 4, confirmed: true });
+  assert.throws(() => client.attachOutfit('plan-a', 'event-a', { outfit_id: 'look-1', occasion: 'work' }, {
+    expectedPlanRevision: 9, expectedWardrobeRevision: 4, confirmed: false, idempotencyKey: 'same-key' }), error => error.kind === 'consent');
+  assert.equal(calls.length, 1, 'unconfirmed requests do not reach the transport');
+});
+
+test('rejects incomplete or slot/category-mismatched persisted outfit snapshots', async () => {
+  const base = { wardrobe_revision: 2, occasion: 'work', outfit_id: 'look', name: 'Work look', items: [
+    { slot: 'top', garment_id: 'shirt', name: 'Shirt', category: 'top', color: 'Cream' },
+    { slot: 'bottom', garment_id: 'pants', name: 'Pants', category: 'bottom', color: 'Navy' },
+    { slot: 'shoes', garment_id: 'shoes', name: 'Shoes', category: 'shoes', color: 'Brown' },
+  ] };
+  const invalid = [
+    { ...base, items: [base.items[2]] },
+    { ...base, items: [base.items[0], base.items[2]] },
+    { ...base, items: [base.items[0], base.items[1], { ...base.items[2], category: 'layer' }] },
+  ];
+  for (const outfit_snapshot of invalid) {
+    const { client } = harness(response({ plan_id: 'plan-a', revision: 3, items: [{
+      id: 'event-a', title: 'Meeting', kind: 'personal', start: '2026-12-02T10:00:00Z',
+      end: '2026-12-02T11:00:00Z', linked_to: null, fixed: false, outfit_snapshot,
+    }] }));
+    await assert.rejects(client.readPlan('plan-a', { from: '2026-12-02T00:00:00Z', to: '2026-12-03T00:00:00Z' }), error => error.kind === 'response');
+  }
+});
