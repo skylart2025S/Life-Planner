@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Wardrobe</title>
-  <link rel="stylesheet" href="wardrobe.css?v=3">
-  <script src="wardrobe-domain.js?v=2" defer></script><script src="wardrobe.js?v=3" defer></script>
+  <link rel="stylesheet" href="wardrobe.css?v=3"><link rel="stylesheet" href="wardrobe-account.css?v=1">
+  <script src="wardrobe-domain.js?v=2" defer></script><script src="api-client.js?v=account-wardrobe-1" defer></script><script src="wardrobe.js?v=3" defer></script><script src="wardrobe-account.js?v=1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#wardrobe">Skip to wardrobe</a>
@@ -55,12 +55,29 @@
         <section class="saved-outfits" aria-labelledby="saved-title"><div class="section-heading"><h2 id="saved-title">Saved outfits <span id="outfit-count"></span></h2></div><div id="outfits"></div></section>
       </aside>
     </div>
+    <section id="account-wardrobe" class="account-wardrobe" aria-labelledby="account-wardrobe-title">
+      <div class="account-wardrobe-heading"><div><p class="eyebrow">Separate from this device</p><h2 id="account-wardrobe-title">Account wardrobe</h2></div><span class="account-label">Available with account sign-in</span></div>
+      <p class="helper">Your device wardrobe stays in this browser. The account wardrobe is loaded only when you choose it and is stored separately under your signed-in account. Import makes a copy; it never moves or removes device items.</p>
+      <p id="account-wardrobe-availability" role="status" aria-live="polite">Account sign-in is not configured here. No account request has been made.</p>
+      <div id="account-wardrobe-controls" hidden>
+        <div class="account-actions"><button id="account-wardrobe-load" class="primary" type="button">Load account wardrobe</button><button id="account-wardrobe-reload" type="button" hidden>Reload account wardrobe</button></div>
+        <p id="account-wardrobe-status" role="status" aria-live="polite"></p>
+        <div id="account-wardrobe-list" aria-label="Account wardrobe items"></div>
+        <button id="account-wardrobe-import" type="button" disabled>Preview copy from this device</button>
+        <div id="account-wardrobe-preview" class="account-import-preview" aria-live="polite"></div>
+        <div class="account-actions"><button id="account-wardrobe-confirm" class="primary" type="button" hidden>Review and confirm import</button><button id="account-wardrobe-cancel" type="button" hidden>Cancel import</button></div>
+      </div>
+    </section>
     <footer><p>Wardrobe and outfit suggestions stay on this device. Suggestions use simple rules from the occasion and clothing you entered; they are not AI.</p><details><summary>About saving on this device</summary><p>Your clothes and outfits stay in this browser, on this device. They are not linked to an account, backed up or sent to an AI service. Clearing browser data removes them. Limit: 200 items and 100 outfits.</p><button id="reload" type="button">Reload saved items</button><button id="clear" class="danger" type="button">Clear this wardrobe</button></details></footer>
   </main>
   <dialog id="confirmation-dialog" aria-labelledby="confirmation-title" aria-describedby="confirmation-message">
     <h2 id="confirmation-title">Confirm change</h2>
     <p id="confirmation-message"></p>
     <div class="confirmation-actions"><button id="confirmation-cancel" type="button" autofocus>Cancel</button><button id="confirmation-accept" class="primary" type="button">Confirm</button></div>
+  </dialog>
+  <dialog id="account-wardrobe-dialog" aria-labelledby="account-wardrobe-dialog-title" aria-describedby="account-wardrobe-dialog-message">
+    <h2 id="account-wardrobe-dialog-title">Confirm account import</h2><p id="account-wardrobe-dialog-message">A fresh device snapshot will be checked under the storage lock. This copies clothes and outfits to your account and leaves the device wardrobe unchanged.</p>
+    <div class="account-actions"><button id="account-wardrobe-dialog-cancel" type="button" autofocus>Cancel</button><button id="account-wardrobe-dialog-confirm" class="primary" type="button">Import to account</button></div>
   </dialog>
 </body>
 </html>

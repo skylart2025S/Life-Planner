@@ -171,3 +171,58 @@ test('passes caller signals to fetch, avoids fetch for already aborted requests,
   assert.throws(() => client.applyProposal('plan', 'proposal', { confirmed: true }), error => error.kind === 'request');
   assert.equal(calls.length, 0);
 });
+
+test('reads and replaces an account wardrobe with fresh ephemeral tokens and exact revision contract', async () => {
+  const account = { version: 1, revision: 2, garments: [], outfits: [] };
+  const saved = { version: 1, revision: 3, garments: [
+    { id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'any', available: true },
+    { id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy', occasion: 'work', available: true },
+    { id: 'shoes-1', name: 'Shoes', category: 'shoes', color: 'Brown', occasion: 'any', available: true },
+  ], outfits: [{ id: 'outfit-1', name: 'Work outfit', items: { top: 'shirt-1', bottom: 'trouser-1', shoes: 'shoes-1' } }] };
+  const calls = []; let tokenNumber = 0;
+  const client = createApiClient({ getAccessToken: () => `ephemeral-${++tokenNumber}`,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return response(calls.length === 1 ? account : saved);
+    } });
+  assert.deepEqual(await client.getWardrobe(), account);
+  assert.deepEqual(await client.putWardrobe({ garments: saved.garments, outfits: saved.outfits }, { expectedRevision: 2 }), saved);
+  assert.equal(calls[0].url, '/v1/wardrobe');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[0].init.body, undefined);
+  assert.equal(calls[1].url, '/v1/wardrobe');
+  assert.equal(calls[1].init.method, 'PUT');
+  assert.deepEqual(JSON.parse(calls[1].init.body), { expected_revision: 2, garments: saved.garments, outfits: saved.outfits });
+  assert.deepEqual(calls.map(call => call.init.headers.Authorization), ['Bearer ephemeral-1', 'Bearer ephemeral-2']);
+  assert.equal(tokenNumber, 2);
+});
+
+test('strictly rejects malformed wardrobe responses and invalid writes before network access', async () => {
+  for (const wardrobe of [
+    { version: 2, revision: 0, garments: [], outfits: [] },
+    { version: 1, revision: 0, garments: [{ id: 'g', name: ' shirt', category: 'top', color: 'red', occasion: 'any', available: true }], outfits: [] },
+    { version: 1, revision: 0, garments: [{ id: 'g', name: 'shirt', category: 'top', color: 'red', occasion: 'any', available: true }], outfits: [{ id: 'o', name: 'bad outfit', items: { top: 'g', bottom: 'missing', shoes: 'missing' } }] },
+  ]) {
+    const { client } = harness(response(wardrobe));
+    await assert.rejects(client.getWardrobe(), ApiClientError);
+  }
+  let tokenCalls = 0, fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokenCalls++; return 't'; }, fetchImpl: async () => { fetchCalls++; } });
+  assert.throws(() => client.getWardrobe({ unexpected: true }), ApiClientError);
+  for (const [body, options] of [
+    [{ garments: [], outfits: [], extra: true }, { expectedRevision: 0 }],
+    [{ garments: [], outfits: [] }, { expectedRevision: true }],
+    [{ garments: [{ id: '../x' }], outfits: [] }, { expectedRevision: 0 }],
+  ]) assert.throws(() => client.putWardrobe(body, options), ApiClientError);
+  assert.equal(tokenCalls, 0);
+  assert.equal(fetchCalls, 0);
+});
+
+test('sanitizes account wardrobe conflicts and rechecks cancellation after ephemeral token retrieval', async () => {
+  const conflict = harness(response({ error: { code: 'wardrobe_conflict', message: 'private account contents', request_id: 'safe-id' } }, { status: 409 }));
+  await assert.rejects(conflict.client.getWardrobe(), error => error.code === 'wardrobe_conflict' && !error.message.includes('private'));
+  const abort = new AbortController(); let fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: async () => { abort.abort(); return 'ephemeral'; }, fetchImpl: async () => { fetchCalls++; } });
+  await assert.rejects(client.getWardrobe({ signal: abort.signal }), error => error.kind === 'aborted');
+  assert.equal(fetchCalls, 0);
+});

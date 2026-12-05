@@ -1,3 +1,13 @@
+# Current slice: account wardrobe browser journey (LP-107B2)
+
+The wardrobe page now exposes a separate account-backed collection when a host supplies the existing ephemeral signed-in session callback. Account reads happen only after the user chooses **Load account wardrobe**. Copying device items requires an import preview followed by a separate confirmation; garment and outfit IDs are regenerated and outfit references remapped. The operation checks the account revision and rechecks the device snapshot under the same-origin Web Lock. Cancel, conflict, sign-in loss, or failed writes do not modify the device wardrobe. The page clears displayed account data after disconnect, offers reload after a stale account revision, and labels account access as available with sign-in rather than claiming data is already saved.
+
+The final implementation was independently reviewed with no remaining actionable findings; see [review report](reports/2026-12-05-LP-107B2-review.md). Review caught and resolved two UX/state issues: a misleading static “saved” claim and an in-flight cancellation race. Focused local verification passed **3/3 test files** (`api-client`, `wardrobe-account`, and existing wardrobe tests); JavaScript syntax checks and `git diff --check` passed. The account browser journey could not run locally because the sandbox blocks localhost binding (`EPERM`); CI must verify it before integration. GitHub was unreachable during this cycle's open-PR check, so remote state and CI are not yet verified. No live identity provider, account session, AI provider, paid call, or production deployment was used. This UI is gated until a host provides identity; it does not activate live account access or AI by itself.
+
+See [LP-107B2 delivery report](reports/2026-12-05-LP-107B2-delivery.md).
+
+---
+
 # Integrated cycle: bounded AI clarification continuation (LP-104B6)
 
 The connected account chat now supports one bounded answer to a clarification. The browser retains the original request and assistant question client-side, presents a separate answer field, and binds the continuation to the selected plan ID and revision. The API rereads the authenticated owner's plan and rejects a stale revision or mismatched plan before provider interpretation. Each send still requires fresh explicit consent; the consent label and disclosure name the original request, question, and answer sent for a reply. Abandoning clarification revokes consent. Returned proposals remain inert until separately confirmed. Provider and retrieved text continue to be treated as untrusted; no server-side conversation history is stored.
