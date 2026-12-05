@@ -272,3 +272,50 @@ test('rejects incomplete or slot/category-mismatched persisted outfit snapshots'
     await assert.rejects(client.readPlan('plan-a', { from: '2026-12-02T00:00:00Z', to: '2026-12-03T00:00:00Z' }), error => error.kind === 'response');
   }
 });
+
+test('reads and replaces explicit account preferences using the exact route and revision contract', async () => {
+  const preferences = { revision: 4,
+    meal: { allergies: ['peanut'], dietary_restrictions: ['vegetarian'], avoided_ingredients: [], preferred_cuisines: ['Thai'] },
+    wardrobe: { preferred_colors: ['Navy'], preferred_styles: ['Classic'] } };
+  const saved = { ...preferences, revision: 5 };
+  const calls = []; let tokenCount = 0;
+  const client = createApiClient({ baseUrl: '/api', getAccessToken: () => `preferences-token-${++tokenCount}`,
+    fetchImpl: async (url, init) => { calls.push({ url, init }); return response(calls.length === 1 ? preferences : saved); } });
+  assert.deepEqual(await client.getPreferences(), preferences);
+  assert.deepEqual(await client.putPreferences({ meal: preferences.meal, wardrobe: preferences.wardrobe }, { expectedRevision: 4 }), saved);
+  assert.deepEqual(calls.map(call => [call.url, call.init.method]), [['/api/v1/preferences', 'GET'], ['/api/v1/preferences', 'PUT']]);
+  assert.deepEqual(JSON.parse(calls[1].init.body), { expected_revision: 4, meal: preferences.meal, wardrobe: preferences.wardrobe });
+  assert.deepEqual(calls.map(call => call.init.headers.Authorization), ['Bearer preferences-token-1', 'Bearer preferences-token-2']);
+  assert.equal(calls.every(call => !call.url.includes('ai') && !call.url.includes('calendar')), true);
+});
+
+test('strictly validates account preference response and writes before network access', async () => {
+  const valid = { revision: 0,
+    meal: { allergies: [], dietary_restrictions: [], avoided_ingredients: [], preferred_cuisines: [] },
+    wardrobe: { preferred_colors: [], preferred_styles: [] } };
+  for (const preferences of [
+    { ...valid, revision: -1 },
+    { ...valid, meal: { ...valid.meal, unknown: [] } },
+    { ...valid, wardrobe: { ...valid.wardrobe, preferred_styles: [' '] } },
+    { ...valid, meal: { ...valid.meal, allergies: ['x'.repeat(101)] } },
+    { ...valid, meal: { ...valid.meal, allergies: Array(51).fill('x') } },
+  ]) {
+    const { client } = harness(response(preferences));
+    await assert.rejects(client.getPreferences(), error => error.kind === 'response');
+  }
+  let tokenCalls = 0, fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokenCalls++; return 't'; }, fetchImpl: async () => { fetchCalls++; } });
+  for (const [value, options] of [
+    [{ meal: valid.meal, wardrobe: valid.wardrobe, extra: true }, { expectedRevision: 0 }],
+    [{ meal: { ...valid.meal, allergies: ['\0'] }, wardrobe: valid.wardrobe }, { expectedRevision: 0 }],
+    [{ meal: valid.meal, wardrobe: valid.wardrobe }, { expectedRevision: -1 }],
+    [{ meal: valid.meal, wardrobe: { ...valid.wardrobe, preferred_colors: Array(51).fill('red') } }, { expectedRevision: 0 }],
+  ]) assert.throws(() => client.putPreferences(value, options), error => error.kind === 'request');
+  assert.throws(() => client.getPreferences({ unexpected: true }), error => error.kind === 'request');
+  assert.equal(tokenCalls, 0); assert.equal(fetchCalls, 0);
+});
+
+test('maps concurrent preference updates to a sanitized, typed conflict', async () => {
+  const conflict = harness(response({ error: { code: 'preferences_conflict', message: 'private account preferences', request_id: 'safe-id' } }, { status: 409 }));
+  await assert.rejects(conflict.client.getPreferences(), error => error.status === 409 && error.code === 'preferences_conflict' && !error.message.includes('private'));
+});

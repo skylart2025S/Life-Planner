@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#fffdfb"><title>Life Planner — Preferences</title>
+  <link rel="stylesheet" href="preferences.css?v=1">
+  <script src="api-client.js?v=preferences-1" defer></script><script src="preferences.js?v=1" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to preferences</a>
+  <header><a class="brand" href="index.html">life planner</a><nav aria-label="Main"><a href="index.html">Calendar</a><a href="wardrobe.html">Wardrobe</a><a href="preferences.html" aria-current="page">Preferences</a></nav></header>
+  <main id="main">
+    <p class="eyebrow">Your account, your choices</p><h1>Preferences</h1>
+    <p class="intro">These are private account details, stored separately from your device calendar and device wardrobe. Nothing entered here is sent to an AI or other provider, and these preferences do not power recommendations today.</p>
+    <p id="availability" role="status" aria-live="polite">Sign-in is not configured here. No account request has been made.</p>
+    <section id="account-panel" aria-labelledby="account-heading" hidden>
+      <h2 id="account-heading">Account preferences</h2>
+      <p class="separation">Saved under your signed-in account. They are separate from information saved only in this browser.</p>
+      <button id="load" class="primary" type="button">Load account preferences</button>
+      <p id="status" role="status" aria-live="polite"></p><p id="error" role="alert" hidden></p>
+      <form id="editor" hidden>
+        <p class="helper">Enter one item per line. Loading and saving happen only when you choose those actions.</p>
+        <fieldset><legend>Meal preferences</legend>
+          <label for="allergies">Allergies</label><textarea id="allergies" rows="3" maxlength="5100"></textarea>
+          <label for="dietary-restrictions">Dietary restrictions</label><textarea id="dietary-restrictions" rows="3" maxlength="5100"></textarea>
+          <label for="avoided-ingredients">Ingredients to avoid</label><textarea id="avoided-ingredients" rows="3" maxlength="5100"></textarea>
+          <label for="preferred-cuisines">Preferred cuisines</label><textarea id="preferred-cuisines" rows="3" maxlength="5100"></textarea>
+        </fieldset>
+        <fieldset><legend>Wardrobe preferences</legend>
+          <label for="preferred-colors">Preferred colors</label><textarea id="preferred-colors" rows="3" maxlength="5100"></textarea>
+          <label for="preferred-styles">Preferred styles</label><textarea id="preferred-styles" rows="3" maxlength="5100"></textarea>
+        </fieldset>
+        <p id="validation" class="error" role="status" aria-live="polite"></p>
+        <button id="review" class="primary" type="submit">Review changes</button>
+      </form>
+      <button id="reload" type="button" hidden>Reload account preferences</button>
+    </section>
+    <footer><p>Account sign-in is provided by the host application when available. This page does not create an account or configure an identity provider.</p></footer>
+  </main>
+  <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-message">
+    <h2 id="review-title">Review account changes</h2><p id="review-message">Check each category before saving. Cancel leaves your account preferences unchanged.</p>
+    <ul id="review-list"></ul><div class="actions"><button id="cancel-review" type="button" autofocus>Cancel</button><button id="confirm-save" class="primary" type="button">Save preferences</button></div>
+  </dialog>
+</body>
+</html>
