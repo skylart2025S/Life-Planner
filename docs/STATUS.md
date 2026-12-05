@@ -1,3 +1,15 @@
+# Implemented and independently reviewed slice: grounded outfit-candidate boundary (LP-107C0)
+
+Added an offline-only boundary for future outfit ranking. It derives bounded candidates from an already authorized account wardrobe snapshot, uses only complete saved outfits with current available garments matching the selected occasion, and resolves a selection only when it contains one to three unique IDs from the exact offered wardrobe revision. If no complete outfits qualify, it returns a missing-wardrobe clarification. Candidate display items are immutable copied snapshots. The helper has no database or provider calls, no plan writes, and does not implement ranking or claim live-AI behavior.
+
+Acceptance evidence: focused tests passed **9/9** with the workspace Python runtime, covering deterministic order, occasion and availability filters, missing-context question, candidate limit, malformed references/slots/occasion, exact resolution, stale and unknown IDs, and duplicate/empty/excess/extra-field selections. `git diff --check` passed. Independent read-only review approved both implementation files with no actionable findings. The temporary workspace lacks the repository's `psycopg` dependency, so API/database suites were not run in this checkout. The task branch was pushed at implementation commit `8d330d8`; PR #55 is open and its required checks are pending. No provider credentials, live calls, paid requests, identity configuration, or deployment were used.
+
+This does not complete LP-107C or LP-107B3: user-selected preference storage, account plan-item outfit snapshots, connected provider ranking, meal context, held-out live evaluations, and recommendation UI remain outstanding.
+
+See [LP-107C0 delivery report](reports/2026-12-05-LP-107C0-grounded-outfit-candidates.md) and [independent review](reports/2026-12-05-LP-107C0-review.md).
+
+---
+
 # Integrated cycle: account wardrobe browser journey (LP-107B2)
 
 The wardrobe page exposes a separate account-backed collection when a host supplies the existing ephemeral signed-in session callback. Account reads happen only after the user chooses **Load account wardrobe**. Copying device items requires an import preview followed by separate confirmation; garment and outfit IDs are regenerated and outfit references remapped. The operation checks the account revision and rechecks the device snapshot under the same-origin Web Lock. Cancel, conflict, sign-in loss, or failed writes do not modify the device wardrobe. The page clears displayed account data after disconnect, offers reload after a stale account revision, and labels account access as available with sign-in rather than claiming data is already saved.
