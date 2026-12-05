@@ -245,7 +245,8 @@ class PostgresStorageTests(unittest.TestCase):
         self.assertEqual(attached.snapshot,
                          next(row for row in self.Planner(self.dsn).read_plan(OWNER, PLAN).items
                               if row.id == "gym").outfit_snapshot)
-        with self.psycopg.connect(self.dsn) as conn:
+        from psycopg.rows import dict_row
+        with self.psycopg.connect(self.dsn, row_factory=dict_row) as conn:
             events = conn.execute("SELECT event_type, payload FROM lp_outbox").fetchall()
             self.assertEqual({"plan.outfit_attached", "plan.changed"},
                              {row["event_type"] for row in events})

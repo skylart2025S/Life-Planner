@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.rows import dict_row
 
 from life_planner.demo import example_plan
 from life_planner.storage import migrate
@@ -181,7 +182,7 @@ class AuthenticatedApiTests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual(attached["snapshot"], gym_after["outfit_snapshot"])
         self.assertEqual(moved.json(), self.apply(proposal["proposal_id"], key="move-retry").json())
 
-        with psycopg.connect(self.dsn) as conn:
+        with psycopg.connect(self.dsn, row_factory=dict_row) as conn:
             history = conn.execute("SELECT changes FROM lp_changes ORDER BY applied_revision").fetchall()
             self.assertEqual(2, len(history))
             first_change = history[0]["changes"][0]
