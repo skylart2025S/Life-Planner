@@ -16,7 +16,7 @@ const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_CONFIGURED_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 65_536;
 const SAFE_ERROR_CODES = new Set([
-  'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict',
+  'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict', 'wardrobe_conflict',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
   'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
 ]);
@@ -26,6 +26,7 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['not_found', 'That saved plan or preview could not be found.'],
   ['plan_exists', 'A plan with that identifier already exists.'],
   ['plan_conflict', 'The plan changed or conflicts with this request. Reload it and try again.'],
+  ['wardrobe_conflict', 'The account wardrobe changed. Reload it before importing again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
   ['ai_unavailable', 'AI planning is temporarily unavailable.'],
   ['intent_unavailable', 'AI planning is temporarily unavailable.'],
@@ -150,6 +151,53 @@ function validatePlan(value) {
       || !Array.isArray(value.items) || value.items.length > 500) responseFailure();
   value.items.forEach(validateItem);
 }
+const WARDROBE_CATEGORIES = new Set(['top', 'bottom', 'one-piece', 'shoes', 'layer']);
+const WARDROBE_OCCASIONS = new Set(['casual', 'work', 'workout', 'any']);
+const WARDROBE_SLOTS = new Set(['top', 'bottom', 'onePiece', 'shoes', 'layer']);
+function validateWardrobeGarment(value) {
+  hasKeys(value, ['id', 'name', 'category', 'color', 'occasion', 'available']);
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(value.id) || typeof value.name !== 'string' || !value.name.trim() ||
+      value.name !== value.name.trim() || value.name.length > 80 || /[\u0000-\u001f\u007f]/.test(value.name) ||
+      typeof value.color !== 'string' || !value.color.trim() || value.color !== value.color.trim() ||
+      value.color.length > 40 || /[\u0000-\u001f\u007f]/.test(value.color) ||
+      !WARDROBE_CATEGORIES.has(value.category) || !WARDROBE_OCCASIONS.has(value.occasion) ||
+      typeof value.available !== 'boolean') responseFailure();
+}
+function validateWardrobeOutfit(value, garments) {
+  hasKeys(value, ['id', 'name', 'items']);
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(value.id) || typeof value.name !== 'string' || !value.name.trim() ||
+      value.name !== value.name.trim() || value.name.length > 80 || /[\u0000-\u001f\u007f]/.test(value.name) ||
+      !value.items || typeof value.items !== 'object' || Array.isArray(value.items) ||
+      Object.keys(value.items).some(slot => !WARDROBE_SLOTS.has(slot)) ||
+      new Set(Object.values(value.items)).size !== Object.keys(value.items).length) responseFailure();
+  const items = value.items;
+  if ((items.onePiece ? ('top' in items || 'bottom' in items) : (!items.top || !items.bottom)) || !items.shoes) responseFailure();
+  const categories = { top: 'top', bottom: 'bottom', onePiece: 'one-piece', shoes: 'shoes', layer: 'layer' };
+  for (const [slot, id] of Object.entries(items)) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(id)) responseFailure();
+    const garment = garments.get(id);
+    if (!garment || !garment.available || garment.category !== categories[slot]) responseFailure();
+  }
+}
+function validateWardrobe(value) {
+  hasKeys(value, ['version', 'revision', 'garments', 'outfits']);
+  if (value.version !== 1 || !Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      !Array.isArray(value.garments) || value.garments.length > 200 ||
+      !Array.isArray(value.outfits) || value.outfits.length > 100) responseFailure();
+  const garments = new Map();
+  for (const garment of value.garments) {
+    validateWardrobeGarment(garment);
+    if (garments.has(garment.id)) responseFailure();
+    garments.set(garment.id, garment);
+  }
+  const outfits = new Set();
+  for (const outfit of value.outfits) {
+    validateWardrobeOutfit(outfit, garments);
+    if (outfits.has(outfit.id)) responseFailure();
+    outfits.add(outfit.id);
+  }
+  return value;
+}
 function validateProposal(value) {
   hasKeys(value, ['plan_id', 'proposal_id', 'base_revision', 'changes', 'explanation']);
   if (!validId(value.plan_id) || !validId(value.proposal_id)
@@ -179,6 +227,7 @@ function validateResult(kind, value) {
       if (!validId(value.plan_id) || !validId(value.proposal_id)
           || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 0) responseFailure();
       break;
+    case 'wardrobe': validateWardrobe(value); break;
     case 'chat':
       if (value && value.type === 'clarification') {
         hasKeys(value, ['type', 'question']);
@@ -228,6 +277,9 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
     let token;
     try { token = await getAccessToken(); }
     catch { throw new ApiClientError('Could not obtain a valid sign-in session.', { kind: 'auth' }); }
+    if (signal?.aborted) {
+      throw new ApiClientError('The request was cancelled.', { kind: 'aborted' });
+    }
     if (typeof token !== 'string' || !/^[A-Za-z0-9\-._~+/]+=*$/.test(token) || token.length > 8192) {
       throw new ApiClientError('Sign in is required to use saved plans.', { kind: 'auth' });
     }
@@ -351,6 +403,35 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
         method: 'POST', body: { message, timezone, share_plan_with_ai: true,
           ...(clarification ? { continuation: clarification } : {}) }, signal, expected: 'chat',
       });
+    },
+    /** @returns {Promise<{version: 1, revision: number, garments: object[], outfits: object[]}>} */
+    getWardrobe(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('The account wardrobe request is invalid.', { kind: 'request' });
+      }
+      const { signal } = options;
+      return request('/v1/wardrobe', { signal, expected: 'wardrobe' });
+    },
+    /** Replace the authenticated account wardrobe only after an exact revision match. */
+    putWardrobe(wardrobe, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['expectedRevision', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid account wardrobe revision is required.', { kind: 'request' });
+      }
+      const { expectedRevision, signal } = options;
+      if (!wardrobe || typeof wardrobe !== 'object' || Array.isArray(wardrobe) ||
+          Object.keys(wardrobe).sort().join('|') !== 'garments|outfits') {
+        throw new ApiClientError('A valid wardrobe is required.', { kind: 'request' });
+      }
+      if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision > Number.MAX_SAFE_INTEGER - 1) {
+        throw new ApiClientError('A valid account wardrobe revision is required.', { kind: 'request' });
+      }
+      const candidate = { version: 1, revision: expectedRevision, garments: wardrobe?.garments, outfits: wardrobe?.outfits };
+      validateWardrobe(candidate);
+      return request('/v1/wardrobe', { method: 'PUT', body: {
+        expected_revision: expectedRevision, garments: candidate.garments, outfits: candidate.outfits,
+      }, signal, expected: 'wardrobe' });
     },
   });
 }
