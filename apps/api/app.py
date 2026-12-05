@@ -15,6 +15,7 @@ from apps.api.config import Settings
 from apps.api.errors import APIError, error_response, storage_call
 from apps.api.middleware import RequestBoundsMiddleware
 from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationResponse,
+                             AttachOutfitRequest, OutfitAttachmentResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanListResponse, PlanResponse, ProposalResponse,
@@ -25,7 +26,8 @@ from life_planner.intent_handoff import persist_validated_move
 from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
-from life_planner.storage import PostgresPlanner, StaleWardrobeError
+from life_planner.storage import (PostgresPlanner, StaleProposalError,
+                                  StaleWardrobeError)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -34,7 +36,19 @@ ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTER
 def _item_response(item):
     return {"id": item.id, "title": item.title, "kind": item.kind,
             "start": utc(item.start), "end": utc(item.end), "linked_to": item.linked_to,
-            "fixed": item.fixed}
+            "fixed": item.fixed,
+            "outfit_snapshot": _outfit_snapshot_response(item.outfit_snapshot)}
+
+
+def _outfit_snapshot_response(snapshot):
+    if snapshot is None:
+        return None
+    return {"wardrobe_revision": snapshot.wardrobe_revision,
+            "occasion": snapshot.occasion, "outfit_id": snapshot.outfit_id,
+            "name": snapshot.name,
+            "items": [{"slot": piece.slot, "garment_id": piece.garment_id,
+                       "name": piece.name, "category": piece.category,
+                       "color": piece.color} for piece in snapshot.items]}
 
 
 def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
@@ -154,6 +168,38 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         revision = storage_call("apply", storage.apply, user_id, plan_id, proposal_id,
                                 idempotency_key=idempotency_key, confirmed=body.confirmed)
         return {"plan_id": plan_id, "proposal_id": proposal_id, "applied_revision": revision}
+
+    @app.put("/v1/plans/{plan_id}/items/{item_id}/outfit",
+             response_model=OutfitAttachmentResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Attach a validated snapshot from the authenticated owner's current wardrobe. "
+                         "Both plan and wardrobe revisions and explicit confirmation are required.")
+    def attach_outfit(plan_id: ResourceID, item_id: ResourceID,
+                      body: AttachOutfitRequest, request: Request,
+                      user_id: str = Depends(owner), idempotency_key: str = Depends(key)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Outfit attachment does not accept query parameters")
+        try:
+            result = storage_call(
+                "outfit_attach", storage.attach_outfit, user_id, plan_id, item_id,
+                body.outfit_id, body.occasion,
+                expected_plan_revision=body.expected_plan_revision,
+                expected_wardrobe_revision=body.expected_wardrobe_revision,
+                idempotency_key=idempotency_key, confirmed=body.confirmed)
+        except StaleProposalError:
+            raise APIError(409, "plan_conflict",
+                           "The plan changed. Reload before attaching an outfit") from None
+        except StaleWardrobeError:
+            raise APIError(409, "wardrobe_conflict",
+                           "The wardrobe changed. Reload before attaching an outfit") from None
+        except ValueError as error:
+            if str(error) == "Idempotency key is already bound to another operation":
+                raise APIError(409, "plan_conflict",
+                               "The request key was already used for another operation") from None
+            raise APIError(400, "invalid_request", "Invalid outfit attachment") from None
+        return {"plan_id": plan_id, "item_id": item_id,
+                "applied_revision": result.applied_revision,
+                "snapshot": _outfit_snapshot_response(result.snapshot)}
 
     @app.get("/v1/wardrobe", response_model=WardrobeResponse,
              description="Read only the authenticated owner's saved wardrobe.")

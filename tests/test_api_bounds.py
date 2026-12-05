@@ -17,7 +17,8 @@ from life_planner.demo import example_plan
 from life_planner.storage import PlanPage, PlanSnapshot, PlanSummary, PostgresPlanner
 
 from apps.api.middleware import RequestBoundsMiddleware
-from apps.api.models import ChatIntentRequest, ChatIntentResponse, parse_time
+from apps.api.models import (AttachOutfitRequest, ChatIntentRequest, ChatIntentResponse,
+                             parse_time)
 from pydantic import TypeAdapter
 
 
@@ -129,6 +130,82 @@ class PlanDiscoveryBoundsTests(SignedIdentityFixture, unittest.TestCase):
                 with self.subTest(owner=owner), self.assertRaises(ValueError):
                     planner.list_plans(owner)
             connect.assert_not_called()
+
+
+class OutfitAttachmentTransportTests(unittest.TestCase):
+    def test_attachment_request_is_strict_and_bounded(self):
+        valid = {"outfit_id": "work-look", "occasion": "work",
+                 "expected_plan_revision": 0, "expected_wardrobe_revision": 3,
+                 "confirmed": True}
+        parsed = AttachOutfitRequest.model_validate(valid)
+        self.assertEqual("work-look", parsed.outfit_id)
+        bad = (
+            {**valid, "confirmed": 1},
+            {**valid, "confirmed": False},
+            {**valid, "expected_plan_revision": True},
+            {**valid, "expected_wardrobe_revision": -1},
+            {**valid, "expected_plan_revision": 2**63 - 1},
+            {**valid, "outfit_id": "x" * 65},
+            {**valid, "occasion": "formal"},
+            {**valid, "user_id": "another-owner"},
+            {**valid, "snapshot": {"outfit_id": "untrusted"}},
+        )
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                AttachOutfitRequest.model_validate(value)
+
+
+class OutfitAttachmentRouteBoundsTests(SignedIdentityFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        from apps.api.app import create_app
+        self.owner = "verified-owner"
+        self.app = create_app(self.settings())
+        self.client = self.enterContext(TestClient(self.app, raise_server_exceptions=False))
+        self.headers = {"Authorization": "Bearer " + self.token()}
+        self.body = {"outfit_id": "work-look", "occasion": "work",
+                     "expected_plan_revision": 4, "expected_wardrobe_revision": 3,
+                     "confirmed": True}
+
+    def test_route_derives_owner_and_requires_confirmation_before_storage(self):
+        from apps.api.auth import derive_owner
+        self.owner = derive_owner(ISSUER, "alice")
+        with patch.object(self.app.state.planner, "attach_outfit", return_value=None) as attach:
+            for body in ({**self.body, "confirmed": False},
+                         {**self.body, "user_id": "bob"}):
+                response = self.client.put(
+                    "/v1/plans/week/items/event/outfit", headers=self.headers,
+                    json=body)
+                self.assertEqual(400, response.status_code, response.text)
+            attach.assert_not_called()
+
+    def test_route_passes_verified_identity_and_rejects_unexpected_query(self):
+        from apps.api.auth import derive_owner
+        from life_planner.outfit_snapshot import OutfitSnapshot, OutfitSnapshotPiece
+        from life_planner.storage import OutfitAttachmentResult
+        self.owner = derive_owner(ISSUER, "alice")
+        result = OutfitAttachmentResult(5, OutfitSnapshot(
+            3, "work", "work-look", "Work Look", (
+                OutfitSnapshotPiece("top", "shirt", "Shirt", "top", "blue"),
+                OutfitSnapshotPiece("bottom", "pants", "Pants", "bottom", "black"),
+                OutfitSnapshotPiece("shoes", "boots", "Boots", "shoes", "brown"),
+            )))
+        with patch.object(self.app.state.planner, "attach_outfit", return_value=result) as attach:
+            response = self.client.put(
+                "/v1/plans/week/items/event/outfit", headers={**self.headers,
+                    "Idempotency-Key": "attach-once"}, json=self.body)
+            self.assertEqual(200, response.status_code, response.text)
+            self.assertEqual("work-look", response.json()["snapshot"]["outfit_id"])
+            attach.assert_called_once_with(
+                self.owner, "week", "event", "work-look", "work",
+                expected_plan_revision=4, expected_wardrobe_revision=3,
+                idempotency_key="attach-once", confirmed=True)
+            bad_query = self.client.put(
+                "/v1/plans/week/items/event/outfit?user_id=bob", headers=self.headers,
+                json=self.body)
+            self.assertEqual(400, bad_query.status_code, bad_query.text)
+            self.assertEqual(1, attach.call_count)
+
 
 
 class TimestampBoundsTests(unittest.TestCase):
