@@ -183,6 +183,15 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
     choice.value = 'look-a'; choice.dispatchEvent(new Event('change', { bubbles: true }));
   })()`);
   await page.clickButton('Review outfit for this event');
+  await page.waitFor('document.querySelector("#owned-plans-status").getAttribute("role") === "alert"', 'occasion mismatch rejected');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")'), false,
+    'a work-only garment cannot be attached while the default casual occasion is selected');
+  await page.evaluate(`(() => {
+    const occasion = document.querySelector('#owned-plan-outfit-occasion-event-one');
+    const choice = document.querySelector('#owned-plan-outfit-choice-event-one');
+    occasion.value = 'work'; choice.value = 'look-a';
+  })()`);
+  await page.clickButton('Review outfit for this event');
   await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")', 'copied outfit preview');
   const outfitPreview = await page.evaluate(`(() => ({
     text: document.querySelector('#owned-plan-detail').textContent,
@@ -193,13 +202,16 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
   assert.match(outfitPreview.text, /Cream shirt/);
   assert.equal(outfitPreview.writes, 0, 'preview is read-only');
   assert.equal(outfitPreview.device, before, 'preview does not change the device calendar');
-  await page.clickButton('Cancel outfit preview', '#owned-plan-detail');
+  await page.clickButton('Cancel outfit preview', 'document.querySelector("#owned-plan-detail")');
   assert.equal(await page.evaluate('window.__outfitWrites.length'), 0, 'cancel writes nothing');
 
-  await page.evaluate(`(() => { document.querySelector('#owned-plan-outfit-choice-event-one').value = 'look-a'; })()`);
+  await page.evaluate(`(() => {
+    document.querySelector('#owned-plan-outfit-occasion-event-one').value = 'work';
+    document.querySelector('#owned-plan-outfit-choice-event-one').value = 'look-a';
+  })()`);
   await page.clickButton('Review outfit for this event');
   await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("Review account outfit attachment")', 'second outfit preview');
-  await page.clickButton('Confirm and attach outfit', '#owned-plan-detail');
+  await page.clickButton('Confirm and attach outfit', 'document.querySelector("#owned-plan-detail")');
   await page.waitFor('document.querySelector("#owned-plans-status").textContent.includes("Outfit attached to the account plan")', 'confirmed account outfit attachment and refresh');
   const attached = await page.evaluate(`(() => ({
     writes: window.__outfitWrites, keys: window.__outfitKeys,
