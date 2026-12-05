@@ -35,6 +35,13 @@ def wardrobe(revision=7):
     return SimpleNamespace(revision=revision, garments=garments, outfits=outfits)
 
 
+def preferences(revision=4, colors=(), styles=()):
+    return SimpleNamespace(
+        revision=revision,
+        wardrobe={"preferred_colors": list(colors), "preferred_styles": list(styles)},
+    )
+
+
 class OutfitRecommendationTests(unittest.TestCase):
     def test_candidates_are_deterministic_available_and_occasion_grounded(self):
         source = wardrobe()
@@ -52,6 +59,109 @@ class OutfitRecommendationTests(unittest.TestCase):
         result = build_outfit_candidates(wardrobe(), "casual")
         self.assertEqual(["casual"], [candidate.id for candidate in result.candidates])
 
+    def test_saved_colors_rank_exact_case_insensitive_matches_stably(self):
+        source = wardrobe()
+        before = deepcopy(source)
+        result = build_outfit_candidates(source, "casual", preferences(12, ["WHITE", "BLUE"]))
+
+        # Casual has both a blue top and blue jeans, but blue is only one
+        # distinct preference; its white shoes supply the second match.
+        self.assertEqual(["casual"], [candidate.id for candidate in result.candidates])
+        self.assertEqual(7, result.wardrobe_revision)
+        self.assertEqual(12, result.preference_revision)
+        self.assertIn("exact case-insensitive matches", result.provenance)
+        self.assertEqual(before, source, "ranking must preserve the supplied wardrobe snapshot")
+        self.assertEqual("Blue shirt", result.candidates[0].items[0].name)
+
+    def test_duplicate_saved_colors_and_duplicate_garment_colors_do_not_inflate_score(self):
+        source = wardrobe()
+        garments = tuple(
+            dict(garment, occasion="any") if garment["id"] in {"pants", "shoes"} else garment
+            for garment in source.garments
+        )
+        source = SimpleNamespace(revision=source.revision, garments=garments, outfits=source.outfits[:2])
+        result = build_outfit_candidates(source, "casual", preferences(9, ["blue", "BLUE"]))
+
+        # Both outfits contain blue. The casual outfit has two blue garments,
+        # but repeated preference or garment values cannot multiply one match.
+        self.assertEqual(["office", "casual"], [candidate.id for candidate in result.candidates])
+
+    def test_matching_is_exact_not_substring(self):
+        source = wardrobe()
+        garments = [dict(garment, occasion="any") if garment["id"] in {"pants", "shoes"} else garment
+                    for garment in source.garments]
+        garments.append({"id": "dark-shirt", "name": "Dark blue shirt", "category": "top",
+                         "color": "darkblue", "occasion": "any", "available": True})
+        outfits = (
+            {"id": "partial", "name": "Partial color", "items": {"top": "dark-shirt", "bottom": "pants", "shoes": "shoes"}},
+            {"id": "exact", "name": "Exact color", "items": {"top": "shirt", "bottom": "pants", "shoes": "shoes"}},
+        )
+        source = SimpleNamespace(revision=source.revision, garments=tuple(garments), outfits=outfits)
+
+        result = build_outfit_candidates(source, "casual", preferences(2, ["blue"]))
+
+        self.assertEqual(["exact", "partial"], [candidate.id for candidate in result.candidates])
+
+    def test_no_saved_preferences_and_empty_saved_colors_are_truthfully_unpersonalized(self):
+        source = wardrobe()
+        absent = build_outfit_candidates(source, "casual")
+        empty = build_outfit_candidates(source, "casual", preferences(15))
+
+        self.assertEqual(["casual"], [candidate.id for candidate in absent.candidates])
+        self.assertEqual(["casual"], [candidate.id for candidate in empty.candidates])
+        self.assertIsNone(absent.preference_revision)
+        self.assertEqual(15, empty.preference_revision)
+        self.assertIn("no saved preference snapshot", absent.provenance)
+        self.assertIn("preferred colors are empty", empty.provenance)
+
+    def test_styles_are_validated_but_do_not_affect_color_ranking(self):
+        source = wardrobe()
+        garments = tuple(
+            dict(garment, occasion="any") if garment["id"] in {"pants", "shoes"} else garment
+            for garment in source.garments
+        )
+        source = SimpleNamespace(revision=source.revision, garments=garments, outfits=source.outfits[:2])
+        no_style = build_outfit_candidates(source, "casual", preferences(3, [], []))
+        style_only = build_outfit_candidates(source, "casual", preferences(3, [], ["white"]))
+
+        self.assertEqual([candidate.id for candidate in no_style.candidates],
+                         [candidate.id for candidate in style_only.candidates])
+        self.assertEqual(no_style.provenance, style_only.provenance)
+
+    def test_preference_revision_is_required_and_bound_on_selection(self):
+        result = build_outfit_candidates(wardrobe(), "casual", preferences(21, ["blue"]))
+        for selection in (
+            {"wardrobe_revision": 7, "candidate_ids": ["casual"]},
+            {"wardrobe_revision": 7, "preference_revision": 22, "candidate_ids": ["casual"]},
+            {"wardrobe_revision": 7, "preference_revision": True, "candidate_ids": ["casual"]},
+        ):
+            with self.subTest(selection=selection), self.assertRaises(InvalidRecommendation):
+                validate_outfit_selection(result, selection)
+
+        selected = validate_outfit_selection(
+            result,
+            {"wardrobe_revision": 7, "preference_revision": 21, "candidate_ids": ["casual"]},
+        )
+        self.assertEqual(21, selected.preference_revision)
+        self.assertEqual(result.provenance, selected.provenance)
+        self.assertEqual((result.candidates[0],), selected.candidates)
+
+    def test_malformed_preference_snapshot_and_revision_fail_closed(self):
+        valid_wardrobe = {"preferred_colors": ["blue"], "preferred_styles": []}
+        malformed = (
+            SimpleNamespace(revision=True, wardrobe=valid_wardrobe),
+            SimpleNamespace(revision=-1, wardrobe=valid_wardrobe),
+            SimpleNamespace(revision=1.0, wardrobe=valid_wardrobe),
+            SimpleNamespace(revision=2, wardrobe={"preferred_colors": [" "], "preferred_styles": []}),
+            SimpleNamespace(revision=2, wardrobe={"preferred_colors": [None], "preferred_styles": []}),
+            SimpleNamespace(revision=2, wardrobe={"preferred_colors": "blue", "preferred_styles": []}),
+            SimpleNamespace(revision=2, wardrobe={"preferred_colors": [], "preferred_styles": ["\x00"]}),
+            SimpleNamespace(revision=2, wardrobe={"preferred_colors": [], "preferred_styles": [], "extra": []}),
+        )
+        for preference_snapshot in malformed:
+            with self.subTest(preference_snapshot=preference_snapshot), self.assertRaises(InvalidRecommendation):
+                build_outfit_candidates(wardrobe(), "casual", preference_snapshot)
+
     def test_empty_eligible_wardrobe_returns_question_without_provider_or_storage(self):
         source = wardrobe()
         empty = SimpleNamespace(revision=source.revision, garments=source.garments, outfits=())
@@ -61,6 +171,15 @@ class OutfitRecommendationTests(unittest.TestCase):
         self.assertEqual("clarification", result.type)
         self.assertIn("no complete available work outfit", result.question)
         self.assertEqual(before, empty)
+
+    def test_empty_eligible_wardrobe_keeps_existing_clarification_with_preferences(self):
+        source = wardrobe()
+        empty = SimpleNamespace(revision=source.revision, garments=source.garments, outfits=())
+        result = build_outfit_candidates(empty, "work", preferences(6, ["blue"]))
+
+        self.assertIsInstance(result, MissingOutfitContext)
+        self.assertEqual("clarification", result.type)
+        self.assertIn("no complete available work outfit", result.question)
 
     def test_candidate_count_is_bounded(self):
         source = wardrobe()
@@ -95,6 +214,11 @@ class OutfitRecommendationTests(unittest.TestCase):
                                                        "candidate_ids": ["office"]})
         self.assertEqual(7, selected.wardrobe_revision)
         self.assertEqual(result.candidates, selected.candidates)
+
+    def test_preference_ranking_still_filters_unavailable_and_wrong_occasion_items(self):
+        result = build_outfit_candidates(wardrobe(), "work", preferences(8, ["blue", "tan"]))
+
+        self.assertEqual(["office"], [candidate.id for candidate in result.candidates])
 
     def test_stale_or_unoffered_ids_fail_closed(self):
         result = build_outfit_candidates(wardrobe(), "work")

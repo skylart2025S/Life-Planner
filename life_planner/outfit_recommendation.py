@@ -46,6 +46,10 @@ class OutfitCandidateSet:
     wardrobe_revision: int
     occasion: str
     candidates: tuple[OutfitCandidate, ...]
+    # ``None`` keeps the original, unpersonalized contract for callers that do
+    # not supply an account-preference snapshot.
+    preference_revision: int | None = None
+    provenance: str = "Not personalized: no saved preference snapshot was supplied."
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,8 @@ class MissingOutfitContext:
 class OutfitRecommendation:
     wardrobe_revision: int
     candidates: tuple[OutfitCandidate, ...]
+    preference_revision: int | None = None
+    provenance: str = "Not personalized: no saved preference snapshot was supplied."
 
 
 def _text(value, maximum: int, label: str) -> str:
@@ -71,7 +77,46 @@ def _text(value, maximum: int, label: str) -> str:
     return value
 
 
-def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str):
+def _saved_color_preferences(snapshot) -> tuple[int, tuple[str, ...]]:
+    """Validate the saved wardrobe preference group and deduplicate colors.
+
+    Storage permits a case-only duplicate to be saved, so collapse it here
+    before scoring. Keep the original strings for provenance/debugging; matching
+    uses their casefolded values. Styles are validated as part of the persisted
+    group but never used because garments have no style metadata.
+    """
+    revision = getattr(snapshot, "revision", None)
+    wardrobe = getattr(snapshot, "wardrobe", None)
+    if type(revision) is not int or not 0 <= revision <= 2**63 - 1:
+        raise InvalidRecommendation("Invalid preference revision")
+    if not isinstance(wardrobe, Mapping) or set(wardrobe) != {
+            "preferred_colors", "preferred_styles"}:
+        raise InvalidRecommendation("Invalid saved wardrobe preferences")
+
+    validated = {}
+    for key in ("preferred_colors", "preferred_styles"):
+        values = wardrobe[key]
+        if not isinstance(values, list) or len(values) > 50:
+            raise InvalidRecommendation("Invalid saved wardrobe preferences")
+        seen = set()
+        unique = []
+        for value in values:
+            if (type(value) is not str or not 1 <= len(value) <= 100
+                    or not value.strip() or "\x00" in value):
+                raise InvalidRecommendation("Invalid saved wardrobe preferences")
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                raise InvalidRecommendation("Invalid saved wardrobe preferences") from None
+            folded = value.casefold()
+            if folded not in seen:
+                seen.add(folded)
+                unique.append(value)
+        validated[key] = tuple(unique)
+    return revision, validated["preferred_colors"]
+
+
+def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str, preferences=None):
     """Build complete, available outfit candidates; return a question if none exist.
 
     Input is expected to be read from storage using the authenticated owner. This
@@ -157,7 +202,31 @@ def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str):
 
     if len(candidates) > MAX_CANDIDATES:
         raise InvalidRecommendation("Too many outfit candidates")
-    candidate_set = OutfitCandidateSet(snapshot.revision, occasion, tuple(candidates))
+    preference_revision = None
+    provenance = "Not personalized: no saved preference snapshot was supplied."
+    if preferences is not None:
+        preference_revision, preferred_colors = _saved_color_preferences(preferences)
+        if preferred_colors:
+            wanted = {color.casefold() for color in preferred_colors}
+
+            def score(candidate):
+                # Count each distinct saved color once per outfit, regardless
+                # of how many garments in the outfit share that color.
+                garment_colors = {piece.color.casefold() for piece in candidate.items}
+                return len(wanted & garment_colors)
+
+            # Python's stable sort retains source-wardrobe order for equal
+            # color-match counts.
+            candidates.sort(key=score, reverse=True)
+            provenance = (
+                "Ranked by exact case-insensitive matches to saved preferred colors."
+            )
+        else:
+            provenance = "Not personalized: saved preferred colors are empty."
+
+    candidate_set = OutfitCandidateSet(
+        snapshot.revision, occasion, tuple(candidates), preference_revision, provenance
+    )
     if not candidates:
         return MissingOutfitContext(
             "clarification",
@@ -170,12 +239,20 @@ def validate_outfit_selection(candidate_set: OutfitCandidateSet, selection: Mapp
     """Accept only a small ranking of IDs present in the exact offered snapshot."""
     if not isinstance(candidate_set, OutfitCandidateSet):
         raise InvalidRecommendation("Invalid candidate set")
-    if (not isinstance(selection, Mapping)
-            or set(selection) != {"wardrobe_revision", "candidate_ids"}):
+    expected_fields = {"wardrobe_revision", "candidate_ids"}
+    if candidate_set.preference_revision is not None:
+        expected_fields.add("preference_revision")
+    if (not isinstance(selection, Mapping) or set(selection) != expected_fields):
         raise InvalidRecommendation("Invalid recommendation fields")
     revision = selection["wardrobe_revision"]
     if type(revision) is not int or revision != candidate_set.wardrobe_revision:
         raise InvalidRecommendation("Wardrobe revision changed; rebuild candidates")
+    preference_revision = candidate_set.preference_revision
+    if preference_revision is not None:
+        supplied_preference_revision = selection["preference_revision"]
+        if (type(supplied_preference_revision) is not int
+                or supplied_preference_revision != preference_revision):
+            raise InvalidRecommendation("Preferences changed; rebuild candidates")
     candidate_ids = selection["candidate_ids"]
     if (not isinstance(candidate_ids, list) or not 1 <= len(candidate_ids) <= MAX_RECOMMENDATIONS
             or any(type(identifier) is not str for identifier in candidate_ids)
@@ -184,4 +261,9 @@ def validate_outfit_selection(candidate_set: OutfitCandidateSet, selection: Mapp
     available = {candidate.id: candidate for candidate in candidate_set.candidates}
     if any(identifier not in available for identifier in candidate_ids):
         raise InvalidRecommendation("Recommendation references an unoffered outfit")
-    return OutfitRecommendation(revision, tuple(available[identifier] for identifier in candidate_ids))
+    return OutfitRecommendation(
+        revision,
+        tuple(available[identifier] for identifier in candidate_ids),
+        preference_revision,
+        candidate_set.provenance,
+    )
