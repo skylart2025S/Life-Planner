@@ -1,3 +1,13 @@
+# Independently reviewed implementation: revision-bound outfit snapshot contract (LP-107B3A)
+
+The pure `build_outfit_snapshot` boundary accepts an already owner-scoped wardrobe snapshot, checks the caller's expected wardrobe revision, validates the selected saved outfit through the existing outfit recommendation contract, and returns an immutable copied snapshot of the outfit and its garment details. This prepares a safe value for a later account plan-item write; it does not attach or persist anything. The caller must still obtain the wardrobe through authenticated owner-scoped storage and revalidate it when writing.
+
+Acceptance: the focused outfit recommendation and snapshot suites passed **17/17**; Python compilation passed. Eight new cases cover copied values and immutability, one-piece outfits, stale/invalid revisions, unknown or unavailable outfits, wrong occasion, and malformed wardrobe data. Independent read-only review of implementation commit `7728d3f974925fe11f2a1aedba264d893dea7006` found no actionable findings; the reviewer independently reran the 8 snapshot tests. No database, identity, provider, API, plan write, UI, credentials, live model call, paid request, or deployment is included. This completes only the B3A contract subtask, not LP-107B3 or LP-107C.
+
+The implementation branch is `agent/LP-107B3A-outfit-snapshot`; PR creation and CI evidence are pending. See [delivery report](reports/2026-12-05-LP-107B3A-outfit-snapshot.md) and [independent review](reports/2026-12-05-LP-107B3A-review.md).
+
+---
+
 # Implemented and independently reviewed slice: grounded outfit-candidate boundary (LP-107C0)
 
 Added an offline-only boundary for future outfit ranking. It derives bounded candidates from an already authorized account wardrobe snapshot, uses only complete saved outfits with current available garments matching the selected occasion, and resolves a selection only when it contains one to three unique IDs from the exact offered wardrobe revision. If no complete outfits qualify, it returns a missing-wardrobe clarification. Candidate display items are immutable copied snapshots. The helper has no database or provider calls, no plan writes, and does not implement ranking or claim live-AI behavior.
