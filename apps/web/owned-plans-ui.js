@@ -28,6 +28,7 @@
     const availability = document.getElementById('owned-plans-availability');
     const controls = document.getElementById('owned-plans-controls');
     const loadButton = document.getElementById('owned-plans-load');
+    const wardrobeButton = document.getElementById('owned-plans-load-wardrobe');
     const moreButton = document.getElementById('owned-plans-more');
     const status = document.getElementById('owned-plans-status');
     const list = document.getElementById('owned-plans-list');
@@ -53,6 +54,41 @@
       const row = el('li');
       row.append(el('strong', event.title));
       row.append(el('span', `${event.kind} · ${formatTime(event.start)}–${formatTime(event.end)}`));
+      if (event.outfit_snapshot) {
+        row.append(el('span', `Recorded outfit: ${event.outfit_snapshot.name} · ${event.outfit_snapshot.items.map(piece => piece.name).join(' · ')}`));
+      }
+      if (state.wardrobe && !state.wardrobeStale) {
+        const form = el('form', undefined, 'owned-plan-outfit-form');
+        const occasionLabel = el('label', 'Occasion');
+        const occasion = el('select');
+        occasion.id = `owned-plan-outfit-occasion-${event.id}`;
+        for (const value of ['casual', 'work', 'workout']) {
+          const option = el('option', value[0].toUpperCase() + value.slice(1)); option.value = value; occasion.append(option);
+        }
+        occasionLabel.htmlFor = occasion.id;
+        const outfitLabel = el('label', 'Choose from the loaded account wardrobe');
+        const outfit = el('select'); outfit.id = `owned-plan-outfit-choice-${event.id}`;
+        const placeholder = el('option', state.wardrobe.outfits.length ? 'Choose an outfit' : 'No saved account outfits');
+        placeholder.value = ''; outfit.append(placeholder);
+        for (const candidate of state.wardrobe.outfits) {
+          const garments = new Map(state.wardrobe.garments.map(garment => [garment.id, garment]));
+          const names = Object.values(candidate.items).map(id => garments.get(id)?.name).filter(Boolean);
+          const option = el('option', `${candidate.name} · ${names.join(' / ')}`); option.value = candidate.id; outfit.append(option);
+        }
+        outfitLabel.htmlFor = outfit.id;
+        const submit = el('button', state.outfitPreview?.itemId === event.id ? 'Preview ready' : 'Review outfit for this event', 'secondary-button');
+        submit.type = 'submit';
+        const locked = state.outfitPreview || state.attachingOutfit || state.outfitLoading || state.selecting || state.applying || state.previewProposal || state.previewing || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
+        occasion.disabled = outfit.disabled = submit.disabled = !!locked || !state.wardrobe.outfits.length;
+        form.append(occasionLabel, occasion, outfitLabel, outfit, submit);
+        form.addEventListener('submit', submitEvent => {
+          submitEvent.preventDefault();
+          controller?.previewOutfit(event.id, outfit.value, occasion.value).catch(() => {});
+        });
+        row.append(form);
+      } else if (state.selectedPlan) {
+        row.append(el('p', 'Load the account wardrobe to select an outfit for this event.', 'calendar-caption'));
+      }
       if (event.fixed) row.append(el('span', 'Fixed time cannot be moved.'));
       else if (event.linked_to !== null) row.append(el('span', 'This plan is linked to another item and cannot be moved by itself.'));
       else {
@@ -128,6 +164,35 @@
       return section;
     }
 
+    function renderOutfitPreview(state) {
+      const preview = state.outfitPreview;
+      if (!preview) return null;
+      const section = el('section', undefined, 'owned-plan-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-outfit-preview-title');
+      const event = state.selectedPlan?.items.find(candidate => candidate.id === preview.itemId);
+      section.append(el('h4', 'Review account outfit attachment'));
+      section.lastChild.id = 'owned-plan-outfit-preview-title';
+      section.append(el('p', 'Nothing changes until you confirm. This preview copies only the selected outfit and garments from the loaded account wardrobe.', 'calendar-caption'));
+      section.append(el('p', `Plan revision ${preview.planRevision} · wardrobe revision ${preview.wardrobeRevision}`, 'calendar-caption'));
+      section.append(el('strong', event?.title || 'Selected event'));
+      section.append(el('p', preview.snapshot.name, 'calendar-caption'));
+      const pieces = el('ul');
+      for (const piece of preview.snapshot.items) pieces.append(el('li', `${piece.slot}: ${piece.name} · ${piece.color}`));
+      section.append(pieces);
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.outfitOutcomeUncertain ? 'Retry confirmation safely' : 'Confirm and attach outfit', 'primary-button');
+      confirm.type = 'button'; confirm.disabled = state.attachingOutfit || state.selecting;
+      confirm.addEventListener('click', () => controller?.confirmOutfit({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel outfit preview', 'cancel-button'); cancel.type = 'button';
+      cancel.disabled = state.attachingOutfit || state.outfitOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        if (controller?.cancelOutfitPreview()) status.textContent = 'Outfit preview canceled. The account plan was not changed.';
+      });
+      actions.append(confirm, cancel); section.append(actions);
+      if (state.outfitOutcomeUncertain) section.append(el('p', 'The save result is uncertain. Retry the same confirmation to safely check the original request.', 'calendar-caption'));
+      return section;
+    }
+
     function render(state) {
       list.replaceChildren();
       detail.replaceChildren();
@@ -140,15 +205,22 @@
         error: state.notice || state.error?.message || 'Saved account plans could not be loaded. Try again.',
         unauthenticated: state.error?.message || 'Sign in again to view account plans.',
         selection: state.applying ? 'Saving this confirmed account-plan move…'
-          : state.selecting ? 'Opening or refreshing the selected account plan…'
-            : state.previewing ? 'Requesting a move preview from the account service…'
-              : state.applyOutcomeUncertain ? 'The apply result is uncertain; retry the same confirmation.'
+          : state.attachingOutfit ? 'Saving the confirmed outfit to the account plan…'
+            : state.outfitLoading ? 'Loading or refreshing the account wardrobe…'
+              : state.selecting ? 'Opening or refreshing the selected account plan…'
+              : state.previewing ? 'Requesting a move preview from the account service…'
+                : state.applyOutcomeUncertain ? 'The apply result is uncertain; retry the same confirmation.'
+                  : state.outfitOutcomeUncertain ? 'The outfit attachment result is uncertain; retry the same confirmation.'
                 : state.error?.message || state.notice || 'Choose a plan to see its events.'
       };
       status.textContent = messages[state.status] || 'Account plans are read-only here.';
       if (state.status === 'error' || state.status === 'unauthenticated' || state.error) status.setAttribute('role', 'alert');
       else status.setAttribute('role', 'status');
       loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
+      wardrobeButton.disabled = state.outfitLoading || state.attachingOutfit || state.previewing || state.applying || !!state.previewProposal || !!state.outfitPreview || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
+      wardrobeButton.textContent = state.wardrobe
+        ? `Refresh account wardrobe${state.wardrobeStale ? ' (out of date)' : ` · revision ${state.wardrobe.revision}`}`
+        : state.outfitLoading ? 'Loading account wardrobe…' : 'Load account wardrobe';
       moreButton.hidden = !state.nextAfter;
       moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
       if (state.loadingMore) moreButton.textContent = 'Loading…';
@@ -181,6 +253,8 @@
         if (state.previewing) detail.append(el('p', 'Preparing a server-validated preview. The account plan has not changed.', 'calendar-caption'));
         const preview = renderMovePreview(state);
         if (preview) detail.append(preview);
+        const outfitPreview = renderOutfitPreview(state);
+        if (outfitPreview) detail.append(outfitPreview);
       }
     }
 
@@ -228,6 +302,7 @@
     }
 
     loadButton.addEventListener('click', () => controller?.refresh().catch(() => {}));
+    wardrobeButton.addEventListener('click', () => controller?.loadWardrobe().catch(() => {}));
     moreButton.addEventListener('click', () => controller?.loadMore().catch(() => {}));
     dateInput.addEventListener('change', () => {
       const selectedPlanId = controller?.getState().selectedPlan?.plan_id;

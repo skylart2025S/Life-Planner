@@ -34,6 +34,22 @@ function proposalFor(plan, newStart, proposalId = 'proposal-1') {
   };
 }
 
+function wardrobe(revision = 4) {
+  return { version: 1, revision, garments: [
+    { id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'any', available: true },
+    { id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy', occasion: 'work', available: true },
+    { id: 'shoe-1', name: 'Shoes', category: 'shoes', color: 'Brown', occasion: 'any', available: true },
+  ], outfits: [{ id: 'look-1', name: 'Work look', items: { top: 'shirt-1', bottom: 'trouser-1', shoes: 'shoe-1' } }] };
+}
+
+function outfitSnapshot(revision = 4) {
+  return { wardrobe_revision: revision, occasion: 'work', outfit_id: 'look-1', name: 'Work look', items: [
+    { slot: 'top', garment_id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream' },
+    { slot: 'bottom', garment_id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy' },
+    { slot: 'shoes', garment_id: 'shoe-1', name: 'Shoes', category: 'shoes', color: 'Brown' },
+  ] };
+}
+
 async function selectedPlanController(apiClient, options = {}) {
   const controller = createController({ apiClient, getRange: () => range, ...options });
   await controller.refresh();
@@ -420,4 +436,112 @@ test('stale preview/apply conflicts refresh the selected plan and session loss c
   assert.equal(unauthorized.getState().previewProposal, null);
   assert.equal(JSON.stringify(unauthorized.getState()).includes('secret'), false);
   unauthorized.destroy();
+});
+
+test('account outfit preview copies only an explicitly loaded owner wardrobe; cancel and unconfirmed actions write nothing', async () => {
+  const calls = [];
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', 9)], next_after: null }; },
+    async readPlan(id) { return { plan_id: id, revision: 9, items: [item] }; },
+    async getWardrobe() { calls.push('wardrobe-read'); return wardrobe(4); },
+    async attachOutfit(...args) { calls.push(['attach', ...args]); return { plan_id: 'plan-a', item_id: 'evt-1', applied_revision: 10, snapshot: outfitSnapshot() }; },
+  }, { createIdempotencyKey: () => 'outfit-key' });
+  assert.equal(await controller.previewOutfit('evt-1', 'look-1', 'work'), false, 'wardrobe must be loaded explicitly first');
+  assert.equal(await controller.loadWardrobe(), true);
+  assert.equal(await controller.previewOutfit('evt-1', 'other-account-look', 'work'), false, 'unknown IDs from outside the returned wardrobe are rejected');
+  assert.equal(await controller.previewOutfit('evt-1', 'look-1', 'work'), true);
+  const preview = controller.getState().outfitPreview;
+  assert.equal(preview.planRevision, 9);
+  assert.equal(preview.wardrobeRevision, 4);
+  assert.equal(preview.snapshot.items[0].name, 'Linen shirt');
+  assert.equal(Object.isFrozen(preview.snapshot.items), true);
+  assert.equal(await controller.confirmOutfit({ confirmed: false }), false);
+  assert.equal(calls.some(call => Array.isArray(call) && call[0] === 'attach'), false);
+  assert.equal(controller.cancelOutfitPreview(), true);
+  assert.equal(calls.some(call => Array.isArray(call) && call[0] === 'attach'), false, 'cancel never writes');
+  assert.equal(controller.getState().selectedPlan.revision, 9);
+  controller.destroy();
+});
+
+test('account outfit confirmation uses both reviewed revisions and reuses the key after uncertain outcome', async () => {
+  let planRevision = 9, wardrobeRevision = 4, attempt = 0, keyCount = 0;
+  const keys = [], writes = [], reads = [];
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', planRevision)], next_after: null }; },
+    async readPlan(id) { reads.push('plan'); return { plan_id: id, revision: planRevision, items: [{ ...item, outfit_snapshot: planRevision > 9 ? outfitSnapshot() : null }] }; },
+    async getWardrobe() { reads.push('wardrobe'); return wardrobe(wardrobeRevision); },
+    async attachOutfit(id, itemId, selection, options) {
+      writes.push({ id, itemId, selection, options: { ...options, signal: undefined } });
+      keys.push(options.idempotencyKey); attempt++;
+      if (attempt === 1) throw Object.assign(new Error('response lost'), { kind: 'network' });
+      planRevision++;
+      return { plan_id: id, item_id: itemId, applied_revision: planRevision, snapshot: outfitSnapshot(wardrobeRevision) };
+    },
+  }, { createIdempotencyKey: () => `outfit-key-${++keyCount}` });
+  assert.equal(await controller.loadWardrobe(), true);
+  assert.equal(await controller.previewOutfit('evt-1', 'look-1', 'work'), true);
+  assert.equal(await controller.confirmOutfit({ confirmed: true }), false);
+  assert.equal(controller.getState().outfitOutcomeUncertain, true);
+  assert.equal(await controller.confirmOutfit({ confirmed: true }), true);
+  assert.deepEqual(keys, ['outfit-key-1', 'outfit-key-1']);
+  assert.equal(keyCount, 1);
+  assert.equal(writes[0].options.expectedPlanRevision, 9);
+  assert.equal(writes[0].options.expectedWardrobeRevision, 4);
+  assert.equal(writes[0].options.confirmed, true);
+  assert.equal(reads.filter(read => read === 'plan').length, 2, 'post-save account plan refresh happens');
+  assert.equal(reads.filter(read => read === 'wardrobe').length, 2, 'post-save owner wardrobe refresh happens');
+  assert.equal(controller.getState().selectedPlan.revision, 10);
+  assert.equal(controller.getState().selectedPlan.items[0].outfit_snapshot.name, 'Work look');
+  controller.destroy();
+});
+
+test('account outfit conflict refreshes both resources and requires a fresh review; auth loss clears account data', async () => {
+  let conflict = true, planRevision = 9, wardrobeRevision = 4;
+  const calls = [];
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', planRevision)], next_after: null }; },
+    async readPlan(id) { calls.push('plan-read'); return { plan_id: id, revision: planRevision, items: [item] }; },
+    async getWardrobe() { calls.push('wardrobe-read'); return wardrobe(wardrobeRevision); },
+    async attachOutfit() {
+      if (conflict) { conflict = false; planRevision = 10; wardrobeRevision = 5; throw Object.assign(new Error('stale'), { status: 409, kind: 'http' }); }
+      throw Object.assign(new Error('expired session response'), { kind: 'http', status: 401, code: 'invalid_token' });
+    },
+  }, { createIdempotencyKey: () => 'key' });
+  await controller.loadWardrobe();
+  await controller.previewOutfit('evt-1', 'look-1', 'work');
+  assert.equal(await controller.confirmOutfit({ confirmed: true }), false);
+  assert.equal(controller.getState().outfitPreview, null);
+  assert.equal(controller.getState().selectedPlan.revision, 10);
+  assert.equal(controller.getState().wardrobe.revision, 5);
+  assert.equal(calls.filter(call => call === 'plan-read').length, 2);
+  assert.equal(calls.filter(call => call === 'wardrobe-read').length, 2);
+  assert.equal(controller.getState().error.kind, 'conflict');
+  await controller.previewOutfit('evt-1', 'look-1', 'work');
+  assert.equal(await controller.confirmOutfit({ confirmed: true }), false);
+  assert.equal(controller.getState().status, 'unauthenticated');
+  assert.deepEqual(controller.getState().plans, []);
+  assert.equal(controller.getState().selectedPlan, null);
+  assert.equal(controller.getState().wardrobe, null);
+  assert.equal(controller.getState().outfitPreview, null);
+  controller.destroy();
+});
+
+test('controller rejects incomplete or category-mismatched historical outfit snapshots', async () => {
+  const valid = outfitSnapshot();
+  const malformed = [
+    { ...valid, items: [valid.items[2]] },
+    { ...valid, items: [valid.items[0], valid.items[2]] },
+    { ...valid, items: [valid.items[0], valid.items[1], { ...valid.items[2], category: 'layer' }] },
+  ];
+  for (const outfit_snapshot of malformed) {
+    const controller = createController({ apiClient: {
+      async listPlans() { return { plans: [summary('plan-a')], next_after: null }; },
+      async readPlan(id) { return { plan_id: id, revision: 2, items: [{ ...item, outfit_snapshot }] }; },
+    }, getRange: () => range });
+    await controller.refresh();
+    assert.equal(await controller.selectPlan('plan-a'), false);
+    assert.equal(controller.getState().selectedPlan, null);
+    assert.equal(controller.getState().error.kind, 'response');
+    controller.destroy();
+  }
 });

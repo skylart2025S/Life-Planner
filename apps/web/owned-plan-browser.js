@@ -17,6 +17,7 @@ const SAFE_ERRORS = Object.freeze({
   consent: 'Confirm the preview before applying this move.',
   savedReload: 'The move was saved to your account, but the selected plan could not be reloaded. Reopen the plan to check its latest state; the move will not be applied again.',
   savedReloadAuth: 'The move was saved to your account, but your sign-in ended before the plan could be reloaded. Sign in again to verify the latest state; the move will not be applied again.',
+  outfitSavedReload: 'The outfit was attached to your account plan, but the latest plan could not be reloaded. Reopen it to verify; the outfit will not be attached again.',
 });
 
 function isRecord(value) {
@@ -52,7 +53,7 @@ function validatedRange(range) {
 }
 
 function safeError(error) {
-  if (error && error.kind === 'auth') return Object.freeze({ kind: 'auth', message: SAFE_ERRORS.auth });
+  if (error && (error.kind === 'auth' || error.status === 401 || error.code === 'invalid_token')) return Object.freeze({ kind: 'auth', message: SAFE_ERRORS.auth });
   if (error && (error.kind === 'conflict' || error.status === 409 || error.status === 404)) {
     return Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict });
   }
@@ -104,9 +105,87 @@ function normalizePlan(plan, expectedId) {
       end: item.end,
       linked_to: item.linked_to,
       fixed: item.fixed,
+      outfit_snapshot: item.outfit_snapshot == null ? null : normalizeOutfitSnapshot(item.outfit_snapshot),
     });
   });
   return Object.freeze({ plan_id: plan.plan_id, revision: plan.revision, items: Object.freeze(items) });
+}
+
+const WARDROBE_CATEGORIES = Object.freeze({ top: 'top', bottom: 'bottom', onePiece: 'one-piece', shoes: 'shoes', layer: 'layer' });
+function normalizeOutfitSnapshot(snapshot) {
+  if (!isRecord(snapshot) || !Number.isSafeInteger(snapshot.wardrobe_revision) || snapshot.wardrobe_revision < 0 ||
+      !['casual', 'work', 'workout'].includes(snapshot.occasion) || !validWardrobeId(snapshot.outfit_id) ||
+      typeof snapshot.name !== 'string' || !snapshot.name.trim() || snapshot.name !== snapshot.name.trim() || snapshot.name.length > 80 ||
+      !Array.isArray(snapshot.items) || snapshot.items.length < 1 || snapshot.items.length > 5) {
+    throw Object.assign(new Error('Invalid recorded outfit.'), { kind: 'response' });
+  }
+  const slots = new Set(), ids = new Set();
+  const items = snapshot.items.map(piece => {
+    if (!isRecord(piece) || !Object.hasOwn(WARDROBE_CATEGORIES, piece.slot) || slots.has(piece.slot) ||
+        !validWardrobeId(piece.garment_id) || ids.has(piece.garment_id) ||
+        piece.category !== WARDROBE_CATEGORIES[piece.slot] || typeof piece.name !== 'string' || !piece.name.trim() ||
+        piece.name !== piece.name.trim() || piece.name.length > 80 || typeof piece.color !== 'string' ||
+        !piece.color.trim() || piece.color !== piece.color.trim() || piece.color.length > 40) {
+      throw Object.assign(new Error('Invalid recorded outfit.'), { kind: 'response' });
+    }
+    slots.add(piece.slot); ids.add(piece.garment_id);
+    return Object.freeze({ slot: piece.slot, garment_id: piece.garment_id, name: piece.name, category: piece.category, color: piece.color });
+  });
+  const complete = slots.has('shoes') && (slots.has('onePiece')
+    ? !slots.has('top') && !slots.has('bottom')
+    : slots.has('top') && slots.has('bottom'));
+  if (!complete) throw Object.assign(new Error('Invalid recorded outfit.'), { kind: 'response' });
+  return Object.freeze({ wardrobe_revision: snapshot.wardrobe_revision, occasion: snapshot.occasion,
+    outfit_id: snapshot.outfit_id, name: snapshot.name, items: Object.freeze(items) });
+}
+function validWardrobeId(value) { return typeof value === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(value); }
+function normalizeWardrobe(wardrobe) {
+  if (!isRecord(wardrobe) || wardrobe.version !== 1 || !Number.isSafeInteger(wardrobe.revision) || wardrobe.revision < 0 ||
+      !Array.isArray(wardrobe.garments) || wardrobe.garments.length > 200 || !Array.isArray(wardrobe.outfits) || wardrobe.outfits.length > 100) {
+    throw Object.assign(new Error('Invalid account wardrobe.'), { kind: 'response' });
+  }
+  const garments = new Map();
+  for (const item of wardrobe.garments) {
+    if (!isRecord(item) || !validWardrobeId(item.id) || typeof item.name !== 'string' || !item.name.trim() ||
+        item.name !== item.name.trim() || item.name.length > 80 || typeof item.color !== 'string' || !item.color.trim() ||
+        item.color !== item.color.trim() || item.color.length > 40 || !Object.values(WARDROBE_CATEGORIES).includes(item.category) ||
+        !['casual', 'work', 'workout', 'any'].includes(item.occasion) || typeof item.available !== 'boolean' || garments.has(item.id)) {
+      throw Object.assign(new Error('Invalid account wardrobe.'), { kind: 'response' });
+    }
+    garments.set(item.id, Object.freeze({ id: item.id, name: item.name, category: item.category, color: item.color, occasion: item.occasion, available: item.available }));
+  }
+  const outfits = new Map();
+  for (const outfit of wardrobe.outfits) {
+    if (!isRecord(outfit) || !validWardrobeId(outfit.id) || typeof outfit.name !== 'string' || !outfit.name.trim() ||
+        outfit.name !== outfit.name.trim() || outfit.name.length > 80 || !isRecord(outfit.items) || outfits.has(outfit.id)) {
+      throw Object.assign(new Error('Invalid account wardrobe.'), { kind: 'response' });
+    }
+    const keys = Object.keys(outfit.items);
+    if (keys.some(slot => !Object.hasOwn(WARDROBE_CATEGORIES, slot)) ||
+        (outfit.items.onePiece ? ('top' in outfit.items || 'bottom' in outfit.items) : (!outfit.items.top || !outfit.items.bottom)) || !outfit.items.shoes ||
+        new Set(Object.values(outfit.items)).size !== keys.length) throw Object.assign(new Error('Invalid account wardrobe.'), { kind: 'response' });
+    for (const [slot, id] of Object.entries(outfit.items)) {
+      const garment = garments.get(id);
+      if (!validWardrobeId(id) || !garment || !garment.available || garment.category !== WARDROBE_CATEGORIES[slot]) {
+        throw Object.assign(new Error('Invalid account wardrobe.'), { kind: 'response' });
+      }
+    }
+    outfits.set(outfit.id, Object.freeze({ id: outfit.id, name: outfit.name, items: Object.freeze({ ...outfit.items }) }));
+  }
+  return Object.freeze({ version: 1, revision: wardrobe.revision, garments: Object.freeze([...garments.values()]),
+    outfits: Object.freeze([...outfits.values()]) });
+}
+function snapshotFromWardrobe(wardrobe, outfitId, occasion) {
+  const outfit = wardrobe.outfits.find(candidate => candidate.id === outfitId);
+  if (!outfit || !['casual', 'work', 'workout'].includes(occasion)) return null;
+  const garments = new Map(wardrobe.garments.map(item => [item.id, item]));
+  const pieces = Object.entries(outfit.items).map(([slot, id]) => {
+    const garment = garments.get(id);
+    if (!garment || !garment.available || (garment.occasion !== 'any' && garment.occasion !== occasion)) return null;
+    return { slot, garment_id: id, name: garment.name, category: garment.category, color: garment.color };
+  });
+  if (pieces.some(piece => piece === null)) return null;
+  return normalizeOutfitSnapshot({ wardrobe_revision: wardrobe.revision, occasion, outfit_id: outfit.id, name: outfit.name, items: pieces });
 }
 
 function normalizeProposal(proposal, plan, itemId, newStart) {
@@ -182,11 +261,15 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   let activeController = null;
   let pendingApplyKey = null;
   let applyOutcomeUncertain = false;
+  let pendingOutfitKey = null;
+  let outfitOutcomeUncertain = false;
   let state = Object.freeze({
     status: apiClient ? 'idle' : 'unconfigured',
     plans: Object.freeze([]),
     nextAfter: null,
     selectedPlan: null,
+    wardrobe: null,
+    wardrobeStale: false,
     error: null,
     loadingMore: false,
     selecting: false,
@@ -196,6 +279,10 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     applying: false,
     applyOutcomeUncertain: false,
     notice: null,
+    outfitPreview: null,
+    outfitLoading: false,
+    attachingOutfit: false,
+    outfitOutcomeUncertain: false,
   });
 
   function publish(next) {
@@ -232,8 +319,12 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     if (normalized.kind === 'auth') {
       pendingApplyKey = null;
       applyOutcomeUncertain = false;
+      pendingOutfitKey = null;
+      outfitOutcomeUncertain = false;
       publish({
         status: 'unauthenticated', plans: [], nextAfter: null, selectedPlan: null,
+        wardrobe: null, wardrobeStale: false, outfitPreview: null, outfitLoading: false,
+        attachingOutfit: false, outfitOutcomeUncertain: false,
         moveDraft: null, previewProposal: null, previewing: false, applying: false,
         applyOutcomeUncertain: false, error: normalized, loadingMore: false, selecting: false,
       });
@@ -270,10 +361,12 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function refresh() {
-    if (!apiClient || destroyed || state.applying || state.previewing || state.previewProposal || applyOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     const operation = startOperation();
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingOutfitKey = null;
+    outfitOutcomeUncertain = false;
     publish({ ...state, status: 'loading', plans: [], nextAfter: null, selectedPlan: null, error: null, loadingMore: false, selecting: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false, applyOutcomeUncertain: false });
     try {
@@ -287,7 +380,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function loadMore() {
-    if (!apiClient || destroyed || state.applying || state.previewing || state.previewProposal || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
     const after = state.nextAfter;
     const priorPlans = state.plans;
     const selectedPlan = state.selectedPlan;
@@ -307,7 +400,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function selectPlan(planId, suppliedRange) {
-    if (!apiClient || destroyed || state.applying || state.previewing || state.previewProposal || applyOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (!validId(planId) || !state.plans.some(plan => plan.plan_id === planId)) return false;
     let range;
     try {
@@ -320,6 +413,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     const operation = startOperation();
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingOutfitKey = null;
+    outfitOutcomeUncertain = false;
     publish({ ...state, status: 'selection', selectedPlan: null, error: null, selecting: true, loadingMore: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false, applyOutcomeUncertain: false });
     try {
@@ -332,9 +427,143 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     } finally { finish(operation); }
   }
 
+  async function loadWardrobe() {
+    if (!apiClient || typeof apiClient.getWardrobe !== 'function' || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitLoading || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    const operation = startOperation();
+    pendingOutfitKey = null;
+    outfitOutcomeUncertain = false;
+    publish({ ...state, error: null, wardrobeStale: true, outfitLoading: true, outfitPreview: null });
+    try {
+      const wardrobe = normalizeWardrobe(await apiClient.getWardrobe({ signal: operation.signal }));
+      if (!current(operation)) return false;
+      publish({ ...state, wardrobe, wardrobeStale: false, outfitLoading: false, error: null,
+        notice: `Loaded account wardrobe revision ${wardrobe.revision}.` });
+      return true;
+    } catch (error) {
+      if (!current(operation)) return false;
+      if (safeError(error).kind === 'auth') return publishFailure(operation, error, { plans: [], nextAfter: null, wardrobe: null });
+      const normalized = safeError(error);
+      publish({ ...state, wardrobeStale: true, outfitLoading: false, error: normalized });
+      return false;
+    } finally { finish(operation); }
+  }
+
+  async function previewOutfit(itemId, outfitId, occasion) {
+    const plan = state.selectedPlan, wardrobe = state.wardrobe;
+    if (!apiClient || typeof apiClient.attachOutfit !== 'function' || destroyed || !plan || !wardrobe || state.wardrobeStale ||
+        state.selecting || state.previewing || state.applying || state.attachingOutfit || state.outfitLoading || state.outfitPreview || outfitOutcomeUncertain) return false;
+    const item = plan.items.find(candidate => candidate.id === itemId);
+    if (!item || !validId(itemId)) {
+      publish({ ...state, error: Object.freeze({ kind: 'request', message: 'Choose an event in the selected account plan.' }) });
+      return false;
+    }
+    const snapshot = snapshotFromWardrobe(wardrobe, outfitId, occasion);
+    if (!snapshot) {
+      publish({ ...state, error: Object.freeze({ kind: 'request', message: 'Choose an available outfit from the loaded account wardrobe for this occasion.' }) });
+      return false;
+    }
+    try { pendingOutfitKey = makeConfirmationKey(newKey); }
+    catch (error) {
+      publish({ ...state, error: safeError(error) });
+      return false;
+    }
+    outfitOutcomeUncertain = false;
+    publish({ ...state, error: null, outfitPreview: Object.freeze({ itemId, planRevision: plan.revision,
+      wardrobeRevision: wardrobe.revision, snapshot }), notice: null });
+    return true;
+  }
+
+  function cancelOutfitPreview() {
+    if (destroyed || state.attachingOutfit || outfitOutcomeUncertain || !state.outfitPreview) return false;
+    pendingOutfitKey = null;
+    publish({ ...state, outfitPreview: null, error: null, notice: 'Outfit preview canceled. The account plan was not changed.' });
+    return true;
+  }
+
+  async function confirmOutfit({ confirmed } = {}) {
+    if (confirmed !== true) {
+      publish({ ...state, error: Object.freeze({ kind: 'consent', message: 'Confirm the outfit preview before saving it to the account plan.' }) });
+      return false;
+    }
+    const preview = state.outfitPreview, plan = state.selectedPlan, wardrobe = state.wardrobe;
+    if (!apiClient || typeof apiClient.attachOutfit !== 'function' || destroyed || !preview || !plan || !wardrobe || !pendingOutfitKey ||
+        state.attachingOutfit || state.outfitLoading || state.wardrobeStale || preview.planRevision !== plan.revision || preview.wardrobeRevision !== wardrobe.revision) return false;
+    const operation = startOperation();
+    const key = pendingOutfitKey;
+    publish({ ...state, error: null, attachingOutfit: true, outfitOutcomeUncertain: false });
+    try {
+      const result = await apiClient.attachOutfit(plan.plan_id, preview.itemId,
+        { outfit_id: preview.snapshot.outfit_id, occasion: preview.snapshot.occasion }, {
+          confirmed: true, expectedPlanRevision: preview.planRevision,
+          expectedWardrobeRevision: preview.wardrobeRevision, idempotencyKey: key, signal: operation.signal,
+        });
+      if (!current(operation)) return false;
+      if (!isRecord(result) || result.plan_id !== plan.plan_id || result.item_id !== preview.itemId ||
+          !Number.isSafeInteger(result.applied_revision) || result.applied_revision <= preview.planRevision ||
+          JSON.stringify(normalizeOutfitSnapshot(result.snapshot)) !== JSON.stringify(preview.snapshot)) {
+        throw Object.assign(new Error('Invalid outfit attachment result.'), { kind: 'response' });
+      }
+      pendingOutfitKey = null;
+      outfitOutcomeUncertain = false;
+      publish({ ...state, selectedPlan: null, outfitPreview: null, attachingOutfit: false,
+        outfitOutcomeUncertain: false, selecting: true, outfitLoading: true, status: 'selection' });
+      // Re-read both account-owned resources after the confirmed write.
+      try {
+        const range = validatedRange(getRange && getRange());
+        const [freshPlan, freshWardrobe] = await Promise.all([
+          apiClient.readPlan(plan.plan_id, { from: range.from, to: range.to, signal: operation.signal }),
+          apiClient.getWardrobe({ signal: operation.signal }),
+        ]);
+        if (!current(operation)) return true;
+        publish({ ...state, status: 'selection', selectedPlan: normalizePlan(freshPlan, plan.plan_id),
+          wardrobe: normalizeWardrobe(freshWardrobe), wardrobeStale: false, selecting: false, outfitLoading: false,
+          notice: 'Outfit attached to the account plan. The latest plan and wardrobe were reloaded.', error: null });
+      } catch (readError) {
+        if (!current(operation)) return true;
+        const normalized = safeError(readError);
+        if (normalized.kind === 'auth') publishFailure(operation, readError, { plans: [], nextAfter: null });
+        else publish({ ...state, status: 'error', selectedPlan: null, wardrobeStale: true,
+          selecting: false, outfitLoading: false, error: Object.freeze({ kind: 'response', message: SAFE_ERRORS.outfitSavedReload }),
+          notice: SAFE_ERRORS.outfitSavedReload });
+      }
+      return true;
+    } catch (error) {
+      if (!current(operation)) return false;
+      const normalized = safeError(error);
+      if (normalized.kind === 'conflict') {
+        pendingOutfitKey = null;
+        outfitOutcomeUncertain = false;
+        publish({ ...state, selectedPlan: null, outfitPreview: null, attachingOutfit: false,
+          selecting: true, outfitLoading: true, wardrobeStale: true,
+          error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        // A conflict is a changed-before-confirmation outcome: reload current data,
+        // but discard the reviewed snapshot/key and require another preview.
+        try {
+          const range = validatedRange(getRange && getRange());
+          const [freshPlan, freshWardrobe] = await Promise.all([
+            apiClient.readPlan(plan.plan_id, { from: range.from, to: range.to, signal: operation.signal }),
+            apiClient.getWardrobe({ signal: operation.signal }),
+          ]);
+          if (current(operation)) publish({ ...state, status: 'selection', selectedPlan: normalizePlan(freshPlan, plan.plan_id),
+            wardrobe: normalizeWardrobe(freshWardrobe), wardrobeStale: false, selecting: false, outfitLoading: false,
+            error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        } catch (readError) { if (current(operation)) publishFailure(operation, readError, { plans: state.plans, nextAfter: state.nextAfter }); }
+        return false;
+      }
+      if (normalized.kind === 'auth') {
+        pendingOutfitKey = null; outfitOutcomeUncertain = false;
+        return publishFailure(operation, error, { plans: [], nextAfter: null, wardrobe: null });
+      }
+      outfitOutcomeUncertain = true;
+      publish({ ...state, attachingOutfit: false, outfitOutcomeUncertain: true, error: normalized,
+        notice: 'The save result is uncertain. Retry the same confirmation to safely learn its outcome.' });
+      return false;
+    } finally { finish(operation); }
+  }
+
   async function previewMove(itemId, newStart) {
     const plan = state.selectedPlan;
-    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || !plan || state.previewProposal) return false;
+    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || state.attachingOutfit || !plan || state.previewProposal || state.outfitPreview || outfitOutcomeUncertain) return false;
     if (!validId(itemId) || !validRfc3339(newStart)) {
       publish({ ...state, error: Object.freeze({ kind: 'request', message: SAFE_ERRORS.request }) });
       return false;
@@ -417,7 +646,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   function cancelProposal() {
-    if (destroyed || state.applying || state.previewing) return false;
+    if (destroyed || state.applying || state.attachingOutfit || state.previewing) return false;
     // After an uncertain apply the same proposal/key must be replayed to learn
     // the original result. Do not discard that recovery handle accidentally.
     if (applyOutcomeUncertain) return false;
@@ -432,7 +661,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
       publish({ ...state, error: Object.freeze({ kind: 'consent', message: SAFE_ERRORS.consent }) });
       return false;
     }
-    if (!apiClient || destroyed || state.applying || state.previewing || !state.previewProposal
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitPreview || !state.previewProposal
         || !state.selectedPlan || !pendingApplyKey) return false;
     const proposal = state.previewProposal;
     const planId = state.selectedPlan.plan_id;
@@ -490,14 +719,16 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   function clearSelection() {
-    if (destroyed || state.applying || state.previewing || applyOutcomeUncertain) return false;
+    if (destroyed || state.applying || state.attachingOutfit || state.previewing || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (activeController) activeController.abort();
     activeController = null;
     generation++;
-    if (!applyOutcomeUncertain) pendingApplyKey = null;
+    pendingApplyKey = null;
+    pendingOutfitKey = null;
     publish({ ...state, status: state.plans.length ? 'ready' : 'empty', selectedPlan: null, error: null, selecting: false, loadingMore: false,
-      moveDraft: null, previewProposal: applyOutcomeUncertain ? state.previewProposal : null, previewing: false, applying: false,
-      applyOutcomeUncertain });
+      moveDraft: null, previewProposal: null, previewing: false, applying: false,
+      outfitPreview: null, outfitLoading: false, attachingOutfit: false, outfitOutcomeUncertain: false,
+      applyOutcomeUncertain: false });
     return true;
   }
 
@@ -506,6 +737,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     destroyed = true;
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingOutfitKey = null;
+    outfitOutcomeUncertain = false;
     generation++;
     if (activeController) activeController.abort();
     activeController = null;
@@ -518,7 +751,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     try { onState(state); } catch { /* Ignore view errors. */ }
   }
 
-  return Object.freeze({ getState: () => state, refresh, loadMore, selectPlan, previewMove, cancelProposal, confirmProposal, clearSelection, destroy });
+  return Object.freeze({ getState: () => state, refresh, loadMore, selectPlan, previewMove, cancelProposal, confirmProposal,
+    loadWardrobe, previewOutfit, cancelOutfitPreview, confirmOutfit, clearSelection, destroy });
 }
 
 const OwnedPlanBrowser = Object.freeze({ createController });

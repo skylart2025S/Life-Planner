@@ -139,11 +139,12 @@ function validTime(value) {
     && hour <= 23 && minute <= 59 && second <= 59 && Number.isFinite(Date.parse(value));
 }
 function validateItem(value) {
-  hasKeys(value, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed']);
+  hasKeys(value, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed'], ['outfit_snapshot']);
   if (!validId(value.id) || typeof value.title !== 'string' || value.title.length < 1 || value.title.length > 200
       || typeof value.kind !== 'string' || value.kind.length < 1 || value.kind.length > 32
       || !validTime(value.start) || !validTime(value.end) || Date.parse(value.end) <= Date.parse(value.start)
       || !(value.linked_to === null || validId(value.linked_to)) || typeof value.fixed !== 'boolean') responseFailure();
+  if (value.outfit_snapshot !== undefined && value.outfit_snapshot !== null) validateOutfitSnapshot(value.outfit_snapshot);
 }
 function validatePlan(value) {
   hasKeys(value, ['plan_id', 'revision', 'items']);
@@ -198,6 +199,34 @@ function validateWardrobe(value) {
   }
   return value;
 }
+function validateOutfitSnapshot(value) {
+  hasKeys(value, ['wardrobe_revision', 'occasion', 'outfit_id', 'name', 'items']);
+  if (!Number.isSafeInteger(value.wardrobe_revision) || value.wardrobe_revision < 0 ||
+      !['casual', 'work', 'workout'].includes(value.occasion) ||
+      !/^[A-Za-z0-9-]{1,64}$/.test(value.outfit_id) || typeof value.name !== 'string' ||
+      !value.name.trim() || value.name !== value.name.trim() || value.name.length > 80 ||
+      /[\u0000-\u001f\u007f]/.test(value.name) || !Array.isArray(value.items) ||
+      value.items.length < 1 || value.items.length > 5) responseFailure();
+  const slots = new Set();
+  const ids = new Set();
+  for (const piece of value.items) {
+    hasKeys(piece, ['slot', 'garment_id', 'name', 'category', 'color']);
+    if (!WARDROBE_SLOTS.has(piece.slot) || slots.has(piece.slot) ||
+        !/^[A-Za-z0-9-]{1,64}$/.test(piece.garment_id) || ids.has(piece.garment_id) ||
+        typeof piece.name !== 'string' || !piece.name.trim() || piece.name !== piece.name.trim() ||
+        piece.name.length > 80 || /[\u0000-\u001f\u007f]/.test(piece.name) ||
+        !WARDROBE_CATEGORIES.has(piece.category) || typeof piece.color !== 'string' ||
+        !piece.color.trim() || piece.color !== piece.color.trim() || piece.color.length > 40 ||
+        /[\u0000-\u001f\u007f]/.test(piece.color)) responseFailure();
+    slots.add(piece.slot); ids.add(piece.garment_id);
+  }
+  const categories = { top: 'top', bottom: 'bottom', onePiece: 'one-piece', shoes: 'shoes', layer: 'layer' };
+  for (const piece of value.items) if (piece.category !== categories[piece.slot]) responseFailure();
+  const complete = slots.has('shoes') && (slots.has('onePiece')
+    ? !slots.has('top') && !slots.has('bottom')
+    : slots.has('top') && slots.has('bottom'));
+  if (!complete) responseFailure();
+}
 function validateProposal(value) {
   hasKeys(value, ['plan_id', 'proposal_id', 'base_revision', 'changes', 'explanation']);
   if (!validId(value.plan_id) || !validId(value.proposal_id)
@@ -228,6 +257,11 @@ function validateResult(kind, value) {
           || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 0) responseFailure();
       break;
     case 'wardrobe': validateWardrobe(value); break;
+    case 'outfit-attachment':
+      hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
+      if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
+      validateOutfitSnapshot(value.snapshot);
+      break;
     case 'chat':
       if (value && value.type === 'clarification') {
         hasKeys(value, ['type', 'question']);
@@ -432,6 +466,32 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       return request('/v1/wardrobe', { method: 'PUT', body: {
         expected_revision: expectedRevision, garments: candidate.garments, outfits: candidate.outfits,
       }, signal, expected: 'wardrobe' });
+    },
+    /** Attach an explicitly selected owner-wardrobe outfit to an account plan event. */
+    attachOutfit(planId, itemId, selection, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['expectedPlanRevision', 'expectedWardrobeRevision', 'confirmed', 'idempotencyKey', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid outfit confirmation is required.', { kind: 'request' });
+      }
+      const { expectedPlanRevision, expectedWardrobeRevision, confirmed, idempotencyKey, signal } = options;
+      if (confirmed !== true) throw new ApiClientError('Explicit confirmation is required to attach an outfit.', { kind: 'consent' });
+      if (!selection || typeof selection !== 'object' || Array.isArray(selection) ||
+          Object.keys(selection).sort().join('|') !== 'occasion|outfit_id' ||
+          !/^[A-Za-z0-9-]{1,64}$/.test(selection.outfit_id) ||
+          !['casual', 'work', 'workout'].includes(selection.occasion)) {
+        throw new ApiClientError('Choose a valid saved outfit and occasion.', { kind: 'request' });
+      }
+      if (!Number.isSafeInteger(expectedPlanRevision) || expectedPlanRevision < 0 || expectedPlanRevision > Number.MAX_SAFE_INTEGER - 1 ||
+          !Number.isSafeInteger(expectedWardrobeRevision) || expectedWardrobeRevision < 0 || expectedWardrobeRevision > Number.MAX_SAFE_INTEGER - 1) {
+        throw new ApiClientError('Reload the account plan and wardrobe before attaching an outfit.', { kind: 'request' });
+      }
+      const plan = safeIdentifier(planId, 'plan identifier');
+      const item = safeIdentifier(itemId, 'plan item identifier');
+      return request(`/v1/plans/${plan}/items/${item}/outfit`, {
+        method: 'PUT', body: { outfit_id: selection.outfit_id, occasion: selection.occasion,
+          expected_plan_revision: expectedPlanRevision, expected_wardrobe_revision: expectedWardrobeRevision, confirmed: true },
+        idempotencyKey, signal, expected: 'outfit-attachment',
+      });
     },
   });
 }

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=owned-plan-browser-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=owned-plan-browser-1" defer></script><script src="owned-plan-browser.js?v=owned-plan-browser-1" defer></script><script src="owned-plans-ui.js?v=owned-plan-browser-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=account-outfits-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=account-outfits-1" defer></script><script src="owned-plan-browser.js?v=account-outfits-1" defer></script><script src="owned-plans-ui.js?v=account-outfits-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -102,9 +102,11 @@
         <section id="owned-plans" class="change-panel owned-plans" aria-labelledby="owned-plans-title">
           <h2 id="owned-plans-title">Account-saved plans</h2>
           <p class="helper">Browse plans saved to your account. You can review and confirm moves to account plans here; this never imports or changes the separate calendar saved on this device.</p>
-          <p id="owned-plans-availability" class="helper" role="status" aria-live="polite">Account sign-in is not configured here. No account request has been made.</p>
+  <p id="owned-plans-availability" class="helper" role="status" aria-live="polite">Account sign-in is not configured here. No account request has been made.</p>
           <div id="owned-plans-controls" hidden>
             <button id="owned-plans-load" class="secondary-button" type="button">Load account plans</button>
+            <p class="calendar-caption">Account plans and the account wardrobe are separate from the calendar saved on this device. Load each account resource explicitly. Previewing an outfit is read-only; only the separate confirmation attaches it.</p>
+            <button id="owned-plans-load-wardrobe" class="secondary-button" type="button">Load account wardrobe</button>
             <p id="owned-plans-status" class="calendar-caption" role="status" aria-live="polite"></p>
             <ul id="owned-plans-list" class="owned-plan-list" aria-label="Saved plans"></ul>
             <button id="owned-plans-more" class="secondary-button" type="button" hidden>Load more plans</button>
