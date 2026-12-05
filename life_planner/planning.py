@@ -4,6 +4,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from life_planner.outfit_snapshot import OutfitSnapshot
+
 
 def utc(value: datetime) -> datetime:
     if not isinstance(value, datetime):
@@ -26,6 +28,7 @@ class PlanItem:
     end: datetime
     linked_to: str | None = None
     fixed: bool = False
+    outfit_snapshot: OutfitSnapshot | None = None
 
     def __post_init__(self):
         if not self.id or not self.user_id:

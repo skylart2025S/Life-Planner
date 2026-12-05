@@ -18,6 +18,12 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from life_planner.planning import Change, PlanItem, Planner, Proposal, utc
+from life_planner.outfit_snapshot import (
+    OutfitSnapshot,
+    OutfitSnapshotPiece,
+    build_outfit_snapshot,
+)
+from life_planner.outfit_recommendation import InvalidRecommendation
 
 
 class StaleProposalError(ValueError):
@@ -50,6 +56,12 @@ class WardrobeSnapshot:
     revision: int
     garments: tuple[dict, ...]
     outfits: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class OutfitAttachmentResult:
+    applied_revision: int
+    snapshot: OutfitSnapshot
 
 
 class StaleWardrobeError(ValueError):
@@ -91,10 +103,73 @@ def migrate(dsn: str) -> None:
                                (path.name, checksum))
 
 
+def _encode_outfit_snapshot(snapshot: OutfitSnapshot | None) -> dict | None:
+    if snapshot is None:
+        return None
+    return {
+        "wardrobe_revision": snapshot.wardrobe_revision,
+        "occasion": snapshot.occasion,
+        "outfit_id": snapshot.outfit_id,
+        "name": snapshot.name,
+        "items": [{"slot": piece.slot, "garment_id": piece.garment_id,
+                   "name": piece.name, "category": piece.category,
+                   "color": piece.color} for piece in snapshot.items],
+    }
+
+
+def _decode_outfit_snapshot(value: dict | None) -> OutfitSnapshot | None:
+    if value is None:
+        return None
+    if (not isinstance(value, dict)
+            or set(value) != {"wardrobe_revision", "occasion", "outfit_id", "name", "items"}
+            or type(value["wardrobe_revision"]) is not int
+            or not 0 <= value["wardrobe_revision"] <= 2**63 - 1
+            or value["occasion"] not in ("casual", "work", "workout")
+            or not isinstance(value["outfit_id"], str)
+            or not isinstance(value["name"], str)
+            or not isinstance(value["items"], list)
+            or not 1 <= len(value["items"]) <= 5):
+        raise ValueError("Invalid persisted outfit snapshot")
+    identifier_pattern = r"[A-Za-z0-9-]{1,64}"
+    def valid_text(text, maximum):
+        return (type(text) is str and 1 <= len(text) <= maximum
+                and text == text.strip()
+                and all(ord(char) >= 32 and ord(char) != 127 for char in text))
+    if (re.fullmatch(identifier_pattern, value["outfit_id"]) is None
+            or not valid_text(value["name"], 80)):
+        raise ValueError("Invalid persisted outfit snapshot")
+    pieces = []
+    for piece in value["items"]:
+        if (not isinstance(piece, dict)
+                or set(piece) != {"slot", "garment_id", "name", "category", "color"}
+                or any(type(piece[key]) is not str or not piece[key]
+                       for key in ("slot", "garment_id", "name", "category", "color"))):
+            raise ValueError("Invalid persisted outfit snapshot")
+        categories = {"top": "top", "bottom": "bottom", "onePiece": "one-piece",
+                      "shoes": "shoes", "layer": "layer"}
+        if (piece["slot"] not in categories
+                or piece["category"] != categories[piece["slot"]]
+                or re.fullmatch(identifier_pattern, piece["garment_id"]) is None
+                or not valid_text(piece["name"], 80)
+                or not valid_text(piece["color"], 40)):
+            raise ValueError("Invalid persisted outfit snapshot")
+        pieces.append(OutfitSnapshotPiece(**piece))
+    slots = [piece.slot for piece in pieces]
+    garment_ids = [piece.garment_id for piece in pieces]
+    if (len(set(slots)) != len(slots) or len(set(garment_ids)) != len(garment_ids)
+            or "shoes" not in slots
+            or ("onePiece" in slots and ({"top", "bottom"} & set(slots)))
+            or ("onePiece" not in slots and not {"top", "bottom"} <= set(slots))):
+        raise ValueError("Invalid persisted outfit snapshot")
+    return OutfitSnapshot(value["wardrobe_revision"], value["occasion"],
+                          value["outfit_id"], value["name"], tuple(pieces))
+
+
 def _encode_item(item: PlanItem) -> dict:
     return {"id": item.id, "user_id": item.user_id, "title": item.title, "kind": item.kind,
             "start": utc(item.start).isoformat(), "end": utc(item.end).isoformat(),
-            "linked_to": item.linked_to, "fixed": item.fixed}
+            "linked_to": item.linked_to, "fixed": item.fixed,
+            "outfit_snapshot": _encode_outfit_snapshot(item.outfit_snapshot)}
 
 
 def _encode_changes(changes: tuple[Change, ...]) -> list[dict]:
@@ -104,7 +179,9 @@ def _encode_changes(changes: tuple[Change, ...]) -> list[dict]:
 
 def _decode_item(value: dict) -> PlanItem:
     return PlanItem(**{**value, "start": datetime.fromisoformat(value["start"]),
-                       "end": datetime.fromisoformat(value["end"])})
+                       "end": datetime.fromisoformat(value["end"]),
+                       "outfit_snapshot": _decode_outfit_snapshot(
+                           value.get("outfit_snapshot"))})
 
 
 def _decode_proposal(row: dict) -> Proposal:
@@ -144,9 +221,27 @@ class PostgresPlanner:
     @staticmethod
     def _items(connection, scope: tuple[str, str]) -> tuple[PlanItem, ...]:
         rows = connection.execute("""SELECT item_id AS id, user_id, title, kind,
-            start_at AS start, end_at AS end, linked_to, fixed FROM lp_items
+            start_at AS start, end_at AS end, linked_to, fixed, outfit_snapshot FROM lp_items
             WHERE user_id = %s AND plan_id = %s ORDER BY start_at, item_id""", scope).fetchall()
-        return tuple(PlanItem(**row) for row in rows)
+        return tuple(PlanItem(**{**row, "outfit_snapshot":
+                                 _decode_outfit_snapshot(row["outfit_snapshot"])})
+                     for row in rows)
+
+    @staticmethod
+    def _wardrobe_snapshot(connection, user_id: str, revision: int) -> WardrobeSnapshot:
+        garment_rows = connection.execute("""SELECT garment_id AS id, name, category,
+            color, occasion, available FROM lp_wardrobe_garments
+            WHERE user_id = %s ORDER BY ordinal""", (user_id,)).fetchall()
+        outfits = connection.execute("""SELECT outfit_id AS id, name
+            FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY ordinal""",
+            (user_id,)).fetchall()
+        slots = connection.execute("""SELECT outfit_id, slot, garment_id
+            FROM lp_wardrobe_outfit_slots WHERE user_id = %s
+            ORDER BY outfit_id, slot""", (user_id,)).fetchall()
+        by_outfit = {outfit["id"]: {**outfit, "items": {}} for outfit in outfits}
+        for slot in slots:
+            by_outfit[slot["outfit_id"]]["items"][slot["slot"]] = slot["garment_id"]
+        return WardrobeSnapshot(revision, tuple(garment_rows), tuple(by_outfit.values()))
 
     def read_wardrobe(self, user_id: str) -> WardrobeSnapshot:
         """Return an owner-only wardrobe snapshot, with an empty revision-zero default."""
@@ -158,20 +253,7 @@ class PostgresPlanner:
             ).fetchone()
             if root is None:
                 return WardrobeSnapshot(0, (), ())
-            garment_rows = connection.execute("""SELECT garment_id AS id, name, category,
-                color, occasion, available FROM lp_wardrobe_garments
-                WHERE user_id = %s ORDER BY ordinal""", (user_id,)).fetchall()
-            outfits = connection.execute("""SELECT outfit_id AS id, name
-                FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY ordinal""",
-                (user_id,)).fetchall()
-            slots = connection.execute("""SELECT outfit_id, slot, garment_id
-                FROM lp_wardrobe_outfit_slots WHERE user_id = %s
-                ORDER BY outfit_id, slot""", (user_id,)).fetchall()
-        by_outfit = {outfit["id"]: {**outfit, "items": {}} for outfit in outfits}
-        for slot in slots:
-            by_outfit[slot["outfit_id"]]["items"][slot["slot"]] = slot["garment_id"]
-        return WardrobeSnapshot(root["revision"], tuple(garment_rows),
-                                tuple(by_outfit.values()))
+            return self._wardrobe_snapshot(connection, user_id, root["revision"])
 
     def put_wardrobe(self, user_id: str, expected_revision: int,
                      garments: list[dict], outfits: list[dict]) -> WardrobeSnapshot:
@@ -290,6 +372,118 @@ class PostgresPlanner:
             revision = self._lock(connection, scope)
             return PlanSnapshot(revision, self._items(connection, scope))
 
+    def attach_outfit(self, user_id: str, plan_id: str, item_id: str, outfit_id: str,
+                      occasion: str, *, expected_plan_revision: int,
+                      expected_wardrobe_revision: int, idempotency_key: str,
+                      confirmed: bool = False) -> OutfitAttachmentResult:
+        """Attach a current owner-wardrobe snapshot as a confirmed plan change.
+
+        The transaction always locks the plan before the wardrobe. It validates
+        both caller revisions while holding those locks, then stores the
+        immutable before/after image, receipt, and outbox event atomically.
+        """
+        scope = self._scope(user_id, plan_id)
+        if confirmed is not True:
+            raise ValueError("Confirmation is required")
+        if (type(expected_plan_revision) is not int
+                or not 0 <= expected_plan_revision <= 2**63 - 2):
+            raise ValueError("Invalid expected plan revision")
+        if (type(expected_wardrobe_revision) is not int
+                or not 0 <= expected_wardrobe_revision <= 2**63 - 2):
+            raise ValueError("Invalid expected wardrobe revision")
+        if type(occasion) is not str or occasion not in ("casual", "work", "workout"):
+            raise ValueError("Unsupported outfit occasion")
+        _required(item_id, "Item ID")
+        _required(outfit_id, "Outfit ID")
+        if (not isinstance(idempotency_key, str)
+                or re.fullmatch(r"[\x21-\x7e]{1,128}", idempotency_key) is None):
+            raise ValueError("Invalid idempotency key")
+
+        request_payload = {
+            "operation": "outfit_attachment",
+            "item_id": item_id,
+            "outfit_id": outfit_id,
+            "occasion": occasion,
+            "expected_plan_revision": expected_plan_revision,
+            "expected_wardrobe_revision": expected_wardrobe_revision,
+        }
+        with self._connect() as connection:
+            # Global lock order for any operation needing both roots is plan,
+            # then wardrobe. Wardrobe replacement only locks its wardrobe root.
+            plan_revision = self._lock(connection, scope)
+            prior = connection.execute("""SELECT r.proposal_id, r.applied_revision,
+                o.event_type, o.payload FROM lp_receipts r
+                JOIN lp_outbox o USING (user_id, plan_id, proposal_id)
+                WHERE r.user_id = %s AND r.plan_id = %s AND r.idempotency_key = %s""",
+                (*scope, idempotency_key)).fetchone()
+            if prior is not None:
+                payload = prior["payload"]
+                if (prior["event_type"] != "plan.outfit_attached"
+                        or not isinstance(payload, dict)
+                        or any(payload.get(key) != value
+                               for key, value in request_payload.items())):
+                    raise ValueError("Idempotency key is already bound to another operation")
+                snapshot = _decode_outfit_snapshot(payload.get("snapshot"))
+                if snapshot is None:
+                    raise ValueError("Invalid persisted outfit attachment")
+                return OutfitAttachmentResult(prior["applied_revision"], snapshot)
+
+            if plan_revision != expected_plan_revision:
+                raise StaleProposalError("Stale plan; reload before attaching an outfit")
+
+            # Create-and-lock serializes the empty-wardrobe case with a concurrent
+            # first PUT. Any validation failure rolls this insert back.
+            connection.execute("""INSERT INTO lp_wardrobes (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            wardrobe_root = connection.execute("""SELECT revision FROM lp_wardrobes
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            wardrobe_revision = wardrobe_root["revision"]
+            if wardrobe_revision != expected_wardrobe_revision:
+                raise StaleWardrobeError("Stale wardrobe; reload before attaching an outfit")
+            wardrobe = self._wardrobe_snapshot(connection, user_id, wardrobe_revision)
+            try:
+                snapshot = build_outfit_snapshot(
+                    wardrobe, outfit_id, occasion, expected_wardrobe_revision)
+            except InvalidRecommendation as error:
+                raise ValueError(str(error)) from None
+
+            current_items = self._items(connection, scope)
+            before = next((item for item in current_items if item.id == item_id), None)
+            if before is None:
+                raise KeyError("Plan item not found")
+            after = replace(before, outfit_snapshot=snapshot)
+            proposal_id = str(uuid4())
+            base_revision = plan_revision
+            changes = (Change(before, after),)
+            connection.execute("""INSERT INTO lp_proposals
+                (user_id, plan_id, proposal_id, base_revision, changes, explanation, proposal_type)
+                VALUES (%s, %s, %s, %s, %s, %s, 'outfit_attachment')""",
+                (*scope, proposal_id, base_revision, Jsonb(_encode_changes(changes)),
+                 "Attach the selected outfit from the current account wardrobe."))
+            connection.execute("""UPDATE lp_items SET outfit_snapshot = %s
+                WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
+                (Jsonb(_encode_outfit_snapshot(snapshot)), *scope, item_id))
+            applied_revision = plan_revision + 1
+            connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
+                               (applied_revision, *scope))
+            connection.execute("""INSERT INTO lp_changes
+                (user_id, plan_id, proposal_id, applied_revision, changes, idempotency_key)
+                VALUES (%s, %s, %s, %s, %s, %s)""",
+                (*scope, proposal_id, applied_revision, Jsonb(_encode_changes(changes)),
+                 idempotency_key))
+            self._record_receipt(connection, scope, idempotency_key, proposal_id,
+                                 applied_revision)
+            outbox_payload = {**request_payload,
+                              "proposal_id": proposal_id,
+                              "applied_revision": applied_revision,
+                              "snapshot": _encode_outfit_snapshot(snapshot)}
+            connection.execute("""INSERT INTO lp_outbox
+                (user_id, plan_id, proposal_id, event_id, event_type, payload)
+                VALUES (%s, %s, %s, %s, %s, %s)""",
+                (*scope, proposal_id, str(uuid4()), "plan.outfit_attached",
+                 Jsonb(outbox_payload)))
+            return OutfitAttachmentResult(applied_revision, snapshot)
+
     def propose_move(self, user_id: str, plan_id: str, item_id: str, new_start: datetime, *,
                      expected_revision: object = _EXPECTED_REVISION_OMITTED) -> Proposal:
         scope = self._scope(user_id, plan_id)
@@ -325,6 +519,8 @@ class PostgresPlanner:
                 (*scope, proposal_id)).fetchone()
             if row is None:
                 raise KeyError("Proposal not found")
+            if row.get("proposal_type", "move") != "move":
+                raise ValueError("Proposal is not a scheduling move")
             receipt = connection.execute("""SELECT proposal_id, applied_revision FROM lp_receipts
                 WHERE user_id = %s AND plan_id = %s AND idempotency_key = %s""",
                 (*scope, idempotency_key)).fetchone()
@@ -354,9 +550,13 @@ class PostgresPlanner:
             if validated.changes != proposal.changes:
                 raise ValueError("Proposal no longer matches the plan")
             for change in validated.changes:
-                connection.execute("""UPDATE lp_items SET start_at = %s, end_at = %s
+                connection.execute("""UPDATE lp_items SET start_at = %s, end_at = %s,
+                    outfit_snapshot = %s
                     WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
-                    (utc(change.after.start), utc(change.after.end), *scope, change.after.id))
+                    (utc(change.after.start), utc(change.after.end),
+                     Jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
+                     if change.after.outfit_snapshot is not None else None,
+                     *scope, change.after.id))
             applied_revision = revision + 1
             connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
                                (applied_revision, *scope))

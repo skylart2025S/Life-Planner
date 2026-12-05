@@ -138,6 +138,31 @@ class ApplyRequest(StrictModel):
         return value
 
 
+WardrobeCategory = Literal["top", "bottom", "one-piece", "shoes", "layer"]
+WardrobeOccasion = Literal["casual", "work", "workout", "any"]
+WardrobeSlot = Literal["top", "bottom", "onePiece", "shoes", "layer"]
+WardrobeID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
+                                  pattern=r"^[A-Za-z0-9-]{1,64}$")]
+OutfitOccasion = Literal["casual", "work", "workout"]
+OutfitSlot = Literal["top", "bottom", "onePiece", "shoes", "layer"]
+
+
+class OutfitSnapshotPieceResponse(StrictModel):
+    slot: OutfitSlot
+    garment_id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    category: WardrobeCategory
+    color: Annotated[str, Field(strict=True, min_length=1, max_length=40)]
+
+
+class OutfitSnapshotResponse(StrictModel):
+    wardrobe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    occasion: OutfitOccasion
+    outfit_id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    items: Annotated[list[OutfitSnapshotPieceResponse], Field(min_length=1, max_length=5)]
+
+
 class ItemResponse(StrictModel):
     id: str
     title: str
@@ -146,6 +171,7 @@ class ItemResponse(StrictModel):
     end: datetime
     linked_to: str | None
     fixed: bool
+    outfit_snapshot: OutfitSnapshotResponse | None = None
 
 
 class PlanResponse(StrictModel):
@@ -208,15 +234,30 @@ class ApplyResponse(StrictModel):
     applied_revision: int
 
 
+class OutfitAttachmentResponse(StrictModel):
+    plan_id: Identifier
+    item_id: Identifier
+    applied_revision: Annotated[int, Field(strict=True, ge=1)]
+    snapshot: OutfitSnapshotResponse
+
+
+class AttachOutfitRequest(StrictModel):
+    outfit_id: WardrobeID
+    occasion: OutfitOccasion
+    expected_plan_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    expected_wardrobe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    confirmed: StrictBool
+
+    @field_validator("confirmed")
+    @classmethod
+    def explicitly_confirmed(cls, value):
+        if value is not True:
+            raise ValueError("Explicit confirmation is required")
+        return value
+
+
 # These transport contracts intentionally match apps/web/wardrobe-domain.js.
 # The authenticated owner is supplied by the token dependency, never by JSON.
-WardrobeCategory = Literal["top", "bottom", "one-piece", "shoes", "layer"]
-WardrobeOccasion = Literal["casual", "work", "workout", "any"]
-WardrobeSlot = Literal["top", "bottom", "onePiece", "shoes", "layer"]
-WardrobeID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
-                                  pattern=r"^[A-Za-z0-9-]{1,64}$")]
-
-
 class WardrobeGarment(StrictModel):
     id: WardrobeID
     name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]

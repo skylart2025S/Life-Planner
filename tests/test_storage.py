@@ -187,6 +187,146 @@ class PostgresStorageTests(unittest.TestCase):
         self.assert_effect_counts(0)
         self.assertEqual(1, self.apply(proposal, planner=self.Planner(self.dsn)))
 
+    def _put_test_wardrobe(self, owner=OWNER, *, expected_revision=0, prefix="work"):
+        garments = [
+            {"id": f"{prefix}-top", "name": "Blue Shirt", "category": "top",
+             "color": "blue", "occasion": "work", "available": True},
+            {"id": f"{prefix}-bottom", "name": "Black Pants", "category": "bottom",
+             "color": "black", "occasion": "work", "available": True},
+            {"id": f"{prefix}-shoes", "name": "Brown Boots", "category": "shoes",
+             "color": "brown", "occasion": "any", "available": True},
+        ]
+        outfits = [{"id": f"{prefix}-look", "name": "Work Look",
+                    "items": {"top": f"{prefix}-top", "bottom": f"{prefix}-bottom",
+                              "shoes": f"{prefix}-shoes"}}]
+        return self.planner.put_wardrobe(owner, expected_revision, garments, outfits)
+
+    def test_outfit_attachment_is_confirmed_revision_bound_and_retry_safe(self):
+        from life_planner.storage import StaleProposalError, StaleWardrobeError
+        wardrobe = self._put_test_wardrobe()
+        with self.assertRaisesRegex(ValueError, "Confirmation is required"):
+            self.planner.attach_outfit(OWNER, PLAN, "gym", "work-look", "work",
+                                       expected_plan_revision=0,
+                                       expected_wardrobe_revision=wardrobe.revision,
+                                       idempotency_key="attach-no", confirmed=False)
+        self.assertEqual(0, self.planner.read_plan(OWNER, PLAN).revision)
+
+        attached = self.planner.attach_outfit(
+            OWNER, PLAN, "gym", "work-look", "work", expected_plan_revision=0,
+            expected_wardrobe_revision=wardrobe.revision,
+            idempotency_key="attach-once", confirmed=True)
+        self.assertEqual(1, attached.applied_revision)
+        self.assertEqual(wardrobe.revision, attached.snapshot.wardrobe_revision)
+        self.assertEqual("work-look", attached.snapshot.outfit_id)
+        item = next(row for row in self.planner.read_plan(OWNER, PLAN).items if row.id == "gym")
+        self.assertEqual(attached.snapshot, item.outfit_snapshot)
+
+        # A retry returns the immutable original attachment even after the
+        # wardrobe changes; it cannot attach changed facts under the old key.
+        updated_wardrobe = self._put_test_wardrobe(expected_revision=wardrobe.revision,
+                                                   prefix="new")
+        replay = self.planner.attach_outfit(
+            OWNER, PLAN, "gym", "work-look", "work", expected_plan_revision=0,
+            expected_wardrobe_revision=wardrobe.revision,
+            idempotency_key="attach-once", confirmed=True)
+        self.assertEqual(attached, replay)
+        with self.assertRaisesRegex(ValueError, "Idempotency key"):
+            self.planner.attach_outfit(
+                OWNER, PLAN, "gym", "new-look", "work", expected_plan_revision=0,
+                expected_wardrobe_revision=updated_wardrobe.revision,
+                idempotency_key="attach-once", confirmed=True)
+
+        move = self.propose(start=datetime.fromisoformat("2026-11-27T18:00:00-05:00"))
+        self.assertEqual(2, self.apply(move, key="move-after-outfit"))
+        moved_item = next(row for row in self.planner.read_plan(OWNER, PLAN).items
+                          if row.id == "gym")
+        self.assertEqual(attached.snapshot, moved_item.outfit_snapshot)
+        self.assertEqual(2, self.apply(move, key="move-retry"))
+        self.assertEqual(attached.snapshot,
+                         next(row for row in self.Planner(self.dsn).read_plan(OWNER, PLAN).items
+                              if row.id == "gym").outfit_snapshot)
+        from psycopg.rows import dict_row
+        with self.psycopg.connect(self.dsn, row_factory=dict_row) as conn:
+            events = conn.execute("SELECT event_type, payload FROM lp_outbox").fetchall()
+            self.assertEqual({"plan.outfit_attached", "plan.changed"},
+                             {row["event_type"] for row in events})
+            attached_event = next(row for row in events
+                                  if row["event_type"] == "plan.outfit_attached")
+            self.assertEqual("work-look", attached_event["payload"]["snapshot"]["outfit_id"])
+            self.assertEqual(2, conn.execute("SELECT revision FROM lp_plans WHERE user_id = %s AND plan_id = %s",
+                                             (OWNER, PLAN)).fetchone()["revision"])
+
+    def test_stale_or_invalid_outfit_attachment_rolls_back_all_rows(self):
+        from life_planner.storage import StaleProposalError, StaleWardrobeError
+        wardrobe = self._put_test_wardrobe()
+        tables = ("lp_plans", "lp_items", "lp_proposals", "lp_changes", "lp_receipts",
+                  "lp_outbox", "lp_wardrobes", "lp_wardrobe_garments",
+                  "lp_wardrobe_outfits", "lp_wardrobe_outfit_slots")
+        baseline = {table: self.rows(table) for table in tables}
+        calls = (
+            lambda: self.planner.attach_outfit(OWNER, PLAN, "gym", "work-look", "work",
+                expected_plan_revision=1, expected_wardrobe_revision=wardrobe.revision,
+                idempotency_key="stale-plan", confirmed=True),
+            lambda: self.planner.attach_outfit(OWNER, PLAN, "gym", "work-look", "work",
+                expected_plan_revision=0, expected_wardrobe_revision=wardrobe.revision - 1,
+                idempotency_key="stale-wardrobe", confirmed=True),
+            lambda: self.planner.attach_outfit(OWNER, PLAN, "gym", "missing", "work",
+                expected_plan_revision=0, expected_wardrobe_revision=wardrobe.revision,
+                idempotency_key="bad-outfit", confirmed=True),
+            lambda: self.planner.attach_outfit(OWNER, PLAN, "missing-item", "work-look", "work",
+                expected_plan_revision=0, expected_wardrobe_revision=wardrobe.revision,
+                idempotency_key="bad-item", confirmed=True),
+        )
+        exceptions = (StaleProposalError, StaleWardrobeError, ValueError, KeyError)
+        for call, exception in zip(calls, exceptions):
+            with self.subTest(exception=exception.__name__), self.assertRaises(exception):
+                call()
+            self.assertEqual(baseline, {table: self.rows(table) for table in tables})
+
+    def test_attachment_waits_for_wardrobe_commit_then_rejects_stale_revision(self):
+        from psycopg.conninfo import make_conninfo
+        from life_planner.storage import StaleWardrobeError
+        wardrobe = self._put_test_wardrobe()
+        application_name = "lp_outfit_attach_" + uuid4().hex
+        planner = self.Planner(make_conninfo(self.dsn, application_name=application_name))
+
+        def wait_for_lock():
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with self.psycopg.connect(self.dsn) as conn:
+                    activity = conn.execute("""SELECT wait_event_type, query
+                        FROM pg_stat_activity WHERE application_name = %s AND state = 'active'""",
+                        (application_name,)).fetchone()
+                if (activity is not None and activity[0] == "Lock"
+                        and "lp_wardrobes" in activity[1].lower()):
+                    return
+                time.sleep(0.02)
+            self.fail("Outfit attachment did not wait for the locked wardrobe revision")
+
+        with self.psycopg.connect(self.dsn) as holder:
+            holder.execute("UPDATE lp_wardrobes SET revision = revision + 1 WHERE user_id = %s",
+                           (OWNER,))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    planner.attach_outfit, OWNER, PLAN, "gym", "work-look", "work",
+                    expected_plan_revision=0, expected_wardrobe_revision=wardrobe.revision,
+                    idempotency_key="racing-attach", confirmed=True)
+                wait_for_lock()
+                # Commit a newer wardrobe revision while attach is queued on the
+                # root lock. The attach must observe it and leave the plan intact.
+                holder.commit()
+                with self.assertRaises(StaleWardrobeError):
+                    future.result(timeout=10)
+        self.assertEqual(0, self.planner.read_plan(OWNER, PLAN).revision)
+        self.assertTrue(all(item.outfit_snapshot is None
+                            for item in self.planner.read_plan(OWNER, PLAN).items))
+        self.assertEqual([], self.rows("lp_changes"))
+        self.assertEqual([], self.rows("lp_outbox"))
+
+    def test_legacy_plan_item_reads_with_no_outfit_snapshot(self):
+        self.assertTrue(all(item.outfit_snapshot is None
+                            for item in self.planner.read_plan(OWNER, PLAN).items))
+
     def test_fresh_expected_revision_persists_only_a_proposal(self):
         tables = ("lp_plans", "lp_items", "lp_proposals", "lp_changes", "lp_receipts", "lp_outbox")
         before = {table: self.rows(table) for table in tables}

@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.rows import dict_row
 
 from life_planner.demo import example_plan
 from life_planner.storage import migrate
@@ -60,6 +61,22 @@ class AuthenticatedApiTests(SignedIdentityFixture, unittest.TestCase):
         return self.client.post(url + "/proposals/" + proposal_id + "/apply",
                                 headers={**(headers or self.alice), "Idempotency-Key": key},
                                 json={"confirmed": True} if body is None else body)
+
+    def put_wardrobe(self, *, headers=None, prefix="work", expected_revision=0):
+        garments = [
+            {"id": f"{prefix}-top", "name": "Blue Shirt", "category": "top",
+             "color": "blue", "occasion": "work", "available": True},
+            {"id": f"{prefix}-bottom", "name": "Black Pants", "category": "bottom",
+             "color": "black", "occasion": "work", "available": True},
+            {"id": f"{prefix}-shoes", "name": "Brown Boots", "category": "shoes",
+             "color": "brown", "occasion": "any", "available": True},
+        ]
+        outfits = [{"id": f"{prefix}-look", "name": "Work Look",
+                    "items": {"top": f"{prefix}-top", "bottom": f"{prefix}-bottom",
+                              "shoes": f"{prefix}-shoes"}}]
+        return self.client.put("/v1/wardrobe", headers=headers or self.alice,
+                               json={"expected_revision": expected_revision,
+                                     "garments": garments, "outfits": outfits})
 
     def counts(self):
         with psycopg.connect(self.dsn) as conn:
@@ -121,6 +138,90 @@ class AuthenticatedApiTests(SignedIdentityFixture, unittest.TestCase):
         self.assertNotEqual(before.json()["items"], after.json()["items"])
         self.assertEqual("no-store", after.headers.get("cache-control"))
         self.assertEqual({"lp_plans": 1, "lp_proposals": 1, "lp_changes": 1, "lp_receipts": 1, "lp_outbox": 1}, self.counts())
+
+    def test_confirmed_outfit_snapshot_survives_moves_and_idempotent_retries(self):
+        self.create_plan()
+        wardrobe = self.put_wardrobe()
+        self.assertEqual(200, wardrobe.status_code, wardrobe.text)
+        self.assertEqual(1, wardrobe.json()["revision"])
+        attach_url = PLAN_URL + "/items/gym/outfit"
+        body = {"outfit_id": "work-look", "occasion": "work",
+                "expected_plan_revision": 0, "expected_wardrobe_revision": 1,
+                "confirmed": True}
+        response = self.client.put(attach_url, headers={**self.alice,
+                                    "Idempotency-Key": "attach-outfit-1"}, json=body)
+        self.assertEqual(200, response.status_code, response.text)
+        attached = response.json()
+        self.assertEqual(1, attached["applied_revision"])
+        self.assertEqual("work-look", attached["snapshot"]["outfit_id"])
+        self.assertEqual(["work-bottom", "work-shoes", "work-top"],
+                         [piece["garment_id"] for piece in attached["snapshot"]["items"]])
+
+        # Replay is stable even after the live wardrobe changes. The key binds
+        # all command fields and must not attach a different outfit.
+        self.assertEqual(attached, self.client.put(
+            attach_url, headers={**self.alice, "Idempotency-Key": "attach-outfit-1"},
+            json=body).json())
+        replacement = self.put_wardrobe(expected_revision=1, prefix="updated")
+        self.assertEqual(200, replacement.status_code, replacement.text)
+        changed_body = {**body, "outfit_id": "updated-look",
+                        "expected_wardrobe_revision": 2}
+        conflict = self.client.put(
+            attach_url, headers={**self.alice, "Idempotency-Key": "attach-outfit-1"},
+            json=changed_body)
+        self.assertEqual(409, conflict.status_code, conflict.text)
+
+        plan_before_move = self.client.get(PLAN_URL, headers=self.alice, params=WINDOW).json()
+        gym_before = next(item for item in plan_before_move["items"] if item["id"] == "gym")
+        self.assertEqual(attached["snapshot"], gym_before["outfit_snapshot"])
+        proposal = self.propose()
+        moved = self.apply(proposal["proposal_id"], key="move-with-outfit")
+        self.assertEqual(200, moved.status_code, moved.text)
+        after_move = self.client.get(PLAN_URL, headers=self.alice, params=WINDOW).json()
+        gym_after = next(item for item in after_move["items"] if item["id"] == "gym")
+        self.assertEqual(attached["snapshot"], gym_after["outfit_snapshot"])
+        self.assertEqual(moved.json(), self.apply(proposal["proposal_id"], key="move-retry").json())
+
+        with psycopg.connect(self.dsn, row_factory=dict_row) as conn:
+            history = conn.execute("SELECT changes FROM lp_changes ORDER BY applied_revision").fetchall()
+            self.assertEqual(2, len(history))
+            first_change = history[0]["changes"][0]
+            self.assertEqual(attached["snapshot"], first_change["after"]["outfit_snapshot"])
+            attached_event = conn.execute("SELECT payload FROM lp_outbox WHERE event_type = %s",
+                                          ("plan.outfit_attached",)).fetchone()
+            self.assertEqual(attached["snapshot"], attached_event["payload"]["snapshot"])
+        self.assertEqual({"lp_plans": 1, "lp_proposals": 2, "lp_changes": 2,
+                          "lp_receipts": 3, "lp_outbox": 2}, self.counts())
+
+    def test_outfit_attachment_owner_revision_and_validation_failures_do_not_mutate(self):
+        self.create_plan()
+        self.put_wardrobe()
+        attach_url = PLAN_URL + "/items/gym/outfit"
+        body = {"outfit_id": "work-look", "occasion": "work",
+                "expected_plan_revision": 0, "expected_wardrobe_revision": 1,
+                "confirmed": True}
+        tables = ("lp_plans", "lp_items", "lp_proposals", "lp_changes", "lp_receipts",
+                  "lp_outbox", "lp_wardrobes", "lp_wardrobe_garments",
+                  "lp_wardrobe_outfits", "lp_wardrobe_outfit_slots")
+        with psycopg.connect(self.dsn) as conn:
+            baseline = {table: conn.execute(sql.SQL("SELECT * FROM {}").format(
+                            sql.Identifier(table))).fetchall() for table in tables}
+        attempts = [
+            (self.bob, body, "cross-owner", 404),
+            (self.alice, {**body, "expected_plan_revision": 1}, "stale-plan", 409),
+            (self.alice, {**body, "expected_wardrobe_revision": 0}, "stale-wardrobe", 409),
+            (self.alice, {**body, "occasion": "casual"}, "wrong-occasion", 400),
+            (self.alice, {**body, "outfit_id": "missing-look"}, "unknown-outfit", 400),
+            (self.alice, {**body, "confirmed": False}, "no-confirmation", 400),
+        ]
+        for headers, request_body, key, status in attempts:
+            response = self.client.put(attach_url,
+                headers={**headers, "Idempotency-Key": key}, json=request_body)
+            self.assertEqual(status, response.status_code, response.text)
+            with psycopg.connect(self.dsn) as conn:
+                for table, rows in baseline.items():
+                    self.assertEqual(rows, conn.execute(sql.SQL("SELECT * FROM {}").format(
+                        sql.Identifier(table))).fetchall())
 
     def test_unauthenticated_and_invalid_signed_requests_cannot_write(self):
         tokens = (None, "not-a-token", self.token(key=self.wrong_key), self.token(changes={"aud": "another-api"}), self.token(headers={"typ": "JWT"}))
