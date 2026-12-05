@@ -17,6 +17,7 @@ const MAX_CONFIGURED_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 65_536;
 const SAFE_ERROR_CODES = new Set([
   'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict', 'wardrobe_conflict',
+  'preferences_conflict',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
   'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
 ]);
@@ -27,6 +28,7 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['plan_exists', 'A plan with that identifier already exists.'],
   ['plan_conflict', 'The plan changed or conflicts with this request. Reload it and try again.'],
   ['wardrobe_conflict', 'The account wardrobe changed. Reload it before importing again.'],
+  ['preferences_conflict', 'Account preferences changed. Reload them before saving again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
   ['ai_unavailable', 'AI planning is temporarily unavailable.'],
   ['intent_unavailable', 'AI planning is temporarily unavailable.'],
@@ -199,6 +201,34 @@ function validateWardrobe(value) {
   }
   return value;
 }
+const MEAL_PREFERENCE_FIELDS = ['allergies', 'dietary_restrictions', 'avoided_ingredients', 'preferred_cuisines'];
+const WARDROBE_PREFERENCE_FIELDS = ['preferred_colors', 'preferred_styles'];
+function validatePreferenceGroup(value, fields) {
+  hasKeys(value, fields);
+  for (const field of fields) {
+    const values = value[field];
+    if (!Array.isArray(values) || values.length > 50 || values.some(text => typeof text !== 'string' ||
+      text.length < 1 || text.length > 100 || !text.trim() || text.includes('\0'))) responseFailure();
+  }
+}
+function validatePreferences(value) {
+  hasKeys(value, ['revision', 'meal', 'wardrobe']);
+  if (!Number.isSafeInteger(value.revision) || value.revision < 0) responseFailure();
+  validatePreferenceGroup(value.meal, MEAL_PREFERENCE_FIELDS);
+  validatePreferenceGroup(value.wardrobe, WARDROBE_PREFERENCE_FIELDS);
+  return value;
+}
+function validatePreferenceWrite(value, expectedRevision) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).sort().join('|') !== 'meal|wardrobe') {
+    throw new ApiClientError('Valid account preferences are required.', { kind: 'request' });
+  }
+  try { validatePreferenceGroup(value.meal, MEAL_PREFERENCE_FIELDS); validatePreferenceGroup(value.wardrobe, WARDROBE_PREFERENCE_FIELDS); }
+  catch { throw new ApiClientError('Valid account preferences are required.', { kind: 'request' }); }
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER) {
+    throw new ApiClientError('A valid account preferences revision is required.', { kind: 'request' });
+  }
+}
 function validateOutfitSnapshot(value) {
   hasKeys(value, ['wardrobe_revision', 'occasion', 'outfit_id', 'name', 'items']);
   if (!Number.isSafeInteger(value.wardrobe_revision) || value.wardrobe_revision < 0 ||
@@ -257,6 +287,7 @@ function validateResult(kind, value) {
           || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 0) responseFailure();
       break;
     case 'wardrobe': validateWardrobe(value); break;
+    case 'preferences': validatePreferences(value); break;
     case 'outfit-attachment':
       hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
@@ -466,6 +497,26 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       return request('/v1/wardrobe', { method: 'PUT', body: {
         expected_revision: expectedRevision, garments: candidate.garments, outfits: candidate.outfits,
       }, signal, expected: 'wardrobe' });
+    },
+    /** Read explicitly entered account preferences. This does not share them with AI. */
+    getPreferences(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('The account preferences request is invalid.', { kind: 'request' });
+      }
+      return request('/v1/preferences', { signal: options.signal, expected: 'preferences' });
+    },
+    /** Replace explicit account preferences after an exact revision match. */
+    putPreferences(preferences, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['expectedRevision', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid account preferences revision is required.', { kind: 'request' });
+      }
+      const { expectedRevision, signal } = options;
+      validatePreferenceWrite(preferences, expectedRevision);
+      return request('/v1/preferences', { method: 'PUT', body: {
+        expected_revision: expectedRevision, meal: preferences.meal, wardrobe: preferences.wardrobe,
+      }, signal, expected: 'preferences' });
     },
     /** Attach an explicitly selected owner-wardrobe outfit to an account plan event. */
     attachOutfit(planId, itemId, selection, options = {}) {

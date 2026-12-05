@@ -22,6 +22,10 @@ Keyboard-operable dates and actions, explicit labels, visible focus states, a sk
 
 Open Wardrobe from the header. Add clothes and availability, then preview and save a named outfit from available items. Wardrobe and calendar use separate storage keys. No account isolation, cloud backup, AI suggestions, weather, photos or event outfit assignments are provided. Future migration must require explicit destination-account confirmation.
 
+## Account preferences
+
+Open Preferences from the Calendar or Wardrobe header. When a host provides a signed-in session, the page loads owner-scoped meal and wardrobe preferences only after an explicit request. Replacing them is revision-checked and requires a separate review and confirmation. A conflict disables editing until the account data is reloaded. Session loss clears the rendered values. Preferences are account data, separate from device calendar and wardrobe records; this page does not store them in local storage or send them to an AI/provider. The current product does not use these values for recommendations. The repository does not configure an identity provider, so an unconfigured host makes no account request.
+
 ## Validation
 
 Run `node --test tests/web/*.test.js`. These behavior tests run in CI alongside the full Python/PostgreSQL suite. Browser accessibility and responsive checks are documented in dated reports; automated domain tests are not a full browser audit. See docs/DELIVERY_PLAN.md for unclosed account, AI and release gates.
