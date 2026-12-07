@@ -42,6 +42,21 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 4. Run reviewed, held-out model evaluations for outfit relevance/grounding, ambiguous occasions, malicious wardrobe strings, refusals, malformed outputs, ownership, latency and cost. For calendar intent also evaluate ambiguous dates/times, DST, malicious event titles and unsupported requests. The synthetic offline corpus at `evals/intent_cases.jsonl` and mocked transport tests are development evidence only, not held-out model-quality evidence. These tests do not demonstrate model quality or prompt-injection resistance.
 5. Complete identity/session-host integration and the above operational/legal review before allowing authenticated paid traffic. No live provider call, credential, spend approval, or deployment is present in this slice.
 
+## Read-only activation preflight
+
+Run `python3 scripts/ai_activation_preflight.py` from the repository root to see
+which startup or route-configuration gate would reject the account-chat and
+account-outfit routes first (route checks are reported after startup and
+authentication). It prints only booleans, enabled/disabled/invalid states, and
+blocker codes; it never prints values, validates the database or
+JWKS contents, changes configuration, starts the API, or contacts OpenAI. A
+positive per-account request count is shown as `positive`, not as a dollar
+budget. Even if runtime gates appear configured, the tool deliberately reports
+`activation_ready: false`: a real identity/session host, trusted secret
+delivery, approved spend and usage limits, abuse/retention controls, and
+held-out live evaluation require separate operator evidence. This preflight is
+diagnostic only and does not authorize or enable live traffic.
+
 ## Optional OpenAI adapter
 
 `life_planner/openai_intent.py` supplies `OpenAIIntentProvider(api_key, model, max_output_tokens=512)`. Both the server-side key and model are explicit configuration; there is no default model, automatic activation or credential discovery. The provider protocol remains replaceable. The adapter uses the [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create) with a strict [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses) schema. The nested `intent` object is unwrapped before the provider-neutral validation runs.
