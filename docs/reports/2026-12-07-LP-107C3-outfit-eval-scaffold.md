@@ -2,7 +2,7 @@
 
 Date: 2026-12-07
 Branch: `agent/LP-107C3-outfit-eval-scaffold`
-Status: independently reviewed and approved; GitHub integration pending
+Status: integrated and verified in PR #72
 
 ## Acceptance and delivered behavior
 
@@ -22,6 +22,10 @@ The CLI emits aggregate case counts, category counts and case IDs only; candidat
 - No live provider, network, credentials, or cost was used.
 
 Independent review approved the exact implementation/corpus/test hashes with no actionable P1/P2 findings. The reviewer independently passed its focused 10-test suite, corpus validation, Python compilation, and diff check. Review record: [LP-107C3 independent review](2026-12-07-LP-107C3-review.md). The review documents one scope limit: the no-eligible case scores an empty candidate-ID result but does not score clarification wording or verify the response discriminator; LP-107C2 separately tests typed clarification.
+
+## Pull request and merged-main verification
+
+PR [#72](https://github.com/skylart2025S/Life-Planner/pull/72) passed both required Foundation checks on reviewed head `410bc86342b7ab9c9949983288fdd474db058366` (runs [47874199755](https://github.com/skylart2025S/Life-Planner/actions/runs/47874199755) and [47874296520](https://github.com/skylart2025S/Life-Planner/actions/runs/47874296520)). It merged normally as `78798e5597376e1140e2a24881f300dbc2419176`. The merged-main Foundation run [47874769923](https://github.com/skylart2025S/Life-Planner/actions/runs/47874769923) passed its PostgreSQL/API tests, browser checks, Chrome wardrobe/calendar journey, synthetic planning demo, and review-context build.
 
 ## Changed files
 
