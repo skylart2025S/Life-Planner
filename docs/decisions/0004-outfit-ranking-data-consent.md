@@ -43,4 +43,6 @@ IDs fail closed. No live call or paid usage is part of implementation tests.
   secret storage, register a supported model, connect that host, approve a spend
   budget, choose an intentional positive request cap, and add distributed abuse
   limits, retention/deletion controls, and held-out evaluation. The request cap
-  is not a dollar limit. Calendar-chat consent UI remains open.
+  is not a dollar limit. At the time this decision was written, calendar-chat
+  consent UI remained open; LP-104B3/B6 later added a conditional browser flow.
+  A production identity/session host and live-provider activation remain open.
