@@ -69,9 +69,12 @@ sets `share_plan_with_ai: true` and the server is configured with
 `AI_PROVIDER_ENABLED=true`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Missing provider
 configuration fails closed before the plan is read. Never send an API key from the
 browser or paste it into chat; configure it through server-side secret storage.
-The endpoint can create only a revision-bound preview, never apply it. Calendar
-chat still has no browser send/consent UI. The
-endpoint also requires a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` setting,
+The endpoint can create only a revision-bound preview, never apply it. The
+account chat UI is conditionally available when a trusted host injects
+`LifePlannerSessionProvider.getAccessToken`; every message requires fresh
+sharing consent, and applying a proposal requires separate explicit confirmation.
+This repository does not include a production sign-in host. The endpoint also
+requires a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` setting,
 which defaults to zero and atomically limits each authenticated owner by UTC day. It
 counts requests rather than dollars; failed provider attempts consume a slot. Offline
 fake-provider tests make no live calls, and no paid usage or production deployment is
