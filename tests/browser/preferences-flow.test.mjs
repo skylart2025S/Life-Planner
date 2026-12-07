@@ -8,9 +8,6 @@ test('account preference editor loads explicitly, confirms revision-checked save
   const { page } = browser;
   await page.navigate('/apps/web/preferences.html');
   const initial = await page.evaluate(`(() => {
-    window.__accountCalls = [];
-    const original = window.LifePlannerApiClient.createApiClient;
-    window.LifePlannerApiClient = { createApiClient(options) { window.__apiOptions = options; return original(options); } };
     return { availability: document.querySelector('#availability').textContent,
       hidden: document.querySelector('#account-panel').hidden, storage: JSON.stringify(Object.keys(localStorage)),
       words: document.body.textContent };
@@ -18,7 +15,23 @@ test('account preference editor loads explicitly, confirms revision-checked save
   assert.match(initial.availability, /not configured/i);
   assert.equal(initial.hidden, true);
   assert.match(initial.words.replace(/\s+/g, ' '), /stored separately from your device calendar and device wardrobe/i);
-  assert.match(initial.words.replace(/\s+/g, ' '), /Nothing entered here is sent to an AI or other provider/i);
+  const initialCopy = initial.words.replace(/\s+/g, ' ');
+  assert.doesNotMatch(initialCopy, /Nothing entered here is sent to an AI or other provider/i,
+    'the page must not imply preferred colors are never shared');
+  assert.match(initialCopy, /For account outfit ranking, your saved preferred colors may be shared with OpenAI only after you give separate consent for that request/i);
+  assert.match(initialCopy, /Meal preferences and preferred styles are not currently used or shared by outfit ranking/i);
+  assert.match(initialCopy, /Wardrobe outfit-ranking disclosure/i);
+  assert.equal(await page.evaluate('document.querySelector(".intro a")?.getAttribute("href")'),
+    'wardrobe.html#account-outfit-recommendations');
+  await page.navigate('/apps/web/wardrobe.html#account-outfit-recommendations');
+  assert.equal(await page.evaluate('document.querySelector("#account-outfit-recommendations") !== null'), true,
+    'the privacy disclosure link must resolve to a section on the wardrobe page');
+  await page.navigate('/apps/web/preferences.html');
+  await page.evaluate(`(() => {
+    window.__accountCalls = [];
+    const original = window.LifePlannerApiClient.createApiClient;
+    window.LifePlannerApiClient = { createApiClient(options) { window.__apiOptions = options; return original(options); } };
+  })()`);
   await page.evaluate(`(() => window.dispatchEvent(new Event('lifeplanner:session-changed')))()`);
   assert.deepEqual(await page.evaluate('window.__accountCalls'), [], 'no account access occurs before explicit Load');
 
