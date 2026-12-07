@@ -35,6 +35,9 @@ test('account wardrobe is explicit, previews a copy, confirms separately, and cl
     let account = { version: 1, revision: 6, garments: [], outfits: [] };
     const api = {
       async getWardrobe() { window.__accountCalls.push({ method: 'GET' }); return structuredClone(account); },
+      async getPreferences() { return { revision: 0,
+        meal: { dietary_restrictions: [], allergies: [], avoided_ingredients: [], preferred_cuisines: [] },
+        wardrobe: { preferred_colors: [], preferred_styles: [] } }; },
       async putWardrobe(value, options) { window.__accountCalls.push({ method: 'PUT', value: structuredClone(value), expectedRevision: options.expectedRevision });
         account = { version: 1, revision: account.revision + 1, garments: value.garments, outfits: value.outfits }; return structuredClone(account); },
     };
