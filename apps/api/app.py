@@ -20,11 +20,16 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanListResponse, PlanResponse, PreferencesPutRequest,
                              PreferencesResponse, ProposalResponse,
+                             OutfitRecommendationRequest, OutfitRecommendationResponse,
+                             OutfitRecommendationClarificationResponse,
                              WardrobePutRequest, WardrobeResponse, parse_time)
 from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
                                  Unsupported, interpret)
 from life_planner.intent_handoff import persist_validated_move
 from life_planner.openai_intent import OpenAIIntentProvider
+from life_planner.outfit_recommendation import (InvalidRecommendation, MissingOutfitContext,
+                                                 build_outfit_candidates,
+                                                 validate_outfit_selection)
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
@@ -52,7 +57,7 @@ def _outfit_snapshot_response(snapshot):
                        "color": piece.color} for piece in snapshot.items]}
 
 
-def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
+def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) -> FastAPI:
     verifier = TokenVerifier(settings)
     storage = PostgresPlanner(settings.service_dsn())
     if settings.ai_provider_enabled:
@@ -63,11 +68,21 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
             intent_provider = OpenAIIntentProvider(settings.openai_api_key, settings.openai_model)
     else:
         intent_provider = None
+    if settings.ai_outfit_ranking_enabled:
+        # Outfit ranking has its own default-off feature flag and consent field.
+        # Both features share trusted server credentials and the per-account
+        # request-count quota, never a browser-selected provider configuration.
+        if outfit_ranker is None:
+            from life_planner.openai_outfit_ranker import OpenAIOutfitRanker
+            outfit_ranker = OpenAIOutfitRanker(settings.openai_api_key, settings.openai_model)
+    else:
+        outfit_ranker = None
     app = FastAPI(title="AI Life Planner API", version="0.2.0",
                   responses={status: {"model": ErrorResponse} for status in
                              (400, 401, 404, 408, 409, 413, 415, 429, 500, 503)})
     app.state.planner = storage
     app.state.intent_provider = intent_provider
+    app.state.outfit_ranker = outfit_ranker
     app.add_middleware(RequestBoundsMiddleware)
     bearer = HTTPBearer(auto_error=False)
 
@@ -210,6 +225,84 @@ def create_app(settings: Settings, *, intent_provider=None) -> FastAPI:
         snapshot = storage_call("wardrobe_read", storage.read_wardrobe, user_id)
         return {"version": 1, "revision": snapshot.revision,
                 "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
+
+    @app.post("/v1/wardrobe/outfit-recommendations",
+              response_model=OutfitRecommendationResponse | OutfitRecommendationClarificationResponse,
+              responses={503: {"model": ErrorResponse}, 429: {"model": ErrorResponse}},
+              description="Ranks complete, available outfits from the authenticated owner's saved wardrobe. "
+                          "Only explicitly consented wardrobe names, categories, colors, occasion and saved "
+                          "preferred colors are sent; the model can select IDs only from the eligible set.")
+    async def recommend_outfits(body: OutfitRecommendationRequest, request: Request,
+                                user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Outfit recommendations do not accept query parameters")
+        ranker = app.state.outfit_ranker
+        # Fail closed before any private wardrobe or preferences are read.
+        if ranker is None:
+            raise APIError(503, "ai_unavailable", "AI outfit recommendations are temporarily unavailable")
+        daily_limit = settings.ai_daily_request_limit_per_account
+        if daily_limit == 0:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+        admitted = await run_in_threadpool(
+            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit)
+        if not admitted:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+
+        wardrobe, preferences = await run_in_threadpool(
+            storage_call, "outfit_context_read", storage.read_outfit_context, user_id)
+        try:
+            candidate_set = build_outfit_candidates(wardrobe, body.occasion, preferences)
+        except (InvalidRecommendation, TypeError, ValueError, OverflowError):
+            raise APIError(503, "outfit_recommendations_unavailable",
+                           "AI outfit recommendations are temporarily unavailable") from None
+        if isinstance(candidate_set, MissingOutfitContext):
+            latest_wardrobe, latest_preferences = await run_in_threadpool(
+                storage_call, "outfit_context_read", storage.read_outfit_context, user_id)
+            if (latest_wardrobe.revision != wardrobe.revision
+                    or latest_preferences.revision != preferences.revision):
+                raise APIError(409, "outfit_context_changed",
+                               "The account wardrobe or saved preferences changed. Reload before trying again")
+            return {"type": "clarification", "question": candidate_set.question,
+                    "wardrobe_revision": wardrobe.revision,
+                    "preference_revision": preferences.revision}
+
+        try:
+            candidate_ids = await ranker.rank(candidate_set)
+            recommendation = validate_outfit_selection(candidate_set, {
+                "wardrobe_revision": candidate_set.wardrobe_revision,
+                "preference_revision": candidate_set.preference_revision,
+                "candidate_ids": candidate_ids,
+            })
+        except Exception:
+            raise APIError(503, "ai_unavailable",
+                           "AI outfit recommendations are temporarily unavailable") from None
+
+        # A result is useful only while its owner-scoped source snapshots are
+        # still current. Another account session may edit while the provider is
+        # ranking; reject that stale result and require an explicit UI reload.
+        latest_wardrobe, latest_preferences = await run_in_threadpool(
+            storage_call, "outfit_context_read", storage.read_outfit_context, user_id)
+        if (latest_wardrobe.revision != recommendation.wardrobe_revision
+                or latest_preferences.revision != recommendation.preference_revision):
+            raise APIError(409, "outfit_context_changed",
+                           "The account wardrobe or saved preferences changed. Reload before trying again")
+
+        candidates = [{"id": candidate.id, "name": candidate.name,
+                       "items": [{"slot": piece.slot, "garment_id": piece.id,
+                                  "name": piece.name, "color": piece.color}
+                                 for piece in candidate.items]}
+                      for candidate in recommendation.candidates]
+        return {"type": "recommendations",
+                "wardrobe_revision": recommendation.wardrobe_revision,
+                "preference_revision": recommendation.preference_revision,
+                "candidates": candidates,
+                "provenance": (
+                    "OpenAI ranked eligible outfits from your saved account wardrobe using your saved preferred colors. "
+                    "Review and select an outfit; nothing was added to a plan."
+                    if candidate_set.preferred_colors else
+                    "OpenAI ranked eligible outfits from your saved account wardrobe. No preferred colors are saved. "
+                    "Review and select an outfit; nothing was added to a plan."
+                )}
 
     @app.put("/v1/wardrobe", response_model=WardrobeResponse,
              description="Atomically replace the authenticated owner's wardrobe if the supplied revision matches.",

@@ -331,6 +331,46 @@ class WardrobeResponse(StrictModel):
     outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
 
 
+class OutfitRecommendationRequest(StrictModel):
+    occasion: OutfitOccasion
+    share_wardrobe_with_ai: StrictBool
+
+    @field_validator("share_wardrobe_with_ai")
+    @classmethod
+    def explicit_external_sharing_consent(cls, value):
+        if value is not True:
+            raise ValueError("Explicit AI sharing consent is required")
+        return value
+
+
+class OutfitRecommendationPiece(StrictModel):
+    slot: OutfitSlot
+    garment_id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    color: Annotated[str, Field(strict=True, min_length=1, max_length=40)]
+
+
+class OutfitRecommendationCandidate(StrictModel):
+    id: WardrobeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=80)]
+    items: Annotated[list[OutfitRecommendationPiece], Field(min_length=1, max_length=5)]
+
+
+class OutfitRecommendationResponse(StrictModel):
+    type: Literal["recommendations"]
+    wardrobe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preference_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    candidates: Annotated[list[OutfitRecommendationCandidate], Field(min_length=1, max_length=3)]
+    provenance: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+
+
+class OutfitRecommendationClarificationResponse(StrictModel):
+    type: Literal["clarification"]
+    question: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+    wardrobe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preference_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+
+
 # Preferences are explicit account-provided strings. They are not normalized,
 # inferred, or expanded with defaults; unknown fields are rejected by StrictModel.
 PreferenceText = Annotated[str, Field(strict=True, min_length=1, max_length=100)]

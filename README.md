@@ -14,7 +14,7 @@ python3 -m http.server 8765 --bind 127.0.0.1 --directory apps/web
 
 Open [Life Planner locally](http://127.0.0.1:8765). Select a day, add your own event, review its details and confirm to save it on this device. Edit or remove events through the daily agenda; changes always preview before saving. Month navigation and Today work with actual dates. Overlapping times and moves of fixed events are rejected. Open Wardrobe to record clothes and build outfits.
 
-Calendar and wardrobe records stay in this browser on this device. They are not backed up, synchronized to an account, or connected to the authenticated API or live AI. Clearing browser data removes them. See [browser prototype](apps/web/README.md) and [API setup](apps/api/README.md).
+The calendar and the primary wardrobe editor/suggestions save only in this browser on this device. Those records are not backed up or synchronized to an account. Wardrobe also has a separate account section that can load a signed-in account and request consent-gated outfit ranking through the authenticated API when a host supplies a session. This repository has no identity host and the AI server switch and request allowance default to off/zero, so no account sign-in or live model calls are available from this prototype as checked in. Clearing browser data removes device records. See [browser prototype](apps/web/README.md), [AI integration](docs/AI_INTEGRATION.md), and [API setup](apps/api/README.md).
 
 ## Start here
 

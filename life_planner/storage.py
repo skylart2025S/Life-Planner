@@ -288,6 +288,33 @@ class PostgresPlanner:
                 return WardrobeSnapshot(0, (), ())
             return self._wardrobe_snapshot(connection, user_id, root["revision"])
 
+    @staticmethod
+    def _preferences_snapshot(connection, user_id: str) -> PreferencesSnapshot:
+        row = connection.execute("""SELECT revision, meal, wardrobe
+            FROM lp_account_preferences WHERE user_id = %s""", (user_id,)).fetchone()
+        if row is None:
+            return PreferencesSnapshot(0, _validate_preference_group(
+                _EMPTY_MEAL_PREFERENCES, _EMPTY_MEAL_PREFERENCES.keys()),
+                _validate_preference_group(_EMPTY_WARDROBE_PREFERENCES,
+                                           _EMPTY_WARDROBE_PREFERENCES.keys()))
+        return PreferencesSnapshot(
+            row["revision"],
+            _validate_preference_group(row["meal"], _EMPTY_MEAL_PREFERENCES.keys()),
+            _validate_preference_group(row["wardrobe"], _EMPTY_WARDROBE_PREFERENCES.keys()))
+
+    def read_outfit_context(self, user_id: str) -> tuple[WardrobeSnapshot, PreferencesSnapshot]:
+        """Read one owner's wardrobe and preferences from the same DB snapshot."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            root = connection.execute(
+                "SELECT revision FROM lp_wardrobes WHERE user_id = %s", (user_id,)
+            ).fetchone()
+            wardrobe = (WardrobeSnapshot(0, (), ()) if root is None else
+                        self._wardrobe_snapshot(connection, user_id, root["revision"]))
+            preferences = self._preferences_snapshot(connection, user_id)
+            return wardrobe, preferences
+
     def put_wardrobe(self, user_id: str, expected_revision: int,
                      garments: list[dict], outfits: list[dict]) -> WardrobeSnapshot:
         """Replace one owner's wardrobe atomically after an exact revision match."""
@@ -340,17 +367,7 @@ class PostgresPlanner:
         _required(user_id, "User ID")
         with self._connect() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            row = connection.execute("""SELECT revision, meal, wardrobe
-                FROM lp_account_preferences WHERE user_id = %s""", (user_id,)).fetchone()
-            if row is None:
-                return PreferencesSnapshot(0, _validate_preference_group(
-                    _EMPTY_MEAL_PREFERENCES, _EMPTY_MEAL_PREFERENCES.keys()),
-                    _validate_preference_group(_EMPTY_WARDROBE_PREFERENCES,
-                                               _EMPTY_WARDROBE_PREFERENCES.keys()))
-            return PreferencesSnapshot(
-                row["revision"],
-                _validate_preference_group(row["meal"], _EMPTY_MEAL_PREFERENCES.keys()),
-                _validate_preference_group(row["wardrobe"], _EMPTY_WARDROBE_PREFERENCES.keys()))
+            return self._preferences_snapshot(connection, user_id)
 
     def put_preferences(self, user_id: str, expected_revision: int,
                         meal: dict, wardrobe: dict) -> PreferencesSnapshot:
