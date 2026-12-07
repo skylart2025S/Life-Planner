@@ -35,6 +35,13 @@ Source evidence on the unchanged main implementation:
 - Independent review of final documentation changes: accepted; see [review report](2026-12-07-LP-104B7-review.md)
 - No application test suite was run for this documentation-only correction.
 
+## Merge and CI evidence
+
+- PR [#74](https://github.com/skylart2025S/Life-Planner/pull/74) was merged normally, without bypassing repository protections.
+- The exact reviewed PR head was `83e1524d1d65ad2e7d59aaaf3e927e1a048584db`; both required Foundation checks passed (runs [47880792319](https://github.com/skylart2025S/Life-Planner/actions/runs/47880792319) and [47880860147](https://github.com/skylart2025S/Life-Planner/actions/runs/47880860147)).
+- Merge commit: `4171d652ab9c56017f5b5f10025f35f326ccee13`.
+- Merged-main Foundation run [47881192762](https://github.com/skylart2025S/Life-Planner/actions/runs/47881192762) passed all workflow stages.
+
 ## Limits
 
 This update does not connect a real identity provider, configure a server secret, set a positive request quota, authorize spending, make a live model request, measure quality/cost/latency, enable production traffic, or deploy. Do not represent fake-session tests or this documentation correction as a live-AI acceptance run.
