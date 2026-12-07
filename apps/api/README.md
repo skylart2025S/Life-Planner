@@ -61,6 +61,7 @@ one `Authorization: Bearer <access token>` header.
 | `POST /v1/plans/{plan_id}/proposals` | `{type:"move_item",item_id,new_start}` | 201 proposal ID, base revision, before/after changes and explanation |
 | `POST /v1/plans/{plan_id}/proposals/{proposal_id}/apply` | `{confirmed:true}` and one `Idempotency-Key` header | 200 original applied revision |
 | `POST /v1/plans/{plan_id}/chat-intents` | `{message,timezone,share_plan_with_ai:true}` | 200 typed clarification, unsupported result, or revision-bound preview proposal |
+| `POST /v1/wardrobe/outfit-recommendations` | `{occasion,share_wardrobe_with_ai:true}` | 200 validated ranked account-wardrobe candidates or missing-outfit clarification |
 
 The chat-intent route is disabled by default. It reads and shares the selected owned
 plan and message with the configured AI provider only when the request explicitly
@@ -68,8 +69,8 @@ sets `share_plan_with_ai: true` and the server is configured with
 `AI_PROVIDER_ENABLED=true`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Missing provider
 configuration fails closed before the plan is read. Never send an API key from the
 browser or paste it into chat; configure it through server-side secret storage.
-The endpoint can create only a revision-bound preview, never apply it. The browser
-is not connected yet and must show a clear disclosure before sending consent. The
+The endpoint can create only a revision-bound preview, never apply it. Calendar
+chat still has no browser send/consent UI. The
 endpoint also requires a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` setting,
 which defaults to zero and atomically limits each authenticated owner by UTC day. It
 counts requests rather than dollars; failed provider attempts consume a slot. Offline
@@ -88,7 +89,8 @@ never looks up its existence under another owner. Pages are not a frozen snapsho
 new plans sorting before the cursor require restarting the list. Revisions are
 informational until the selected plan is read and a proposal validated. The query
 reads at most `limit + 1` metadata rows, without loading items or locking plan rows.
-This endpoint enables a future saved-plan picker; the browser is not connected yet.
+The account calendar UI already uses this endpoint through its host-provided
+session callback. That callback is not configured in this local foundation.
 
 Item outputs use UTC timestamps. Unknown body fields are rejected. Recreating an
 existing owner's plan returns 409 without overwriting it. Proposal creation does
@@ -99,6 +101,18 @@ even after subsequent changes. A different key for an already applied proposal
 also cannot duplicate schedule/audit/outbox effects.
 
 ## Input bounds and errors
+
+The outfit recommendation route is separately disabled by default and requires
+`AI_OUTFIT_RANKING_ENABLED=true`, server-side provider configuration, explicit
+request consent, and a positive shared daily request count. It reads only the
+authenticated owner's eligible saved outfits and explicitly saved preferred
+colors. The response is inert: selecting/attaching an outfit remains a separate
+preview and confirmation action. The account recommendation UI is a separate
+section on the wardrobe page and does not alter the local-device-only suggestion
+screen. See
+[`docs/AI_INTEGRATION.md`](../AI_INTEGRATION.md) and
+[`decision 0004`](../decisions/0004-outfit-ranking-data-consent.md) for the
+exact external data boundary and remaining live-use gates.
 
 - Body maximum 64 KiB, counted while consuming ASGI chunks before side effects,
   even with no/incorrect Content-Length. JSON requests only for POST; duplicate

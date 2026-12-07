@@ -1,6 +1,6 @@
-# AI interpretation integration — LP-104A1
+# AI interpretation integration — LP-104A1 and LP-107C2
 
-The provider-neutral service in `life_planner/intent.py` interprets one request against an immutable, authorized plan snapshot. The OpenAI Responses adapter is wired to the authenticated API behind an explicit server flag and per-request data-sharing consent. It remains disabled by default; the browser chat is not connected. Controlled providers in tests validate the integration contract; they do not demonstrate language understanding, prompt-injection resistance of a model, or recommendation quality.
+The provider-neutral service in `life_planner/intent.py` interprets one request against an immutable, authorized plan snapshot. The OpenAI Responses adapter is wired to the authenticated API behind an explicit server flag and per-request data-sharing consent. It remains disabled by default; the browser calendar-chat journey is not connected. LP-107C2 also adds a separate account-wardrobe recommendation UI and Responses adapter, gated independently and still unavailable without a trusted identity/session host and explicit server activation. Controlled providers in tests validate integration contracts; they do not demonstrate language understanding, prompt-injection resistance of a model, or recommendation quality.
 
 ## Caller and provider contract
 
@@ -36,11 +36,11 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 
 ## Required before enabling paid/live use
 
-1. The unavailable-state/data-sharing disclosure is implemented in the browser. Still add a per-request consent action and connect the authenticated calendar/chat UI with refresh, loading, cancellation and stale-session recovery.
-2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user has authorized building the integration, not paid requests or deployment; secure a spending budget, deliberately configure the positive per-account daily request cap, and add distributed abuse/rate protection before enabling provider traffic.
-3. Approve a spend budget and monitor measured provider costs; the request cap alone cannot bound dollars. Set a retention/deletion policy for daily usage rows and account lifecycle controls.
-4. Run reviewed, held-out model evaluations for ambiguous events/dates, missing times, DST, malicious event titles, malformed outputs, unsupported requests, ownership, latency and cost. The synthetic offline corpus at `evals/intent_cases.jsonl` and scorer are development scaffolding only, not held-out model-quality evidence. Contract tests do not demonstrate model quality or prompt-injection resistance.
-5. Add grounded outfit/meal context and recommendation validation in their own slices; this endpoint supports calendar moves only.
+1. The LP-107C2 account-wardrobe screen now has a per-request, default-unchecked sharing control, cancellation, loading/errors and revision/wardrobe validation. It is wired only through the host-injected session callback; this repository has no trusted identity/session host, so a normal local browser cannot sign in or make an authenticated request. Calendar chat remains backend-only and has no chat consent/send UI.
+2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user authorized integration development, not paid requests or deployment; secure a spending budget before enabling either provider path. The server key and model alone do not authorize a live call.
+3. Deliberately set a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` only after a budget is approved. This shared per-account count cap is not a dollar limit; add distributed abuse/rate protection, measured cost monitoring, and retention/deletion policy for daily usage rows and account lifecycle controls.
+4. Run reviewed, held-out model evaluations for outfit relevance/grounding, ambiguous occasions, malicious wardrobe strings, refusals, malformed outputs, ownership, latency and cost. For calendar intent also evaluate ambiguous dates/times, DST, malicious event titles and unsupported requests. The synthetic offline corpus at `evals/intent_cases.jsonl` and mocked transport tests are development evidence only, not held-out model-quality evidence. These tests do not demonstrate model quality or prompt-injection resistance.
+5. Complete identity/session-host integration and the above operational/legal review before allowing authenticated paid traffic. No live provider call, credential, spend approval, or deployment is present in this slice.
 
 ## Optional OpenAI adapter
 
@@ -54,9 +54,52 @@ A trusted server integration can construct the adapter from secure server enviro
 
 ```text
 AI_PROVIDER_ENABLED=false  # default; set true only after activation gates
+AI_OUTFIT_RANKING_ENABLED=false  # separate outfit-ranker gate; default off
 AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; request count, not dollars
 OPENAI_API_KEY=<server-side secret>
 OPENAI_MODEL=<supported model ID>
 ```
 
-Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flag false until per-request consent and authenticated UI connection, approved budget, and an intentionally configured positive request limit are ready. The endpoint still does not connect to the browser.
+Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; this user authorized integration development but has not approved paid traffic. Keep the flags false until a trusted identity/session host, approved budget, deliberate positive request limit and operational safeguards are ready. Calendar chat has no browser send flow; the LP-107C2 wardrobe recommendation flow is connected to the account section of the wardrobe page when a host injects a session callback.
+
+## Model-backed account-wardrobe outfit ranking (LP-107C2)
+
+`POST /v1/wardrobe/outfit-recommendations` is a distinct authenticated endpoint
+for account-owned wardrobe data. It requires `share_wardrobe_with_ai: true` on
+each request and a trusted server setting `AI_OUTFIT_RANKING_ENABLED=true`.
+That setting defaults to false and is independent from calendar intent's
+`AI_PROVIDER_ENABLED`. Either enabled provider path requires the same
+server-side `OPENAI_API_KEY` and explicit `OPENAI_MODEL`; both share
+`AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT`, a request-count limit (default zero), not
+a dollar cap.
+
+After authentication, explicit consent, feature-gate validation and atomic
+quota admission, the server reads only that owner's wardrobe and preferences.
+The pre-provider candidate builder admits at most 100 complete saved outfits
+with available, category-correct garments eligible for the selected occasion.
+Only the occasion, candidate IDs/names/garment slots/categories/names/colors,
+and explicitly saved preferred colors are sent to the provider. It receives no
+owner, plan, calendar, revision, meal-preference, free-form style-preference, or
+secret values. Those strings remain untrusted data, not instructions. A missing
+eligible outfit returns a typed clarification without a provider call.
+
+The model can return one to three candidate IDs only. The server checks strict
+shape, uniqueness and membership in the exact in-memory candidate set and wraps
+the validated result with trusted wardrobe and preference revisions. Unknown,
+duplicate, malformed, refused or failed output returns a sanitized error. The
+route has no plan-write path: returned recommendations are inert, and adding
+one to a calendar event still requires the separate existing preview and
+confirmation flow. The result explicitly says what data grounded it and that
+nothing was added to a plan.
+
+This implementation is separate from the device-only rule-based wardrobe
+suggestion panel. The account section of `apps/web/wardrobe.html` has a clear
+per-request consent action and treats results as inert suggestions; it verifies
+snapshot revisions and checks that each result still matches an available,
+occasion-eligible, category-correct saved outfit. Clarifications carry the same
+revision checks. The integration does not prove model quality or prompt-injection
+resistance, and tests make no live provider request. Before paid use, the trusted
+identity/session host, server secret, approved spend budget, positive request
+limit, distributed abuse controls, retention/deletion policy, and held-out
+quality/cost/latency/adversarial evaluations are still required. See
+[`decision 0004`](decisions/0004-outfit-ranking-data-consent.md).

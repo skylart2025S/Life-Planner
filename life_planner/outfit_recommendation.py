@@ -50,6 +50,7 @@ class OutfitCandidateSet:
     # not supply an account-preference snapshot.
     preference_revision: int | None = None
     provenance: str = "Not personalized: no saved preference snapshot was supplied."
+    preferred_colors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,7 @@ def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str, prefere
     if len(candidates) > MAX_CANDIDATES:
         raise InvalidRecommendation("Too many outfit candidates")
     preference_revision = None
+    preferred_colors = ()
     provenance = "Not personalized: no saved preference snapshot was supplied."
     if preferences is not None:
         preference_revision, preferred_colors = _saved_color_preferences(preferences)
@@ -225,7 +227,8 @@ def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str, prefere
             provenance = "Not personalized: saved preferred colors are empty."
 
     candidate_set = OutfitCandidateSet(
-        snapshot.revision, occasion, tuple(candidates), preference_revision, provenance
+        snapshot.revision, occasion, tuple(candidates), preference_revision, provenance,
+        tuple(preferred_colors),
     )
     if not candidates:
         return MissingOutfitContext(

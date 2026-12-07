@@ -10,6 +10,7 @@
  * @typedef {{plan_id: string, proposal_id: string, base_revision: number, changes: Array<object>, explanation: string}} Proposal
  * @typedef {{plan_id: string, proposal_id: string, applied_revision: number}} ApplyResult
  * @typedef {{type: 'clarification', question: string}|{type: 'unsupported', reason: string}|({type: 'proposal'} & Proposal)} ChatIntentResult
+ * @typedef {{type: 'clarification', question: string, wardrobe_revision: number, preference_revision: number}|{type: 'recommendations', wardrobe_revision: number, preference_revision: number, candidates: Array<{id: string, name: string, items: Array<{slot: string, garment_id: string, name: string, color: string}>}>, provenance: string}} OutfitRecommendationResult
  */
 
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -18,6 +19,8 @@ const MAX_REQUEST_BYTES = 65_536;
 const SAFE_ERROR_CODES = new Set([
   'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict', 'wardrobe_conflict',
   'preferences_conflict',
+  'outfit_recommendations_unavailable',
+  'outfit_context_changed',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
   'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
 ]);
@@ -29,6 +32,8 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['plan_conflict', 'The plan changed or conflicts with this request. Reload it and try again.'],
   ['wardrobe_conflict', 'The account wardrobe changed. Reload it before importing again.'],
   ['preferences_conflict', 'Account preferences changed. Reload them before saving again.'],
+  ['outfit_recommendations_unavailable', 'AI outfit recommendations are temporarily unavailable.'],
+  ['outfit_context_changed', 'The account wardrobe or saved preferences changed. Reload before trying again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
   ['ai_unavailable', 'AI planning is temporarily unavailable.'],
   ['intent_unavailable', 'AI planning is temporarily unavailable.'],
@@ -156,6 +161,7 @@ function validatePlan(value) {
 }
 const WARDROBE_CATEGORIES = new Set(['top', 'bottom', 'one-piece', 'shoes', 'layer']);
 const WARDROBE_OCCASIONS = new Set(['casual', 'work', 'workout', 'any']);
+const OUTFIT_RECOMMENDATION_OCCASIONS = new Set(['casual', 'work', 'workout']);
 const WARDROBE_SLOTS = new Set(['top', 'bottom', 'onePiece', 'shoes', 'layer']);
 function validateWardrobeGarment(value) {
   hasKeys(value, ['id', 'name', 'category', 'color', 'occasion', 'available']);
@@ -216,6 +222,46 @@ function validatePreferences(value) {
   if (!Number.isSafeInteger(value.revision) || value.revision < 0) responseFailure();
   validatePreferenceGroup(value.meal, MEAL_PREFERENCE_FIELDS);
   validatePreferenceGroup(value.wardrobe, WARDROBE_PREFERENCE_FIELDS);
+  return value;
+}
+function validateOutfitRecommendations(value) {
+  if (value && value.type === 'clarification') {
+    hasKeys(value, ['type', 'question', 'wardrobe_revision', 'preference_revision']);
+    if (typeof value.question !== 'string' || !value.question.trim() || value.question.length > 500 ||
+        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value.question) ||
+        !Number.isSafeInteger(value.wardrobe_revision) || value.wardrobe_revision < 0 ||
+        !Number.isSafeInteger(value.preference_revision) || value.preference_revision < 0) responseFailure();
+    return value;
+  }
+  hasKeys(value, ['type', 'wardrobe_revision', 'preference_revision', 'candidates', 'provenance']);
+  if (value.type !== 'recommendations' || !Number.isSafeInteger(value.wardrobe_revision) || value.wardrobe_revision < 0 ||
+      !Number.isSafeInteger(value.preference_revision) || value.preference_revision < 0 ||
+      !Array.isArray(value.candidates) || value.candidates.length < 1 || value.candidates.length > 3 ||
+      typeof value.provenance !== 'string' || !value.provenance.trim() || value.provenance.length > 500 ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value.provenance)) responseFailure();
+  const candidateIds = new Set();
+  for (const candidate of value.candidates) {
+    hasKeys(candidate, ['id', 'name', 'items']);
+    if (typeof candidate.id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(candidate.id) || candidateIds.has(candidate.id) ||
+        typeof candidate.name !== 'string' || !candidate.name.trim() || candidate.name !== candidate.name.trim() ||
+        candidate.name.length > 80 || /[\u0000-\u001f\u007f]/.test(candidate.name) ||
+        !Array.isArray(candidate.items) || candidate.items.length < 1 || candidate.items.length > 5) responseFailure();
+    candidateIds.add(candidate.id);
+    const slots = new Set(), garmentIds = new Set();
+    for (const item of candidate.items) {
+      hasKeys(item, ['slot', 'garment_id', 'name', 'color']);
+      if (!WARDROBE_SLOTS.has(item.slot) || slots.has(item.slot) ||
+          typeof item.garment_id !== 'string' || !/^[A-Za-z0-9-]{1,64}$/.test(item.garment_id) || garmentIds.has(item.garment_id) ||
+          typeof item.name !== 'string' || !item.name.trim() || item.name !== item.name.trim() || item.name.length > 80 ||
+          /[\u0000-\u001f\u007f]/.test(item.name) || typeof item.color !== 'string' || !item.color.trim() ||
+          item.color !== item.color.trim() || item.color.length > 40 || /[\u0000-\u001f\u007f]/.test(item.color)) responseFailure();
+      slots.add(item.slot); garmentIds.add(item.garment_id);
+    }
+    const complete = slots.has('shoes') && (slots.has('onePiece')
+      ? !slots.has('top') && !slots.has('bottom')
+      : slots.has('top') && slots.has('bottom'));
+    if (!complete) responseFailure();
+  }
   return value;
 }
 function validatePreferenceWrite(value, expectedRevision) {
@@ -293,6 +339,7 @@ function validateResult(kind, value) {
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
       validateOutfitSnapshot(value.snapshot);
       break;
+    case 'outfit-recommendations': validateOutfitRecommendations(value); break;
     case 'chat':
       if (value && value.type === 'clarification') {
         hasKeys(value, ['type', 'question']);
@@ -497,6 +544,18 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       return request('/v1/wardrobe', { method: 'PUT', body: {
         expected_revision: expectedRevision, garments: candidate.garments, outfits: candidate.outfits,
       }, signal, expected: 'wardrobe' });
+    },
+    /** @returns {Promise<OutfitRecommendationResult>} Ask to rank eligible saved outfits after per-request consent. */
+    recommendOutfits({ occasion, shareWardrobeWithAI, signal } = {}) {
+      if (shareWardrobeWithAI !== true) {
+        throw new ApiClientError('Choose to share the saved wardrobe for this request before continuing.', { kind: 'consent' });
+      }
+      if (!OUTFIT_RECOMMENDATION_OCCASIONS.has(occasion)) {
+        throw new ApiClientError('Choose a valid occasion for outfit recommendations.', { kind: 'request' });
+      }
+      return request('/v1/wardrobe/outfit-recommendations', {
+        method: 'POST', body: { occasion, share_wardrobe_with_ai: true }, signal, expected: 'outfit-recommendations',
+      });
     },
     /** Read explicitly entered account preferences. This does not share them with AI. */
     getPreferences(options = {}) {
