@@ -6,6 +6,11 @@
     return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
   }
 
+  function localDateTimeValue(date) {
+    const pad = value => String(value).padStart(2, '0');
+    return `${localDateValue(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+
   function rangeForDate(value) {
     if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('Choose a valid date to open a saved plan.');
     const [year, month, day] = value.split('-').map(Number);
@@ -34,9 +39,31 @@
     const list = document.getElementById('owned-plans-list');
     const dateInput = document.getElementById('owned-plan-week');
     const detail = document.getElementById('owned-plan-detail');
+    const createSection = document.getElementById('owned-plan-create');
+    const createForm = document.getElementById('owned-plan-create-form');
+    const createTitle = document.getElementById('owned-plan-create-name');
+    const createKind = document.getElementById('owned-plan-create-kind');
+    const createStart = document.getElementById('owned-plan-create-start');
+    const createEnd = document.getElementById('owned-plan-create-end');
+    const createFixed = document.getElementById('owned-plan-create-fixed');
+    const createButton = document.getElementById('owned-plan-create-preview-button');
+    const createPreview = document.getElementById('owned-plan-create-preview');
     dateInput.value = localDateValue(new Date());
+    resetCreateForm();
     let controller = null;
     let hadConnectedSession = false;
+
+    function resetCreateForm() {
+      const start = new Date();
+      start.setHours(start.getHours() + 1, 0, 0, 0);
+      const end = new Date(start.getTime() + 60 * 60 * 1000);
+      createTitle.value = '';
+      createKind.value = 'personal';
+      createStart.value = localDateTimeValue(start);
+      createEnd.value = localDateTimeValue(end);
+      createFixed.checked = false;
+      createPreview.replaceChildren();
+    }
 
     function el(tag, text, className) {
       const node = document.createElement(tag);
@@ -193,9 +220,50 @@
       return section;
     }
 
+    function renderCreatePreview(state) {
+      const preview = state.createPreview;
+      createPreview.replaceChildren();
+      if (!preview) return;
+      const section = el('section', undefined, 'owned-plan-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-create-preview-title');
+      const heading = el('h4', state.createOutcomeUncertain ? 'Check your account-plan save' : 'Review your first account plan');
+      heading.id = 'owned-plan-create-preview-title';
+      section.append(heading);
+      section.append(el('p', 'This preview contains one event. Confirming sends it to your account. The separate calendar on this device is untouched.', 'calendar-caption'));
+      section.append(el('strong', preview.title));
+      section.append(el('span', `${preview.kind} · ${formatTime(preview.start)}–${formatTime(preview.end)}`));
+      section.append(el('p', preview.fixed ? 'Fixed-time event.' : 'Event time may be changed later.', 'calendar-caption'));
+      if (state.createOutcomeUncertain) {
+        section.append(el('p', 'The save result is uncertain. Confirm again to check this same account plan before retrying the save.', 'calendar-caption'));
+      }
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.creating ? 'Saving account plan…' : state.createOutcomeUncertain ? 'Check and retry this save' : 'Confirm and save account plan', 'primary-button');
+      confirm.type = 'button';
+      confirm.disabled = !!state.creating;
+      confirm.addEventListener('click', () => controller?.confirmCreate({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel preview', 'cancel-button');
+      cancel.type = 'button';
+      cancel.disabled = !!state.creating || !!state.createOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        if (controller?.cancelCreate()) {
+          status.textContent = 'Preview canceled. No account plan was saved.';
+          createTitle.focus();
+        }
+      });
+      actions.append(confirm, cancel);
+      section.append(actions);
+      createPreview.append(section);
+    }
+
     function render(state) {
       list.replaceChildren();
       detail.replaceChildren();
+      if (state.status === 'unauthenticated') {
+        createPreview.replaceChildren();
+        resetCreateForm();
+        hideAndClearAccountPlans(state.error?.message || 'Sign in again to view account plans.');
+        return;
+      }
       const messages = {
         unconfigured: 'Account sign-in is not configured here. No account request has been made.',
         idle: 'Choose Load account plans to request the list for this sign-in.',
@@ -216,16 +284,24 @@
       status.textContent = messages[state.status] || 'Account plans are read-only here.';
       if (state.status === 'error' || state.status === 'unauthenticated' || state.error) status.setAttribute('role', 'alert');
       else status.setAttribute('role', 'status');
-      loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
-      wardrobeButton.disabled = state.outfitLoading || state.attachingOutfit || state.previewing || state.applying || !!state.previewProposal || !!state.outfitPreview || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
+      const createLocked = !!state.createPreview || !!state.creating || !!state.createOutcomeUncertain;
+      loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
+      wardrobeButton.disabled = state.outfitLoading || state.attachingOutfit || state.previewing || state.applying || !!state.previewProposal || !!state.outfitPreview || state.applyOutcomeUncertain || state.outfitOutcomeUncertain || createLocked;
       wardrobeButton.textContent = state.wardrobe
         ? `Refresh account wardrobe${state.wardrobeStale ? ' (out of date)' : ` · revision ${state.wardrobe.revision}`}`
         : state.outfitLoading ? 'Loading account wardrobe…' : 'Load account wardrobe';
       moreButton.hidden = !state.nextAfter;
-      moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
+      moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
       if (state.loadingMore) moreButton.textContent = 'Loading…';
       else moreButton.textContent = 'Load more plans';
-      dateInput.disabled = state.selecting || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
+      dateInput.disabled = state.selecting || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
+      const hasPlans = (state.plans || []).length > 0;
+      createSection.hidden = hasPlans || (state.status !== 'empty' && !state.createPreview);
+      const formLocked = createLocked || !!state.selecting || !!state.previewing || !!state.applying;
+      for (const field of [createTitle, createKind, createStart, createEnd, createFixed]) field.disabled = formLocked;
+      createButton.disabled = formLocked;
+      createButton.textContent = state.creating ? 'Preparing account-plan preview…' : 'Preview new account plan';
+      renderCreatePreview(state);
 
       for (const plan of state.plans || []) {
         const item = el('li');
@@ -233,7 +309,7 @@
         button.type = 'button';
         button.className = 'owned-plan-choice';
         button.setAttribute('aria-pressed', String(state.selectedPlan?.plan_id === plan.plan_id));
-        button.disabled = !!state.selecting || !!state.previewing || !!state.applying || !!state.previewProposal || state.applyOutcomeUncertain;
+        button.disabled = !!state.selecting || !!state.previewing || !!state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
         button.addEventListener('click', () => controller.selectPlan(plan.plan_id).catch(() => {}));
         item.append(button);
         list.append(item);
@@ -261,6 +337,8 @@
     function hideAndClearAccountPlans(message) {
       list.replaceChildren();
       detail.replaceChildren();
+      createPreview.replaceChildren();
+      resetCreateForm();
       status.textContent = '';
       moreButton.hidden = true;
       controls.hidden = true;
@@ -271,6 +349,7 @@
     function connectSession() {
       controller?.destroy();
       controller = null;
+      resetCreateForm();
       const session = window.LifePlannerSessionProvider;
       if (!session || typeof session.getAccessToken !== 'function' || !window.LifePlannerApiClient || !window.LifePlannerOwnedPlanBrowser) {
         hideAndClearAccountPlans(hadConnectedSession
@@ -292,6 +371,7 @@
       }
       controller = window.LifePlannerOwnedPlanBrowser.createController({
         apiClient,
+        getAccessToken: () => session.getAccessToken(),
         getRange: () => rangeForDate(dateInput.value),
         onState: render
       });
@@ -304,6 +384,24 @@
     loadButton.addEventListener('click', () => controller?.refresh().catch(() => {}));
     wardrobeButton.addEventListener('click', () => controller?.loadWardrobe().catch(() => {}));
     moreButton.addEventListener('click', () => controller?.loadMore().catch(() => {}));
+    createForm.addEventListener('submit', event => {
+      event.preventDefault();
+      try {
+        const start = window.CalendarDomain.localToISO(createStart.value);
+        const end = window.CalendarDomain.localToISO(createEnd.value);
+        if (Date.parse(end) <= Date.parse(start)) throw new Error('Choose an end time after the start time.');
+        controller?.previewCreate({
+          title: createTitle.value.trim(),
+          kind: createKind.value,
+          start,
+          end,
+          fixed: createFixed.checked
+        }).catch(() => {});
+      } catch (error) {
+        status.textContent = error?.message || 'Choose valid local start and end times.';
+        status.setAttribute('role', 'alert');
+      }
+    });
     dateInput.addEventListener('change', () => {
       const selectedPlanId = controller?.getState().selectedPlan?.plan_id;
       if (selectedPlanId) controller.selectPlan(selectedPlanId).catch(() => {});

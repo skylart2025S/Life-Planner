@@ -18,6 +18,8 @@ const SAFE_ERRORS = Object.freeze({
   savedReload: 'The move was saved to your account, but the selected plan could not be reloaded. Reopen the plan to check its latest state; the move will not be applied again.',
   savedReloadAuth: 'The move was saved to your account, but your sign-in ended before the plan could be reloaded. Sign in again to verify the latest state; the move will not be applied again.',
   outfitSavedReload: 'The outfit was attached to your account plan, but the latest plan could not be reloaded. Reopen it to verify; the outfit will not be attached again.',
+  createConflict: 'A plan with this identifier already exists with different contents. Nothing was overwritten.',
+  createUncertain: 'The create result is uncertain. Retry to check the account plan before sending the same create again.',
 });
 
 function isRecord(value) {
@@ -50,6 +52,29 @@ function validatedRange(range) {
     throw new TypeError('A valid RFC3339 range with to after from is required.');
   }
   return Object.freeze({ from: range.from, to: range.to });
+}
+
+function validatedCreateDraft(draft) {
+  if (!isRecord(draft) || Object.keys(draft).some(key => !['title', 'kind', 'start', 'end', 'fixed'].includes(key)) ||
+      typeof draft.title !== 'string' || draft.title.length < 1 || draft.title.length > 200 || /[\x00-\x1f\x7f]/.test(draft.title) ||
+      typeof draft.kind !== 'string' || draft.kind.length < 1 || draft.kind.length > 32 || /[\x00-\x1f\x7f]/.test(draft.kind) ||
+      !validRfc3339(draft.start) || !validRfc3339(draft.end) || Date.parse(draft.end) <= Date.parse(draft.start) ||
+      Date.parse(draft.end) - Date.parse(draft.start) > 31 * 24 * 60 * 60 * 1000 ||
+      (Object.hasOwn(draft, 'fixed') && typeof draft.fixed !== 'boolean')) {
+    throw new TypeError('Provide one valid plan event with a strict RFC3339 start and end.');
+  }
+  return Object.freeze({ title: draft.title, kind: draft.kind, start: draft.start, end: draft.end,
+    fixed: draft.fixed === true });
+}
+
+function createPayloadMatches(planValue, planId, draft, itemId) {
+  let plan;
+  try { plan = normalizePlan(planValue, planId); } catch { return false; }
+  if (plan.items.length !== 1) return false;
+  const item = plan.items[0];
+  return item.id === itemId && item.title === draft.title && item.kind === draft.kind &&
+    Date.parse(item.start) === Date.parse(draft.start) && Date.parse(item.end) === Date.parse(draft.end) &&
+    item.linked_to === null && item.fixed === draft.fixed;
 }
 
 function safeError(error) {
@@ -244,13 +269,14 @@ function makeConfirmationKey(createKey) {
   return key;
 }
 
-function createController({ apiClient, getRange, onState, createIdempotencyKey } = {}) {
+function createController({ apiClient, getRange, onState, createIdempotencyKey, getAccessToken } = {}) {
   if (apiClient != null && (!isRecord(apiClient) || typeof apiClient.listPlans !== 'function' || typeof apiClient.readPlan !== 'function')) {
     throw new TypeError('apiClient must be an already-constructed read-capable API client.');
   }
   if (getRange !== undefined && typeof getRange !== 'function') throw new TypeError('getRange must be a function.');
   if (onState !== undefined && typeof onState !== 'function') throw new TypeError('onState must be a function.');
   if (createIdempotencyKey !== undefined && typeof createIdempotencyKey !== 'function') throw new TypeError('createIdempotencyKey must be a function.');
+  if (getAccessToken !== undefined && typeof getAccessToken !== 'function') throw new TypeError('getAccessToken must be a function.');
   const newKey = createIdempotencyKey || (() => {
     if (typeof globalThis.crypto?.randomUUID !== 'function') throw new Error('Secure random identifiers are unavailable.');
     return globalThis.crypto.randomUUID();
@@ -278,6 +304,10 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     previewing: false,
     applying: false,
     applyOutcomeUncertain: false,
+    createPreview: null,
+    creating: false,
+    createOutcomeUncertain: false,
+    createSaved: null,
     notice: null,
     outfitPreview: null,
     outfitLoading: false,
@@ -326,7 +356,9 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
         wardrobe: null, wardrobeStale: false, outfitPreview: null, outfitLoading: false,
         attachingOutfit: false, outfitOutcomeUncertain: false,
         moveDraft: null, previewProposal: null, previewing: false, applying: false,
-        applyOutcomeUncertain: false, error: normalized, loadingMore: false, selecting: false,
+        applyOutcomeUncertain: false, createPreview: null, creating: false,
+        createOutcomeUncertain: false, createSaved: null,
+        error: normalized, loadingMore: false, selecting: false,
       });
       return false;
     }
@@ -361,7 +393,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function refresh() {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     const operation = startOperation();
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
@@ -379,8 +411,165 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     } finally { finish(operation); }
   }
 
+  async function createSessionAvailable(operation) {
+    if (typeof getAccessToken !== 'function') {
+      publishFailure(operation, { kind: 'auth' }, state);
+      return false;
+    }
+    let token;
+    try { token = await getAccessToken(); }
+    catch (error) {
+      if (current(operation)) publishFailure(operation, { kind: 'auth', cause: error }, state);
+      return false;
+    }
+    if (!current(operation)) return false;
+    if (typeof token !== 'string' || token.trim().length === 0) {
+      publishFailure(operation, { kind: 'auth' }, state);
+      return false;
+    }
+    return true;
+  }
+
+  function createConflict() {
+    pendingApplyKey = null;
+    applyOutcomeUncertain = false;
+    pendingOutfitKey = null;
+    outfitOutcomeUncertain = false;
+    publish({ ...state, createPreview: null, creating: false, createOutcomeUncertain: false,
+      createSaved: null, error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.createConflict }),
+      notice: SAFE_ERRORS.createConflict });
+    return false;
+  }
+
+  function completeCreate(planValue, preview) {
+    if (!createPayloadMatches(planValue, preview.planId, preview, preview.itemId)) {
+      publish({ ...state, creating: false, createOutcomeUncertain: true,
+        error: Object.freeze({ kind: 'response', message: SAFE_ERRORS.createUncertain }),
+        notice: SAFE_ERRORS.createUncertain });
+      return false;
+    }
+    const plan = normalizePlan(planValue, preview.planId);
+    const plansById = new Map(state.plans.map(summary => [summary.plan_id, summary]));
+    plansById.set(preview.planId, { plan_id: preview.planId, revision: plan.revision });
+    publish({ ...state, status: 'selection', plans: Array.from(plansById.values()),
+      selectedPlan: plan, createPreview: null, creating: false, createOutcomeUncertain: false,
+      createSaved: Object.freeze({ plan_id: plan.plan_id, revision: plan.revision }),
+      error: null, notice: 'The plan and its first event were saved to your account.' });
+    return true;
+  }
+
+  function notFound(error) {
+    return Boolean(error && (error.status === 404 || error.code === 'not_found'));
+  }
+
+  async function reconcileCreate(operation, preview) {
+    let existing;
+    try {
+      existing = await apiClient.readPlan(preview.planId,
+        { from: preview.start, to: preview.end, signal: operation.signal });
+    } catch (error) {
+      if (!current(operation)) return 'stale';
+      if (safeError(error).kind === 'auth') {
+        publishFailure(operation, error, { plans: [], nextAfter: null });
+        return 'stale';
+      }
+      if (notFound(error)) return 'absent';
+      publish({ ...state, creating: false, createOutcomeUncertain: true,
+        error: safeError(error), notice: SAFE_ERRORS.createUncertain });
+      return 'uncertain';
+    }
+    if (!current(operation)) return 'stale';
+    if (createPayloadMatches(existing, preview.planId, preview, preview.itemId)) {
+      completeCreate(existing, preview);
+      return 'saved';
+    }
+    createConflict();
+    return 'conflict';
+  }
+
+  async function previewCreate(draft) {
+    if (!apiClient || typeof apiClient.createPlan !== 'function' || typeof apiClient.readPlan !== 'function' ||
+        destroyed || state.creating || state.createPreview || state.createOutcomeUncertain || state.applying ||
+        state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview ||
+        applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    let validated;
+    try { validated = validatedCreateDraft(draft); }
+    catch {
+      publish({ ...state, error: Object.freeze({ kind: 'request', message: SAFE_ERRORS.request }) });
+      return false;
+    }
+    const operation = startOperation();
+    publish({ ...state, error: null, createSaved: null });
+    if (!await createSessionAvailable(operation)) { finish(operation); return false; }
+    let planId, itemId;
+    try {
+      planId = newKey();
+      itemId = newKey();
+      if (!validId(planId) || !validId(itemId) || planId === itemId) throw new Error('Invalid generated ID');
+    } catch {
+      if (current(operation)) publish({ ...state, error: Object.freeze({ kind: 'request', message: SAFE_ERRORS.request }) });
+      return false;
+    } finally { finish(operation); }
+    publish({ ...state, createPreview: Object.freeze({ planId, itemId, ...validated }),
+      createOutcomeUncertain: false, createSaved: null, error: null,
+      notice: 'Review this first event before creating the account plan.' });
+    return true;
+  }
+
+  function cancelCreate() {
+    if (destroyed || state.creating || state.createOutcomeUncertain || !state.createPreview) return false;
+    publish({ ...state, createPreview: null, createSaved: null, error: null,
+      notice: 'Plan creation canceled. No account plan was changed.' });
+    return true;
+  }
+
+  async function confirmCreate({ confirmed } = {}) {
+    if (confirmed !== true) {
+      publish({ ...state, error: Object.freeze({ kind: 'consent', message: 'Confirm the first-event preview before creating the account plan.' }) });
+      return false;
+    }
+    const preview = state.createPreview;
+    if (!apiClient || typeof apiClient.createPlan !== 'function' || typeof apiClient.readPlan !== 'function' ||
+        destroyed || !preview || state.creating || state.applying || state.attachingOutfit ||
+        state.previewing || !createPayloadMatches({ plan_id: preview.planId, revision: 0,
+          items: [{ id: preview.itemId, title: preview.title, kind: preview.kind, start: preview.start,
+            end: preview.end, linked_to: null, fixed: preview.fixed }] }, preview.planId, preview, preview.itemId)) return false;
+    const operation = startOperation();
+    const wasUncertain = state.createOutcomeUncertain;
+    publish({ ...state, error: null, creating: true });
+    if (!await createSessionAvailable(operation)) { finish(operation); return false; }
+    if (wasUncertain) {
+      const reconciled = await reconcileCreate(operation, preview);
+      if (reconciled !== 'absent') { finish(operation); return reconciled === 'saved'; }
+      if (!current(operation)) { finish(operation); return false; }
+      publish({ ...state, creating: true, createOutcomeUncertain: false, error: null });
+    }
+    const payload = { items: [{ id: preview.itemId, title: preview.title, kind: preview.kind,
+      start: preview.start, end: preview.end, linked_to: null, fixed: preview.fixed }] };
+    try {
+      const created = await apiClient.createPlan(preview.planId, payload, { signal: operation.signal });
+      if (!current(operation)) return false;
+      return completeCreate(created, preview);
+    } catch (error) {
+      if (!current(operation)) return false;
+      if (safeError(error).kind === 'auth') {
+        publishFailure(operation, error, { plans: [], nextAfter: null });
+        return false;
+      }
+      if (error && (error.status === 409 || error.code === 'plan_exists' || error.kind === 'conflict')) {
+        const reconciled = await reconcileCreate(operation, preview);
+        if (reconciled === 'saved') return true;
+        if (reconciled === 'conflict') return false;
+        if (reconciled === 'absent') return createConflict();
+      }
+      publish({ ...state, creating: false, createOutcomeUncertain: true,
+        error: safeError(error), notice: SAFE_ERRORS.createUncertain });
+      return false;
+    } finally { finish(operation); }
+  }
+
   async function loadMore() {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
     const after = state.nextAfter;
     const priorPlans = state.plans;
     const selectedPlan = state.selectedPlan;
@@ -400,7 +589,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function selectPlan(planId, suppliedRange) {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (!validId(planId) || !state.plans.some(plan => plan.plan_id === planId)) return false;
     let range;
     try {
@@ -428,7 +617,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   async function loadWardrobe() {
-    if (!apiClient || typeof apiClient.getWardrobe !== 'function' || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitLoading || state.outfitPreview || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || typeof apiClient.getWardrobe !== 'function' || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     const operation = startOperation();
     pendingOutfitKey = null;
     outfitOutcomeUncertain = false;
@@ -451,7 +640,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   async function previewOutfit(itemId, outfitId, occasion) {
     const plan = state.selectedPlan, wardrobe = state.wardrobe;
     if (!apiClient || typeof apiClient.attachOutfit !== 'function' || destroyed || !plan || !wardrobe || state.wardrobeStale ||
-        state.selecting || state.previewing || state.applying || state.attachingOutfit || state.outfitLoading || state.outfitPreview || outfitOutcomeUncertain) return false;
+        state.selecting || state.previewing || state.applying || state.attachingOutfit || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || outfitOutcomeUncertain) return false;
     const item = plan.items.find(candidate => candidate.id === itemId);
     if (!item || !validId(itemId)) {
       publish({ ...state, error: Object.freeze({ kind: 'request', message: 'Choose an event in the selected account plan.' }) });
@@ -563,7 +752,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
 
   async function previewMove(itemId, newStart) {
     const plan = state.selectedPlan;
-    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || state.attachingOutfit || !plan || state.previewProposal || state.outfitPreview || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || state.attachingOutfit || !plan || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (!validId(itemId) || !validRfc3339(newStart)) {
       publish({ ...state, error: Object.freeze({ kind: 'request', message: SAFE_ERRORS.request }) });
       return false;
@@ -719,7 +908,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
   }
 
   function clearSelection() {
-    if (destroyed || state.applying || state.attachingOutfit || state.previewing || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (destroyed || state.applying || state.attachingOutfit || state.previewing || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (activeController) activeController.abort();
     activeController = null;
     generation++;
@@ -728,7 +917,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     publish({ ...state, status: state.plans.length ? 'ready' : 'empty', selectedPlan: null, error: null, selecting: false, loadingMore: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false,
       outfitPreview: null, outfitLoading: false, attachingOutfit: false, outfitOutcomeUncertain: false,
-      applyOutcomeUncertain: false });
+      applyOutcomeUncertain: false, createPreview: null, createOutcomeUncertain: false, createSaved: null });
     return true;
   }
 
@@ -742,6 +931,14 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     generation++;
     if (activeController) activeController.abort();
     activeController = null;
+    state = Object.freeze({
+      status: 'unauthenticated', plans: Object.freeze([]), nextAfter: null, selectedPlan: null,
+      wardrobe: null, wardrobeStale: false, error: Object.freeze({ kind: 'auth', message: SAFE_ERRORS.auth }),
+      loadingMore: false, selecting: false, moveDraft: null, previewProposal: null, previewing: false,
+      applying: false, applyOutcomeUncertain: false, createPreview: null, creating: false,
+      createOutcomeUncertain: false, createSaved: null, notice: null, outfitPreview: null,
+      outfitLoading: false, attachingOutfit: false, outfitOutcomeUncertain: false,
+    });
   }
 
   if (!apiClient) {
@@ -751,7 +948,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey }
     try { onState(state); } catch { /* Ignore view errors. */ }
   }
 
-  return Object.freeze({ getState: () => state, refresh, loadMore, selectPlan, previewMove, cancelProposal, confirmProposal,
+  return Object.freeze({ getState: () => state, refresh, loadMore, selectPlan, previewCreate, cancelCreate, confirmCreate, previewMove, cancelProposal, confirmProposal,
     loadWardrobe, previewOutfit, cancelOutfitPreview, confirmOutfit, clearSelection, destroy });
 }
 

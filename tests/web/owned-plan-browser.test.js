@@ -50,6 +50,14 @@ function outfitSnapshot(revision = 4) {
   ] };
 }
 
+const createDraft = Object.freeze({ title: 'Book appointment', kind: 'task',
+  start: '2026-12-03T10:00:00Z', end: '2026-12-03T11:00:00Z', fixed: false });
+
+function createdPlan(planId, itemId, draft = createDraft, revision = 0) {
+  return { plan_id: planId, revision, items: [{ id: itemId, title: draft.title, kind: draft.kind,
+    start: draft.start, end: draft.end, linked_to: null, fixed: draft.fixed }] };
+}
+
 async function selectedPlanController(apiClient, options = {}) {
   const controller = createController({ apiClient, getRange: () => range, ...options });
   await controller.refresh();
@@ -544,4 +552,207 @@ test('controller rejects incomplete or category-mismatched historical outfit sna
     assert.equal(controller.getState().error.kind, 'response');
     controller.destroy();
   }
+});
+
+test('account-plan creation makes no request without an authenticated session', async () => {
+  const calls = [];
+  const controller = createController({
+    apiClient: {
+      async listPlans() { calls.push('list'); return { plans: [], next_after: null }; },
+      async readPlan() { calls.push('read'); throw new Error('not expected'); },
+      async createPlan() { calls.push('create'); throw new Error('not expected'); },
+    },
+    getAccessToken: () => null,
+  });
+  assert.equal(await controller.previewCreate(createDraft), false);
+  assert.equal(controller.getState().status, 'unauthenticated');
+  assert.equal(controller.getState().createPreview, null);
+  assert.deepEqual(calls, []);
+  controller.destroy();
+});
+
+test('account-plan creation validates strict event details before token or API access', async () => {
+  let tokenCalls = 0, apiCalls = 0;
+  const controller = createController({
+    apiClient: {
+      async listPlans() { apiCalls++; return { plans: [], next_after: null }; },
+      async readPlan() { apiCalls++; throw new Error('not expected'); },
+      async createPlan() { apiCalls++; throw new Error('not expected'); },
+    },
+    getAccessToken: () => { tokenCalls++; return 'session'; },
+  });
+  const invalid = [
+    { ...createDraft, start: '2026-02-30T10:00:00Z' },
+    { ...createDraft, start: '2026-12-03T10:00:00' },
+    { ...createDraft, end: createDraft.start },
+    { ...createDraft, end: '2027-02-01T10:00:00Z' },
+    { ...createDraft, padding: true },
+    { ...createDraft, title: 'bad\u0000title' },
+    { ...createDraft, fixed: 'false' },
+  ];
+  for (const draft of invalid) assert.equal(await controller.previewCreate(draft), false);
+  assert.equal(tokenCalls, 0);
+  assert.equal(apiCalls, 0);
+  assert.equal(controller.getState().createPreview, null);
+  assert.equal(controller.getState().error.kind, 'request');
+  controller.destroy();
+});
+
+test('explicit create preview can be canceled without a request or device-calendar write', async () => {
+  let apiCalls = 0, storageWrites = 0;
+  const previousStorage = globalThis.localStorage;
+  globalThis.localStorage = { setItem() { storageWrites++; } };
+  try {
+    const controller = createController({
+      apiClient: {
+        async listPlans() { apiCalls++; return { plans: [], next_after: null }; },
+        async readPlan() { apiCalls++; throw new Error('not expected'); },
+        async createPlan() { apiCalls++; throw new Error('not expected'); },
+      },
+      getAccessToken: () => 'session',
+      createIdempotencyKey: (() => { let id = 0; return () => `stable-${++id}`; })(),
+    });
+    assert.equal(await controller.previewCreate(createDraft), true);
+    const preview = controller.getState().createPreview;
+    assert.deepEqual({ ...preview, planId: 'stable-1', itemId: 'stable-2' },
+      { planId: 'stable-1', itemId: 'stable-2', title: createDraft.title, kind: createDraft.kind,
+        start: createDraft.start, end: createDraft.end, fixed: false });
+    assert.equal(apiCalls, 0);
+    assert.equal(controller.cancelCreate(), true);
+    assert.equal(controller.getState().createPreview, null);
+    assert.match(controller.getState().notice, /canceled/i);
+    assert.equal(apiCalls, 0);
+    assert.equal(storageWrites, 0);
+    controller.destroy();
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = previousStorage;
+  }
+});
+
+test('confirmed account plan is saved with one explicit event and can be reopened', async () => {
+  const calls = [];
+  let saved = null;
+  const apiClient = {
+    async listPlans() { return { plans: saved ? [{ plan_id: saved.plan_id, revision: saved.revision }] : [], next_after: null }; },
+    async readPlan(id, options) { calls.push(['read', id, options]); if (!saved) throw Object.assign(new Error('missing'), { status: 404, code: 'not_found' }); return saved; },
+    async createPlan(id, payload, options) { calls.push(['create', id, payload, options]); saved = createdPlan(id, payload.items[0].id, { ...payload.items[0] }); return saved; },
+  };
+  const controller = createController({ apiClient, getAccessToken: () => 'session',
+    getRange: () => ({ from: createDraft.start, to: createDraft.end }),
+    createIdempotencyKey: (() => { let id = 0; return () => `create-${++id}`; })(),
+  });
+  await controller.refresh();
+  assert.equal(await controller.previewCreate(createDraft), true);
+  assert.equal(await controller.confirmCreate({ confirmed: false }), false);
+  assert.equal(calls.length, 0);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), true);
+  assert.equal(calls.filter(call => call[0] === 'create').length, 1);
+  const [_, planId, payload, options] = calls.find(call => call[0] === 'create');
+  const state = controller.getState();
+  assert.equal(payload.items.length, 1);
+  assert.equal(planId, 'create-1');
+  assert.equal(payload.items[0].id, 'create-2');
+  assert.equal(payload.items[0].linked_to, null);
+  assert.equal(options.signal instanceof AbortSignal, true);
+  assert.equal(Object.hasOwn(options, 'idempotencyKey'), false, 'create API has no Idempotency-Key contract');
+  assert.equal(state.createPreview, null);
+  assert.deepEqual(state.createSaved, { plan_id: planId, revision: 0 });
+  assert.equal(state.selectedPlan.plan_id, planId);
+  assert.equal(await controller.selectPlan(planId), true);
+  assert.equal(controller.getState().selectedPlan.items[0].title, createDraft.title);
+  assert.equal(calls.filter(call => call[0] === 'read').length, 1);
+  controller.destroy();
+});
+
+test('uncertain create retries with stable plan and event IDs after read confirms absence', async () => {
+  const creates = [], reads = [];
+  let attempt = 0;
+  const controller = createController({
+    apiClient: {
+      async listPlans() { return { plans: [], next_after: null }; },
+      async readPlan(id, options) { reads.push([id, options]); throw Object.assign(new Error('missing'), { status: 404, code: 'not_found' }); },
+      async createPlan(id, payload) {
+        creates.push([id, payload]); attempt++;
+        if (attempt === 1) throw Object.assign(new Error('connection lost'), { kind: 'network' });
+        return createdPlan(id, payload.items[0].id, { ...payload.items[0] });
+      },
+    },
+    getAccessToken: () => 'session',
+    createIdempotencyKey: (() => { let id = 0; return () => `stable-${++id}`; })(),
+  });
+  assert.equal(await controller.previewCreate(createDraft), true);
+  const original = controller.getState().createPreview;
+  assert.equal(await controller.confirmCreate({ confirmed: true }), false);
+  assert.equal(controller.getState().createOutcomeUncertain, true);
+  assert.deepEqual(controller.getState().createPreview, original);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), true);
+  assert.equal(reads.length, 1);
+  assert.equal(creates.length, 2);
+  assert.equal(creates[0][0], creates[1][0]);
+  assert.equal(creates[0][1].items[0].id, creates[1][1].items[0].id);
+  assert.deepEqual(creates[0][1], creates[1][1]);
+  assert.deepEqual(controller.getState().createSaved, { plan_id: original.planId, revision: 0 });
+  controller.destroy();
+});
+
+test('lost create response is reconciled by read without duplicate POST; mismatched ID conflicts without overwrite', async () => {
+  const ids = ['plan-one', 'event-one', 'plan-two', 'event-two'];
+  let committed = null, creates = 0;
+  const controller = createController({
+    apiClient: {
+      async listPlans() { return { plans: [], next_after: null }; },
+      async readPlan(id) {
+        if (!committed) throw Object.assign(new Error('missing'), { status: 404, code: 'not_found' });
+        return { ...committed, plan_id: id };
+      },
+      async createPlan(id, payload) {
+        creates++;
+        committed = creates === 1 ? createdPlan(id, payload.items[0].id, { ...payload.items[0] })
+          : createdPlan(id, 'somebody-elses-event', { ...payload.items[0] });
+        throw Object.assign(new Error('response lost'), { kind: 'network' });
+      },
+    },
+    getAccessToken: () => 'session',
+    createIdempotencyKey: () => ids.shift(),
+  });
+  assert.equal(await controller.previewCreate(createDraft), true);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), false);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), true);
+  assert.equal(creates, 1, 'the successful first POST is never repeated');
+  assert.deepEqual(controller.getState().createSaved, { plan_id: 'plan-one', revision: 0 });
+
+  committed = null;
+  assert.equal(await controller.previewCreate(createDraft), true);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), false);
+  assert.equal(await controller.confirmCreate({ confirmed: true }), false);
+  assert.equal(creates, 2, 'mismatch is detected by read and never overwritten');
+  assert.equal(controller.getState().createPreview, null);
+  assert.match(controller.getState().error.message, /Nothing was overwritten/);
+  controller.destroy();
+});
+
+test('session loss and controller destruction clear private create draft and result', async () => {
+  let token = 'session', createCalls = 0;
+  const controller = createController({
+    apiClient: {
+      async listPlans() { return { plans: [], next_after: null }; },
+      async readPlan() { throw Object.assign(new Error('missing'), { status: 404, code: 'not_found' }); },
+      async createPlan() { createCalls++; throw new Error('not expected'); },
+    },
+    getAccessToken: () => token,
+  });
+  assert.equal(await controller.previewCreate(createDraft), true);
+  token = null;
+  assert.equal(await controller.confirmCreate({ confirmed: true }), false);
+  assert.equal(controller.getState().status, 'unauthenticated');
+  assert.equal(controller.getState().createPreview, null);
+  assert.equal(controller.getState().createSaved, null);
+  assert.equal(createCalls, 0);
+
+  token = 'session';
+  assert.equal(await controller.previewCreate(createDraft), true);
+  controller.destroy();
+  assert.equal(controller.getState().createPreview, null);
+  assert.equal(controller.getState().createSaved, null);
 });
