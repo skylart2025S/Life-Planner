@@ -154,5 +154,5 @@
     return { version: 1, revision: state.revision + 1, routines };
   }
   function removeRoutine(state, id) { return { version: 1, revision: state.revision + 1, routines: state.routines.filter(item => item.rule.id !== id) }; }
-  return Object.freeze({ KEY, MAX_RULES, MAX_TOTAL_OCCURRENCES, empty, validateState, validateRule, snapshotRoutine, createStore, previewOccurrences, expanded, conflictReport, calendarEvents, replaceRoutine, removeRoutine });
+  return Object.freeze({ KEY, MAX_RULES, MAX_TOTAL_OCCURRENCES, empty, validateState, validateRule, validateSkippedDates: Domain.validateSkippedDates, snapshotRoutine, createStore, previewOccurrences, expanded, conflictReport, calendarEvents, replaceRoutine, removeRoutine });
 });
