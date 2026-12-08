@@ -41,8 +41,8 @@ class AIUsageCleanupPostgresTests(unittest.TestCase):
         with self.psycopg.connect(TEST_DSN) as connection:
             connection.execute(self.sql.SQL("CREATE SCHEMA {}").format(self.sql.Identifier(self.schema)))
         self.addCleanup(self.drop_schema)
-        options = self.conninfo_to_dict(TEST_DSN).get("options", "")
-        self.dsn = self.make_conninfo(TEST_DSN, options=options +
+        options = type(self).conninfo_to_dict(TEST_DSN).get("options", "")
+        self.dsn = type(self).make_conninfo(TEST_DSN, options=options +
                                  f" -c search_path={self.schema} -c statement_timeout=10000 -c lock_timeout=5000")
         migrate(self.dsn)
         self.planner = PostgresPlanner(self.dsn)
