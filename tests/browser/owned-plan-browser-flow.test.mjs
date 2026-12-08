@@ -255,3 +255,177 @@ test('saved-plan browser lists and reopens an owned API plan without touching de
   assert.equal(signedOut.controlsHidden, true);
   assert.equal(signedOut.staleText, false, 'sign-out removes previously loaded account data from the DOM');
 });
+
+test('first account plan requires an explicit confirmation and never writes the device calendar', async t => {
+  const browser = await startWardrobeBrowser();
+  t.after(() => browser.close());
+  const { page } = browser;
+  await page.send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+  await page.navigate('/apps/web/index.html');
+  await browser.setNarrowViewport();
+
+  assert.equal(await page.evaluate('document.querySelector("#owned-plans-controls").hidden'), true,
+    'without an injected session the account plan form is unavailable');
+  await page.evaluate(`(() => {
+    window.__accountPlan = null;
+    window.__createCalls = [];
+    window.__savedPlanApiCalls = [];
+    window.__providerCalls = 0;
+    window.__createApi = {
+      async listPlans({ signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanApiCalls.push('listPlans');
+        return { plans: window.__accountPlan ? [{ plan_id: window.__accountPlan.plan_id, revision: window.__accountPlan.revision }] : [], next_after: null };
+      },
+      async readPlan(planId, { signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__savedPlanApiCalls.push('readPlan');
+        if (!window.__accountPlan || window.__accountPlan.plan_id !== planId) throw Object.assign(new Error('missing'), { kind: 'http', status: 404 });
+        return structuredClone(window.__accountPlan);
+      },
+      async createPlan(planId, body, { signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__createCalls.push({ planId, body: structuredClone(body) });
+        if (window.__holdCreate) {
+          await new Promise((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+          });
+        }
+        await new Promise(resolve => setTimeout(resolve, 120));
+        window.__accountPlan = { plan_id: planId, revision: 0, items: structuredClone(body.items) };
+        return structuredClone(window.__accountPlan);
+      },
+      async chatIntent() { window.__providerCalls += 1; throw new Error('not used by account-plan creation'); }
+    };
+    Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: {
+      createApiClient: () => window.__createApi
+    } });
+    window.LifePlannerSessionProvider = null;
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  assert.equal(await page.evaluate('window.__savedPlanApiCalls.length'), 0, 'absence of a session causes no account requests');
+  await page.evaluate(`(() => {
+    window.LifePlannerSessionProvider = { getAccessToken: async () => 'ephemeral-test-token', apiBaseUrl: '/' };
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  assert.equal(await page.evaluate('document.querySelector("#owned-plans-controls").hidden'), false,
+    'the injected session enables account-only controls');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create").hidden'), true,
+    'creation starts after the account confirms there are no plans');
+  const before = await page.evaluate('JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))');
+
+  await page.click('#owned-plans-load');
+  await page.waitFor('document.querySelector("#owned-plan-create").hidden === false', 'session A empty account onboarding form');
+  await page.fill('owned-plan-create-name', 'Alice private draft');
+  await page.evaluate(`(() => {
+    window.LifePlannerSessionProvider = { getAccessToken: async () => 'session-b-token', apiBaseUrl: '/' };
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  await page.waitFor('document.querySelector("#owned-plan-create-name").value === ""', 'session change clears prior account draft');
+  const switched = await page.evaluate(`(() => ({
+    title: document.querySelector('#owned-plan-create-name').value,
+    preview: document.querySelector('#owned-plan-create-preview').textContent,
+    privateText: document.querySelector('#owned-plans').textContent.includes('Alice private draft'),
+    detail: document.querySelector('#owned-plan-detail').textContent
+  }))()`);
+  assert.deepEqual(switched, { title: '', preview: '', privateText: false, detail: '' },
+    'direct valid-session-A to valid-session-B replacement clears private UI data');
+
+  await page.click('#owned-plans-load');
+  await page.waitFor('document.querySelector("#owned-plan-create").hidden === false', 'empty account onboarding form');
+  await page.fill('owned-plan-create-name', 'DST check');
+  await page.fill('owned-plan-create-start', '2026-03-08T02:30');
+  await page.fill('owned-plan-create-end', '2026-03-08T03:30');
+  await page.click('#owned-plan-create-preview-button');
+  await page.waitFor('document.querySelector("#owned-plans-status").getAttribute("role") === "alert"', 'ambiguous/nonexistent local time rejected');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'invalid daylight-saving time is rejected before preview or save');
+
+  await page.fill('owned-plan-create-name', '<img src=x onerror=alert(1)>');
+  await page.fill('owned-plan-create-start', '2026-12-08T12:00');
+  await page.fill('owned-plan-create-end', '2026-12-08T13:00');
+  await page.evaluate('document.querySelector("#owned-plan-create-name").focus()');
+  await page.key('Enter', 'Enter', 13);
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'local-only preview');
+  assert.equal(await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
+    'the creation form fits the narrow mobile viewport');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'preview does not send an account mutation');
+  assert.equal(await page.evaluate('!!document.querySelector("#owned-plan-create-preview img")'), false,
+    'entered content is rendered as text');
+  await page.clickButton('Cancel preview', 'document.querySelector("#owned-plan-create-preview")');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'cancel leaves the account unchanged');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview").textContent'), '');
+
+  await page.evaluate('window.__holdCreate = true');
+  await page.click('#owned-plan-create-preview-button');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'second preview');
+  await page.clickButton('Confirm and save account plan', 'document.querySelector("#owned-plan-create-preview")');
+  await page.waitFor('window.__createCalls.length === 1', 'account create request started');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview button").disabled'), true, 'confirmation is disabled during the pending save');
+  await page.evaluate(`(() => {
+    window.LifePlannerSessionProvider = null;
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  await page.waitFor('document.querySelector("#owned-plans-controls").hidden === true', 'sign-out aborts pending creation');
+  const pendingCleared = await page.evaluate(`(() => ({
+    title: document.querySelector('#owned-plan-create-name').value,
+    preview: document.querySelector('#owned-plan-create-preview').textContent,
+    plan: document.querySelector('#owned-plan-detail').textContent
+  }))()`);
+  assert.deepEqual(pendingCleared, { title: '', preview: '', plan: '' }, 'sign-out clears pending account draft and preview');
+  assert.equal(await page.evaluate('window.__accountPlan'), null, 'aborted pending request did not create an account plan');
+
+  await page.evaluate(`(() => {
+    window.__holdCreate = false;
+    window.LifePlannerSessionProvider = { getAccessToken: async () => 'ephemeral-test-token', apiBaseUrl: '/' };
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  await page.click('#owned-plans-load');
+  await page.waitFor('document.querySelector("#owned-plan-create").hidden === false', 'empty account available after reconnect');
+  await page.fill('owned-plan-create-name', '<img src=x onerror=alert(1)>');
+  await page.fill('owned-plan-create-start', '2026-12-08T12:00');
+  await page.fill('owned-plan-create-end', '2026-12-08T13:00');
+  await page.click('#owned-plan-create-preview-button');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'preview after reconnect');
+  await page.clickButton('Confirm and save account plan', 'document.querySelector("#owned-plan-create-preview")');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview button").disabled'), true,
+    'confirmation is disabled during the pending save');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("<img src=x onerror=alert(1)>")', 'saved response rendered in account plan browser');
+  const created = await page.evaluate(`(() => ({
+    calls: window.__createCalls,
+    apiCalls: window.__savedPlanApiCalls,
+    planText: document.querySelector('#owned-plan-detail').textContent,
+    planOptions: document.querySelector('#owned-plans-list').textContent,
+    deviceRecords: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)])),
+    controlsHidden: document.querySelector('#owned-plans-controls').hidden
+  }))()`);
+  assert.equal(created.calls.length, 2, 'one pending attempt was aborted and one explicit confirmation created the plan');
+  assert.match(created.calls[1].planId, /^[A-Za-z0-9_-]{1,128}$/);
+  assert.equal(created.calls[1].body.items.length, 1, 'first account plan contains exactly the one reviewed event');
+  assert.equal(created.calls[1].body.items[0].title, '<img src=x onerror=alert(1)>');
+  assert.equal(created.calls[1].body.items[0].kind, 'personal');
+  assert.equal(created.calls[1].body.items[0].linked_to, null);
+  assert.equal(created.calls[1].body.items[0].fixed, false);
+  assert.match(created.planText, /plan/);
+  assert.equal(created.controlsHidden, false, 'saved plan is available to the account-plan browser and assistant');
+  assert.equal(await page.evaluate('window.__providerCalls'), 0, 'account-plan creation does not call the AI provider');
+  assert.equal(created.deviceRecords, before, 'account creation never modifies local device calendar data');
+
+  const savedPlanId = await page.evaluate('window.__accountPlan.plan_id');
+  const readsBeforeReopen = await page.evaluate('window.__savedPlanApiCalls.filter(call => call === "readPlan").length');
+  await page.clickButton(`Plan ${savedPlanId} · revision 0`, 'document.querySelector("#owned-plans-list")');
+  await page.waitFor(`window.__savedPlanApiCalls.filter(call => call === "readPlan").length > ${readsBeforeReopen}`, 'explicit plan selection read request');
+  await page.waitFor('document.querySelector("#owned-plan-detail").textContent.includes("<img src=x onerror=alert(1)>")', 'selected saved plan opened for later chat');
+
+  await page.evaluate(`(() => {
+    window.LifePlannerSessionProvider = null;
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  await page.waitFor('document.querySelector("#owned-plans-controls").hidden === true', 'sign-out clears private account controls');
+  const cleared = await page.evaluate(`(() => ({
+    title: document.querySelector('#owned-plan-create-name').value,
+    preview: document.querySelector('#owned-plan-create-preview').textContent,
+    plan: document.querySelector('#owned-plan-detail').textContent,
+    list: document.querySelector('#owned-plans-list').textContent
+  }))()`);
+  assert.deepEqual(cleared, { title: '', preview: '', plan: '', list: '' }, 'disconnect clears private draft and result text');
+});

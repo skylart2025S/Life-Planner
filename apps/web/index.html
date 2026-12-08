@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=account-outfits-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=account-outfits-1" defer></script><script src="owned-plan-browser.js?v=account-outfits-1" defer></script><script src="owned-plans-ui.js?v=account-outfits-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=first-plan-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=account-outfits-1" defer></script><script src="owned-plan-browser.js?v=first-plan-1" defer></script><script src="owned-plans-ui.js?v=first-plan-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -106,6 +106,25 @@
           <div id="owned-plans-controls" hidden>
             <button id="owned-plans-load" class="secondary-button" type="button">Load account plans</button>
             <p class="calendar-caption">Account plans and the account wardrobe are separate from the calendar saved on this device. Load each account resource explicitly. Previewing an outfit is read-only; only the separate confirmation attaches it.</p>
+            <section id="owned-plan-create" class="owned-plan-create" aria-labelledby="owned-plan-create-title" hidden>
+              <h3 id="owned-plan-create-title">Create your first account plan</h3>
+              <p class="calendar-caption">This adds one event to a new plan saved to your signed-in account. It does not change the calendar on this device. Review the preview and confirm before anything is sent to save.</p>
+              <form id="owned-plan-create-form" class="owned-plan-create-form">
+                <label for="owned-plan-create-name">Event title</label>
+                <input id="owned-plan-create-name" name="title" type="text" maxlength="200" required autocomplete="off">
+                <label for="owned-plan-create-kind">Category</label>
+                <select id="owned-plan-create-kind" name="kind">
+                  <option value="personal">Personal</option><option value="workout">Workout</option><option value="study">Focus</option><option value="meal">Meal</option><option value="clothing">Clothing</option>
+                </select>
+                <label for="owned-plan-create-start">Starts</label>
+                <input id="owned-plan-create-start" name="start" type="datetime-local" min="2000-01-01T00:00" max="2100-12-31T23:59" required>
+                <label for="owned-plan-create-end">Ends</label>
+                <input id="owned-plan-create-end" name="end" type="datetime-local" min="2000-01-01T00:00" max="2100-12-31T23:59" required>
+                <label class="owned-plan-create-fixed" for="owned-plan-create-fixed"><input id="owned-plan-create-fixed" name="fixed" type="checkbox"> Fixed-time event</label>
+                <button id="owned-plan-create-preview-button" class="secondary-button" type="submit">Preview new account plan</button>
+              </form>
+              <div id="owned-plan-create-preview" aria-live="polite"></div>
+            </section>
             <button id="owned-plans-load-wardrobe" class="secondary-button" type="button">Load account wardrobe</button>
             <p id="owned-plans-status" class="calendar-caption" role="status" aria-live="polite"></p>
             <ul id="owned-plans-list" class="owned-plan-list" aria-label="Saved plans"></ul>
