@@ -26,12 +26,36 @@ def _flag(env, name):
 
 def _quota_state(env):
     raw = env.get("AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT", "0")
-    if not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal():
+    if (not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal()
+            or len(raw) > 16):
         return "invalid"
     normalized = raw.lstrip("0") or "0"
     if len(normalized) > 5 or (len(normalized) == 5 and normalized > "10000"):
         return "invalid"
     return "zero" if normalized == "0" else "positive"
+
+
+def _short_limit_state(env):
+    raw = env.get("AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT", "0")
+    if (not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal()
+            or len(raw) > 16):
+        return "invalid"
+    normalized = raw.lstrip("0") or "0"
+    if len(normalized) > 5 or (len(normalized) == 5 and normalized > "10000"):
+        return "invalid"
+    return "zero" if normalized == "0" else "positive"
+
+
+def _short_window_seconds_state(env):
+    raw = env.get("AI_SHORT_WINDOW_SECONDS", "60")
+    if (not isinstance(raw, str) or not raw.isascii() or not raw.isdecimal()
+            or len(raw) > 16):
+        return "invalid"
+    normalized = raw.lstrip("0") or "0"
+    if (len(normalized) > 4 or (len(normalized) == 4 and normalized > "3600")
+            or normalized == "0"):
+        return "invalid"
+    return "positive"
 
 
 def _jwks_file_exists(env):
@@ -52,6 +76,10 @@ def _startup_blocker(env, jwks_exists):
         return "provider_flag_invalid"
     if _quota_state(env) == "invalid":
         return "daily_request_limit_invalid"
+    if _short_limit_state(env) == "invalid":
+        return "short_window_request_limit_invalid"
+    if _short_window_seconds_state(env) == "invalid":
+        return "short_window_seconds_invalid"
     if not _configured(env, "DATABASE_URL"):
         return "database_url_missing"
     for name in ("AUTH_ISSUER", "AUTH_AUDIENCE", "AUTH_JWKS_PATH"):
@@ -80,6 +108,13 @@ def _provider_gate(startup_blocker, env, flag_name):
         return "daily_request_limit_invalid"
     if quota == "zero":
         return "daily_request_limit_is_zero"
+    short_limit = _short_limit_state(env)
+    if short_limit == "invalid":
+        return "short_window_request_limit_invalid"
+    if short_limit == "zero":
+        return "short_window_request_limit_is_zero"
+    if _short_window_seconds_state(env) == "invalid":
+        return "short_window_seconds_invalid"
     return None
 
 
@@ -89,6 +124,8 @@ def build_report(env=None):
     jwks_exists = _jwks_file_exists(env)
     startup_blocker = _startup_blocker(env, jwks_exists)
     quota = _quota_state(env)
+    short_limit = _short_limit_state(env)
+    short_seconds = _short_window_seconds_state(env)
     chat_flag = _flag(env, "AI_PROVIDER_ENABLED")
     outfit_flag = _flag(env, "AI_OUTFIT_RANKING_ENABLED")
 
@@ -111,6 +148,8 @@ def build_report(env=None):
             "api_key_configured": _configured(env, "OPENAI_API_KEY"),
             "model_configured": _configured(env, "OPENAI_MODEL"),
             "daily_request_limit": quota,
+            "short_window_request_limit": short_limit,
+            "short_window_seconds": short_seconds,
             "first_route_config_blocker_after_startup_auth": _provider_gate(startup_blocker, env, "AI_PROVIDER_ENABLED"),
         },
         "outfit_ranking": {
@@ -118,13 +157,15 @@ def build_report(env=None):
             "api_key_configured": _configured(env, "OPENAI_API_KEY"),
             "model_configured": _configured(env, "OPENAI_MODEL"),
             "daily_request_limit": quota,
+            "short_window_request_limit": short_limit,
+            "short_window_seconds": short_seconds,
             "first_route_config_blocker_after_startup_auth": _provider_gate(startup_blocker, env, "AI_OUTFIT_RANKING_ENABLED"),
         },
         "manual_release_gates": [
             "A trusted sign-in/session host is not included in this repository; environment presence cannot prove account authentication.",
             "Use a trusted server-side secret store; this check cannot prove how environment values were supplied.",
             "Approve a USD spending budget and configure provider-side usage limits; the per-account request count is not a dollar cap.",
-            "Review distributed abuse controls, quota retention/deletion, and held-out live quality, latency, and cost evidence before traffic.",
+            "Review the shared short-window request cap, any additional distributed abuse controls, quota retention/deletion, and held-out live quality, latency, and cost evidence before traffic.",
         ],
     }
 

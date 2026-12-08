@@ -30,7 +30,7 @@ This does not call a model, rank candidates, persist preferences, attach outfits
 
 ## Authenticated chat-intent endpoint (LP-104A)
 
-The API exposes `POST /v1/plans/{plan_id}/chat-intents`. Authentication derives the owner; the request requires a strict `share_plan_with_ai: true` field in addition to a bounded message and valid IANA timezone. The server reads only that owner's selected plan, builds a bounded context, and sends the context and chat message to the configured provider only when `AI_PROVIDER_ENABLED=true` and server-side OpenAI key/model settings are present. The provider is disabled by default, and missing configuration fails before private plan reads. A trusted startup setting `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` (default `0`) must also be positive. The API atomically admits at most that many attempts per authenticated account per UTC date before reading the plan; attempts remain counted after provider errors because external processing might already have incurred cost. A zero or exhausted limit returns 429 before plan read/provider invocation. This is request-volume protection, not a dollar budget. The browser UI in `apps/web/index.html` and `apps/web/ai-chat.js` conditionally exposes account-plan selection and chat when the host injects `LifePlannerSessionProvider.getAccessToken`. It requires an unchecked-by-default, exact per-message sharing choice, supports one bounded clarification reply with fresh consent, and renders a typed inert proposal. It does not authenticate users by itself. A proposal requires a separate explicit confirmation before apply; the UI never sends an apply request without that confirmation.
+The API exposes `POST /v1/plans/{plan_id}/chat-intents`. Authentication derives the owner; the request requires a strict `share_plan_with_ai: true` field in addition to a bounded message and valid IANA timezone. The server reads only that owner's selected plan, builds a bounded context, and sends the context and chat message to the configured provider only when `AI_PROVIDER_ENABLED=true` and server-side OpenAI key/model settings are present. The provider is disabled by default, and missing configuration fails before private plan reads. Trusted startup settings `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` (default `0`) and `AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT` (default `0`) must both be positive; `AI_SHORT_WINDOW_SECONDS` defaults to `60`. A single atomic PostgreSQL upsert admits both limits per authenticated account before reading the plan, coordinating concurrent app processes. Attempts remain counted after provider errors because external processing might already have incurred cost. A zero or exhausted limit returns 429 before plan read/provider invocation. These are request-volume controls, not a dollar budget. The browser UI in `apps/web/index.html` and `apps/web/ai-chat.js` conditionally exposes account-plan selection and chat when the host injects `LifePlannerSessionProvider.getAccessToken`. It requires an unchecked-by-default, exact per-message sharing choice, supports one bounded clarification reply with fresh consent, and renders a typed inert proposal. It does not authenticate users by itself. A proposal requires a separate explicit confirmation before apply; the UI never sends an apply request without that confirmation.
 
 A validated move can create only a revision-bound preview proposal. Clarification and unsupported outcomes do not write a proposal. No result applies a change; the existing separate confirmation/apply endpoint remains required. Provider errors and private values are redacted. Tests use a local fake provider; no live model call, credentials, spending, or deployment is authorized or claimed by this implementation.
 
@@ -38,7 +38,7 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 
 1. The account-plan chat and account-wardrobe recommendation journeys have conditional browser UI, per-request consent, and inert preview/suggestion handling. Both require a trusted host-injected short-lived session-token callback; this repository does not include a sign-in provider, so a normal local browser cannot sign in or access real user accounts. Host-driven fake sessions in tests do not establish production identity or a real-account acceptance run. See the [LP-104B3 browser-chat delivery report](reports/2026-12-04-LP-104B3-delivery.md) and [LP-104B6 clarification-continuation report](reports/2026-12-04-LP-104B6-delivery.md).
 2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user authorized integration development, not paid requests or deployment; secure a spending budget before enabling either provider path. The server key and model alone do not authorize a live call.
-3. Deliberately set a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` only after a budget is approved. This shared per-account count cap is not a dollar limit; add distributed abuse/rate protection, measured cost monitoring, and retention/deletion policy for daily usage rows and account lifecycle controls.
+3. Deliberately set positive daily and short-window request caps only after a budget is approved. The database-backed per-account caps are shared across app processes, but they are not dollar limits and do not provide provider-side spend enforcement. Add measured cost monitoring and retention/deletion policy for daily usage rows and account lifecycle controls.
 4. Run reviewed, held-out model evaluations for outfit relevance/grounding, ambiguous occasions, malicious wardrobe strings, refusals, malformed outputs, ownership, latency and cost. For calendar intent also evaluate ambiguous dates/times, DST, malicious event titles and unsupported requests. The synthetic offline corpus at `evals/intent_cases.jsonl` and mocked transport tests are development evidence only, not held-out model-quality evidence. These tests do not demonstrate model quality or prompt-injection resistance.
 5. Complete identity/session-host integration and the above operational/legal review before allowing authenticated paid traffic. No live provider call, credential, spend approval, or deployment is present in this slice.
 
@@ -71,6 +71,8 @@ A trusted server integration can construct the adapter from secure server enviro
 AI_PROVIDER_ENABLED=false  # default; set true only after activation gates
 AI_OUTFIT_RANKING_ENABLED=false  # separate outfit-ranker gate; default off
 AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; request count, not dollars
+AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; per-account burst count
+AI_SHORT_WINDOW_SECONDS=60  # duration bounded to 1..3600 seconds in API configuration
 OPENAI_API_KEY=<server-side secret>
 OPENAI_MODEL=<supported model ID>
 ```
@@ -84,9 +86,10 @@ for account-owned wardrobe data. It requires `share_wardrobe_with_ai: true` on
 each request and a trusted server setting `AI_OUTFIT_RANKING_ENABLED=true`.
 That setting defaults to false and is independent from calendar intent's
 `AI_PROVIDER_ENABLED`. Either enabled provider path requires the same
-server-side `OPENAI_API_KEY` and explicit `OPENAI_MODEL`; both share
-`AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT`, a request-count limit (default zero), not
-a dollar cap.
+server-side `OPENAI_API_KEY` and explicit `OPENAI_MODEL`; both share daily and
+short-window request caps (both default zero), not a dollar cap. PostgreSQL
+enforces the two caps atomically so concurrent app workers do not each receive
+an independent allowance.
 
 After authentication, explicit consent, feature-gate validation and atomic
 quota admission, the server reads only that owner's wardrobe and preferences.

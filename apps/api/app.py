@@ -241,10 +241,13 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
         if ranker is None:
             raise APIError(503, "ai_unavailable", "AI outfit recommendations are temporarily unavailable")
         daily_limit = settings.ai_daily_request_limit_per_account
-        if daily_limit == 0:
+        burst_limit = settings.ai_short_window_request_limit_per_account
+        burst_window_seconds = settings.ai_short_window_seconds
+        if daily_limit == 0 or burst_limit == 0:
             raise APIError(429, "ai_request_limit", "AI request limit reached")
         admitted = await run_in_threadpool(
-            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit)
+            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit,
+            burst_limit, burst_window_seconds)
         if not admitted:
             raise APIError(429, "ai_request_limit", "AI request limit reached")
 
@@ -368,10 +371,13 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
         # plan data. Zero is the default and denies all provider requests. This is
         # a request-count limit, not a dollar budget.
         daily_limit = settings.ai_daily_request_limit_per_account
-        if daily_limit == 0:
+        burst_limit = settings.ai_short_window_request_limit_per_account
+        burst_window_seconds = settings.ai_short_window_seconds
+        if daily_limit == 0 or burst_limit == 0:
             raise APIError(429, "ai_request_limit", "AI request limit reached")
         admitted = await run_in_threadpool(
-            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit)
+            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit,
+            burst_limit, burst_window_seconds)
         if not admitted:
             raise APIError(429, "ai_request_limit", "AI request limit reached")
 
