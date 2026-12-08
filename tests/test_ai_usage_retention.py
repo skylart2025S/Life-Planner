@@ -70,7 +70,7 @@ class AIUsageCleanupPostgresTests(unittest.TestCase):
             query += " WHERE user_id = %s"
             args = (owner,)
         query += " ORDER BY usage_date, user_id"
-        with psycopg.connect(self.dsn) as connection:
+        with self.psycopg.connect(self.dsn) as connection:
             return connection.execute(query, args).fetchall()
 
     def test_preview_is_bounded_aggregate_only_and_never_writes(self):
