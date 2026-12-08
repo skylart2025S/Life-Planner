@@ -7,15 +7,11 @@ The database role and DSN are trusted deployment configuration, not user input.
 """
 
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 import re
 from uuid import uuid4
-
-import psycopg
-from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
 
 from life_planner.planning import Change, PlanItem, Planner, Proposal, utc
 from life_planner.outfit_snapshot import (
@@ -84,6 +80,31 @@ _EMPTY_MEAL_PREFERENCES = {
     "preferred_cuisines": []
 }
 _EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
+
+
+def _postgres_driver():
+    """Load PostgreSQL support only for operations that actually use the driver."""
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg.types.json import Jsonb
+    return psycopg, dict_row, Jsonb
+
+
+class _LazyPsycopg:
+    """Import-compatible proxy preserving patch points without eager imports."""
+    def connect(self, *args, **kwargs):
+        return _postgres_driver()[0].connect(*args, **kwargs)
+
+    @property
+    def errors(self):
+        return _postgres_driver()[0].errors
+
+
+psycopg = _LazyPsycopg()
+
+
+def _jsonb(value):
+    return _postgres_driver()[2](value)
 
 
 def _validate_preference_group(value, keys):
@@ -234,6 +255,7 @@ class PostgresPlanner:
         self._dsn = dsn
 
     def _connect(self):
+        _, dict_row, _ = _postgres_driver()
         return psycopg.connect(self._dsn, row_factory=dict_row)
 
     @staticmethod
@@ -389,7 +411,7 @@ class PostgresPlanner:
             updated_revision = revision + 1
             connection.execute("""UPDATE lp_account_preferences
                 SET revision = %s, meal = %s, wardrobe = %s WHERE user_id = %s""",
-                (updated_revision, Jsonb(meal), Jsonb(wardrobe), user_id))
+                (updated_revision, _jsonb(meal), _jsonb(wardrobe), user_id))
         return PreferencesSnapshot(updated_revision, meal, wardrobe)
 
     def create_plan(self, user_id: str, plan_id: str, items: list[PlanItem]) -> None:
@@ -397,6 +419,7 @@ class PostgresPlanner:
         if any(item.user_id != user_id for item in items):
             raise ValueError("Plan ownership mismatch")
         planner = Planner(user_id, list(items))
+        unique_violation = psycopg.errors.UniqueViolation
         try:
             with self._connect() as connection:
                 connection.execute("INSERT INTO lp_plans (user_id, plan_id) VALUES (%s, %s)", scope)
@@ -406,7 +429,7 @@ class PostgresPlanner:
                         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (*scope, item.id, item.title, item.kind, utc(item.start), utc(item.end),
                          item.linked_to, item.fixed))
-        except psycopg.errors.UniqueViolation as error:
+        except unique_violation as error:
             raise ValueError("Plan already exists") from error
 
     def list_plans(self, user_id: str, *, limit: int = 20, after: str | None = None) -> PlanPage:
@@ -482,6 +505,80 @@ class PostgresPlanner:
                 (user_id, short_window_seconds, short_window_seconds,
                  daily_limit, short_window_seconds, short_window_limit)).fetchone()
         return row is not None
+
+    @staticmethod
+    def _validate_ai_usage_cleanup(cutoff: date, max_rows: int) -> None:
+        # datetime subclasses date, so use exact type checks at this API boundary.
+        if type(cutoff) is not date:
+            raise ValueError("AI usage cleanup cutoff must be a date")
+        if type(max_rows) is not int or not 1 <= max_rows <= 1000:
+            raise ValueError("AI usage cleanup batch size must be an integer from 1 to 1000")
+
+    def preview_ai_usage_cleanup(self, cutoff: date, max_rows: int) -> int:
+        """Count one bounded cleanup batch without locking or modifying usage rows.
+
+        Cleanup is allowed only for UTC dates strictly before ``cutoff``, and
+        ``cutoff`` itself may not be newer than UTC yesterday according to the
+        database statement clock. Rows with recent or future short-window state
+        remain protected regardless of their usage date.
+        """
+        self._validate_ai_usage_cleanup(cutoff, max_rows)
+        with self._connect() as connection:
+            row = connection.execute("""WITH cleanup_clock AS MATERIALIZED (
+                    SELECT timezone('UTC', statement_timestamp())::date - 1 AS latest_cutoff,
+                           statement_timestamp() - interval '24 hours' AS short_window_floor
+                ), candidates AS (
+                    SELECT usage.user_id, usage.usage_date
+                    FROM lp_ai_daily_usage AS usage CROSS JOIN cleanup_clock AS clock
+                    WHERE %s <= clock.latest_cutoff
+                      AND usage.usage_date < %s
+                      AND usage.short_window_started_at <= clock.short_window_floor
+                    ORDER BY usage.usage_date, usage.user_id
+                    LIMIT %s
+                )
+                SELECT (%s <= clock.latest_cutoff) AS cutoff_valid,
+                       (SELECT count(*) FROM candidates) AS row_count
+                FROM cleanup_clock AS clock""",
+                (cutoff, cutoff, max_rows, cutoff)).fetchone()
+            if not row["cutoff_valid"]:
+                raise ValueError("AI usage cleanup cutoff must be no newer than UTC yesterday")
+            return row["row_count"]
+
+    def execute_ai_usage_cleanup(self, cutoff: date, max_rows: int) -> int:
+        """Delete at most one indexed, owner-agnostic batch in one transaction.
+
+        ``SKIP LOCKED`` lets concurrent admissions or cleanup workers proceed
+        without waiting on rows held by another transaction. The result contains
+        only the aggregate deletion count; account IDs are never returned.
+        """
+        self._validate_ai_usage_cleanup(cutoff, max_rows)
+        with self._connect() as connection:
+            row = connection.execute("""WITH cleanup_clock AS MATERIALIZED (
+                    SELECT timezone('UTC', statement_timestamp())::date - 1 AS latest_cutoff,
+                           statement_timestamp() - interval '24 hours' AS short_window_floor
+                ), candidates AS MATERIALIZED (
+                    SELECT usage.user_id, usage.usage_date
+                    FROM lp_ai_daily_usage AS usage CROSS JOIN cleanup_clock AS clock
+                    WHERE %s <= clock.latest_cutoff
+                      AND usage.usage_date < %s
+                      AND usage.short_window_started_at <= clock.short_window_floor
+                    ORDER BY usage.usage_date, usage.user_id
+                    LIMIT %s
+                    FOR UPDATE OF usage SKIP LOCKED
+                ), deleted AS (
+                    DELETE FROM lp_ai_daily_usage AS usage
+                    USING candidates
+                    WHERE usage.user_id = candidates.user_id
+                      AND usage.usage_date = candidates.usage_date
+                    RETURNING 1
+                )
+                SELECT (%s <= clock.latest_cutoff) AS cutoff_valid,
+                       (SELECT count(*) FROM deleted) AS row_count
+                FROM cleanup_clock AS clock""",
+                (cutoff, cutoff, max_rows, cutoff)).fetchone()
+            if not row["cutoff_valid"]:
+                raise ValueError("AI usage cleanup cutoff must be no newer than UTC yesterday")
+            return row["row_count"]
 
     def read_plan(self, user_id: str, plan_id: str) -> PlanSnapshot:
         scope = self._scope(user_id, plan_id)
@@ -575,18 +672,18 @@ class PostgresPlanner:
             connection.execute("""INSERT INTO lp_proposals
                 (user_id, plan_id, proposal_id, base_revision, changes, explanation, proposal_type)
                 VALUES (%s, %s, %s, %s, %s, %s, 'outfit_attachment')""",
-                (*scope, proposal_id, base_revision, Jsonb(_encode_changes(changes)),
+                (*scope, proposal_id, base_revision, _jsonb(_encode_changes(changes)),
                  "Attach the selected outfit from the current account wardrobe."))
             connection.execute("""UPDATE lp_items SET outfit_snapshot = %s
                 WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
-                (Jsonb(_encode_outfit_snapshot(snapshot)), *scope, item_id))
+                (_jsonb(_encode_outfit_snapshot(snapshot)), *scope, item_id))
             applied_revision = plan_revision + 1
             connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
                                (applied_revision, *scope))
             connection.execute("""INSERT INTO lp_changes
                 (user_id, plan_id, proposal_id, applied_revision, changes, idempotency_key)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
-                (*scope, proposal_id, applied_revision, Jsonb(_encode_changes(changes)),
+                (*scope, proposal_id, applied_revision, _jsonb(_encode_changes(changes)),
                  idempotency_key))
             self._record_receipt(connection, scope, idempotency_key, proposal_id,
                                  applied_revision)
@@ -598,7 +695,7 @@ class PostgresPlanner:
                 (user_id, plan_id, proposal_id, event_id, event_type, payload)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
                 (*scope, proposal_id, str(uuid4()), "plan.outfit_attached",
-                 Jsonb(outbox_payload)))
+                 _jsonb(outbox_payload)))
             return OutfitAttachmentResult(applied_revision, snapshot)
 
     def propose_move(self, user_id: str, plan_id: str, item_id: str, new_start: datetime, *,
@@ -619,7 +716,7 @@ class PostgresPlanner:
             connection.execute("""INSERT INTO lp_proposals
                 (user_id, plan_id, proposal_id, base_revision, changes, explanation)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
-                (*scope, proposal.id, proposal.base_revision, Jsonb(_encode_changes(proposal.changes)),
+                (*scope, proposal.id, proposal.base_revision, _jsonb(_encode_changes(proposal.changes)),
                  proposal.explanation))
             return proposal
 
@@ -671,7 +768,7 @@ class PostgresPlanner:
                     outfit_snapshot = %s
                     WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
                     (utc(change.after.start), utc(change.after.end),
-                     Jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
+                     _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
                      if change.after.outfit_snapshot is not None else None,
                      *scope, change.after.id))
             applied_revision = revision + 1
@@ -680,14 +777,14 @@ class PostgresPlanner:
             connection.execute("""INSERT INTO lp_changes
                 (user_id, plan_id, proposal_id, applied_revision, changes, idempotency_key)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
-                (*scope, proposal_id, applied_revision, Jsonb(_encode_changes(validated.changes)),
+                (*scope, proposal_id, applied_revision, _jsonb(_encode_changes(validated.changes)),
                  idempotency_key))
             self._record_receipt(connection, scope, idempotency_key, proposal_id, applied_revision)
             connection.execute("""INSERT INTO lp_outbox
                 (user_id, plan_id, proposal_id, event_id, event_type, payload)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
                 (*scope, proposal_id, str(uuid4()), "plan.changed",
-                 Jsonb({"proposal_id": proposal_id, "revision": applied_revision})))
+                 _jsonb({"proposal_id": proposal_id, "revision": applied_revision})))
             return applied_revision
 
     @staticmethod

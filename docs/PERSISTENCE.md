@@ -70,6 +70,7 @@ Stored proposal JSON is revalidated against the current plan through the determi
 | `lp_changes` | Immutable applied change history and original revision |
 | `lp_receipts` | Immutable idempotency key/result associations |
 | `lp_outbox` | One pending notification per applied proposal; no delivery worker yet |
+| `lp_ai_daily_usage` | Per-owner UTC request counts and short-window admission state; bounded cleanup is operator-invoked only |
 | `lp_schema_migrations` | Applied migration filenames and checksums |
 
 `migrate(dsn)` applies SQL from the source checkout's `migrations/` directory. Migration execution is transactional and serialized by an advisory lock; rerunning unchanged migrations is safe. Editing an already applied migration causes a checksum error. Add a new numbered migration for later changes. A packaged distribution must include migration resources before deployment; source-checkout usage is the supported path today.
@@ -79,7 +80,7 @@ Stored proposal JSON is revalidated against the current plan through the determi
 - Owner scoping and composite constraints protect service operations and relationships. The API verifies signed access tokens and derives owner identity. There is no database row-level security; the configured database role is trusted.
 - Full-plan snapshot reads take the same plan lock as writes; bounded plan discovery reads only metadata without a row lock. The API adds bounded connection/statement/lock timeouts. Direct library clients configure their own. No connection pool or contention benchmark exists yet.
 - Outbox records do not send calendar updates; provider delivery is LP-108.
-- Proposal expiration, history retention/deletion, account lifecycle, undo, and production backup/restore remain future work. History mutation triggers intentionally reject ordinary update/delete operations.
+- LP-104B13 adds an explicit-cutoff, one-batch-at-a-time cleanup operation for old AI request-usage rows. It defaults to dry-run, requires `--execute` to delete, and protects current/yesterday plus short-window state from the latest 24 hours. No retention period, schedule, or account-data deletion is selected. Proposal expiration, plan-history retention/deletion, account lifecycle, undo, and production backup/restore remain future work. History mutation triggers intentionally reject ordinary update/delete operations.
 - Persistence preserves UTC instants; recurrence and stored IANA user timezone remain later work.
 
 ## Bounded plan discovery

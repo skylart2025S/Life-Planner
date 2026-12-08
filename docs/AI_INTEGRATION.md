@@ -38,7 +38,7 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 
 1. The account-plan chat and account-wardrobe recommendation journeys have conditional browser UI, per-request consent, and inert preview/suggestion handling. Both require a trusted host-injected short-lived session-token callback; this repository does not include a sign-in provider, so a normal local browser cannot sign in or access real user accounts. Host-driven fake sessions in tests do not establish production identity or a real-account acceptance run. See the [LP-104B3 browser-chat delivery report](reports/2026-12-04-LP-104B3-delivery.md) and [LP-104B6 clarification-continuation report](reports/2026-12-04-LP-104B6-delivery.md).
 2. Configure credentials through secure server-side secret storage (never chat, browser storage or source control) and select a model supporting the adapter's structured schema. The user authorized integration development, not paid requests or deployment; secure a spending budget before enabling either provider path. The server key and model alone do not authorize a live call.
-3. Deliberately set positive daily and short-window request caps only after a budget is approved. The database-backed per-account caps are shared across app processes, but they are not dollar limits and do not provide provider-side spend enforcement. Add measured cost monitoring and retention/deletion policy for daily usage rows and account lifecycle controls.
+3. Deliberately set positive daily and short-window request caps only after a budget is approved. The database-backed per-account caps are shared across app processes, but they are not dollar limits and do not provide provider-side spend enforcement. LP-104B13 supplies a manual bounded cleanup command for old usage rows, but an approved retention period/policy, any scheduled operation, measured cost monitoring, and account lifecycle/deletion controls remain separate gates.
 4. Run reviewed, held-out model evaluations for outfit relevance/grounding, ambiguous occasions, malicious wardrobe strings, refusals, malformed outputs, ownership, latency and cost. For calendar intent also evaluate ambiguous dates/times, DST, malicious event titles and unsupported requests. The synthetic offline corpus at `evals/intent_cases.jsonl` and mocked transport tests are development evidence only, not held-out model-quality evidence. These tests do not demonstrate model quality or prompt-injection resistance.
 5. Complete identity/session-host integration and the above operational/legal review before allowing authenticated paid traffic. No live provider call, credential, spend approval, or deployment is present in this slice.
 
@@ -56,6 +56,12 @@ budget. Even if runtime gates appear configured, the tool deliberately reports
 delivery, approved spend and usage limits, abuse/retention controls, and
 held-out live evaluation require separate operator evidence. This preflight is
 diagnostic only and does not authorize or enable live traffic.
+
+## Operator-controlled request-usage cleanup (LP-104B13)
+
+`python3 scripts/ai_usage_retention.py --before YYYY-MM-DD --max-rows N` previews one bounded batch by default. `--before` is required and means usage dates strictly older than that UTC calendar date; the database rejects a cutoff newer than UTC yesterday. `--max-rows` is required and limited to 1–1,000. The output contains only the requested cutoff, bound, aggregate count and mode. Add the separate `--execute` flag only after reviewing a dry run; it deletes at most one ordered batch in one transaction, skips rows locked by other operations, and never loops or schedules itself.
+
+Cleanup also preserves any row whose short-window start is within the prior 24 hours or in the future, regardless of its usage date. This is an operator capability, not a selected retention period or policy. No automatic cleanup is configured, and the command does not delete account data or immutable plan history. It makes no provider call, changes no feature flag or quota, and does not enable live AI. PostgreSQL-backed boundary, lock-skip, rollback and current-quota tests run in CI; they were skipped locally when `PLAN_TEST_DATABASE_URL` was unset.
 
 ## Optional OpenAI adapter
 
