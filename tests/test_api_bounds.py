@@ -316,7 +316,9 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
         self.app = create_app(self.settings(ai_provider_enabled=True,
                                             openai_api_key="fake-secret-never-used",
                                             openai_model="test-model",
-                                            ai_daily_request_limit_per_account=5),
+                                            ai_daily_request_limit_per_account=5,
+                                            ai_short_window_request_limit_per_account=5,
+                                            ai_short_window_seconds=60),
                               intent_provider=FakeProvider(
                                   '{"type":"move","item_id":"gym",'
                                   '"new_start":"2026-11-27T18:00:00-05:00"}'))
@@ -376,9 +378,25 @@ class OfflineChatIntentRouteTests(SignedIdentityFixture, unittest.TestCase):
         response = self.client.post(self.url, headers=self.headers, json=self.body)
         self.assertEqual(429, response.status_code)
         self.assertEqual("ai_request_limit", response.json()["error"]["code"])
-        self.admit.assert_called_once_with(self.owner, 5)
+        self.admit.assert_called_once_with(self.owner, 5, 5, 60)
         self.read.assert_not_called()
         self.assertEqual([], self.app.state.intent_provider.requests)
+
+    def test_zero_burst_limit_denies_before_private_plan_read(self):
+        from apps.api.app import create_app
+        provider = self.FakeProvider('{"type":"clarification","question":"unused"}')
+        app = create_app(self.settings(ai_provider_enabled=True, openai_api_key="fake",
+                                       openai_model="test-model",
+                                       ai_daily_request_limit_per_account=5,
+                                       ai_short_window_request_limit_per_account=0),
+                         intent_provider=provider)
+        client = LocalASGIClient(app)
+        with patch.object(app.state.planner, "read_plan") as read:
+            response = client.post(self.url, headers=self.headers, json=self.body)
+        self.assertEqual(429, response.status_code)
+        self.assertEqual("ai_request_limit", response.json()["error"]["code"])
+        read.assert_not_called()
+        self.assertEqual([], provider.requests)
 
     def test_missing_consent_and_bad_fields_fail_before_private_plan_read(self):
         cases = (
@@ -515,6 +533,8 @@ class AIProviderConfigurationTests(SignedIdentityFixture, unittest.TestCase):
             settings = Settings.from_env()
         self.assertFalse(settings.ai_provider_enabled)
         self.assertEqual(0, settings.ai_daily_request_limit_per_account)
+        self.assertEqual(0, settings.ai_short_window_request_limit_per_account)
+        self.assertEqual(60, settings.ai_short_window_seconds)
         self.assertNotIn("openai-secret", repr(settings))
         self.assertNotIn("database-secret", repr(settings))
 
@@ -529,9 +549,35 @@ class AIProviderConfigurationTests(SignedIdentityFixture, unittest.TestCase):
         self.assertTrue(settings.ai_provider_enabled)
         with patch.dict(os.environ, {**environment, "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "12"}, clear=True):
             self.assertEqual(12, Settings.from_env().ai_daily_request_limit_per_account)
+        with patch.dict(os.environ, {**environment,
+                                     "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": "7",
+                                     "AI_SHORT_WINDOW_SECONDS": "30"}, clear=True):
+            configured = Settings.from_env()
+            self.assertEqual(7, configured.ai_short_window_request_limit_per_account)
+            self.assertEqual(30, configured.ai_short_window_seconds)
         for invalid in ("-1", "+1", "1.5", "10001", "١"):
             with patch.dict(os.environ, {**environment, "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": invalid}, clear=True):
                 with self.subTest(limit=invalid), self.assertRaisesRegex(ValueError, "AI quota configuration"):
+                    Settings.from_env()
+        for invalid in ("-1", "+1", "1.5", "10001", "١"):
+            with patch.dict(os.environ,
+                            {**environment, "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": invalid},
+                            clear=True):
+                with self.subTest(short_limit=invalid), self.assertRaisesRegex(
+                        ValueError, "AI burst limit configuration"):
+                    Settings.from_env()
+        for invalid in ("0", "-1", "+1", "1.5", "3601", "١"):
+            with patch.dict(os.environ, {**environment, "AI_SHORT_WINDOW_SECONDS": invalid}, clear=True):
+                with self.subTest(short_window=invalid), self.assertRaisesRegex(
+                        ValueError, "AI burst window configuration"):
+                    Settings.from_env()
+        huge = "0" * 5000 + "1"
+        for variable, message in (
+                ("AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT", "AI quota configuration"),
+                ("AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT", "AI burst limit configuration"),
+                ("AI_SHORT_WINDOW_SECONDS", "AI burst window configuration")):
+            with patch.dict(os.environ, {**environment, variable: huge}, clear=True):
+                with self.subTest(variable=variable), self.assertRaisesRegex(ValueError, message):
                     Settings.from_env()
         with patch.dict(os.environ, {**environment, "OPENAI_MODEL": ""}, clear=True):
             with self.assertRaisesRegex(ValueError, "AI provider configuration"):

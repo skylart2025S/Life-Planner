@@ -5,10 +5,11 @@ these tests; an explicitly configured but broken database/driver fails them.
 No existing schemas or application data are truncated or dropped.
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -27,6 +28,22 @@ OWNER = "demo-user"
 PLAN = "weekly-plan"
 DESTINATION = datetime.fromisoformat("2026-11-26T18:00:00-05:00")
 
+_AI_QUOTA_BARRIER = None
+
+
+def _set_ai_quota_barrier(barrier):
+    global _AI_QUOTA_BARRIER
+    _AI_QUOTA_BARRIER = barrier
+
+
+def _process_admit_ai_request(arguments):
+    from life_planner.storage import PostgresPlanner
+
+    dsn, owner, daily_limit, short_window_limit, short_window_seconds = arguments
+    _AI_QUOTA_BARRIER.wait(timeout=20)
+    return PostgresPlanner(dsn).admit_ai_request(
+        owner, daily_limit, short_window_limit, short_window_seconds)
+
 
 class ExpectedRevisionValidationTests(unittest.TestCase):
     def test_invalid_revisions_are_rejected_before_database_connect(self):
@@ -39,6 +56,16 @@ class ExpectedRevisionValidationTests(unittest.TestCase):
                                      expected_revision=revision)
             self.assertEqual(
                 "Expected revision must be an integer from 0 to 2^63-1", str(caught.exception))
+
+    def test_invalid_ai_admission_limits_are_rejected_before_database_connect(self):
+        from life_planner.storage import PostgresPlanner
+
+        planner = PostgresPlanner("invalid conninfo that must not be parsed")
+        for limits in ((True, 1, 60), (1, False, 60), (1, 1, True),
+                       (-1, 1, 60), (1, -1, 60), (1, 1, 0),
+                       (10001, 1, 60), (1, 10001, 60), (1, 1, 86401)):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                planner.admit_ai_request("alice", *limits)
 
 
 @unittest.skipUnless(TEST_DSN, "PostgreSQL integration: set PLAN_TEST_DATABASE_URL")
@@ -87,12 +114,40 @@ class PostgresStorageTests(unittest.TestCase):
         self.assertEqual({"lp_changes": count, "lp_outbox": count}, self.counts())
 
     def test_ai_daily_request_quota_is_owner_scoped_and_enforced(self):
-        self.assertFalse(self.planner.admit_ai_request("zero-limit", 0))
-        self.assertTrue(self.planner.admit_ai_request("alice", 2))
-        self.assertTrue(self.planner.admit_ai_request("alice", 2))
-        self.assertFalse(self.planner.admit_ai_request("alice", 2))
-        self.assertTrue(self.planner.admit_ai_request("bob", 2))
-        self.assertFalse(self.planner.admit_ai_request("alice", 1))
+        self.assertFalse(self.planner.admit_ai_request("zero-daily", 0, 5, 60))
+        self.assertFalse(self.planner.admit_ai_request("zero-short", 5, 0, 60))
+        self.assertFalse(self.planner.admit_ai_request("both-zero", 0, 0, 60))
+        self.assertTrue(self.planner.admit_ai_request("alice", 2, 10, 60))
+        self.assertTrue(self.planner.admit_ai_request("alice", 2, 10, 60))
+        self.assertFalse(self.planner.admit_ai_request("alice", 2, 10, 60))
+        self.assertTrue(self.planner.admit_ai_request("bob", 2, 10, 60))
+        self.assertFalse(self.planner.admit_ai_request("alice", 1, 10, 60))
+
+    def test_ai_short_window_quota_is_owner_scoped_and_combined_with_daily_limit(self):
+        admit = self.planner.admit_ai_request
+        self.assertTrue(admit("alice-short", 10, 2, 60))
+        self.assertTrue(admit("alice-short", 10, 2, 60))
+        self.assertFalse(admit("alice-short", 10, 2, 60))
+        self.assertTrue(admit("bob-short", 10, 2, 60))
+        self.assertTrue(admit("daily-short", 2, 10, 60))
+        self.assertTrue(admit("daily-short", 2, 10, 60))
+        self.assertFalse(admit("daily-short", 2, 10, 60))
+
+    def test_ai_short_window_rollover_uses_database_time_without_sleeping(self):
+        admit = self.planner.admit_ai_request
+        owner = "window-rollover"
+        self.assertTrue(admit(owner, 5, 2, 30))
+        self.assertTrue(admit(owner, 5, 2, 30))
+        self.assertFalse(admit(owner, 5, 2, 30))
+        with self.psycopg.connect(self.dsn) as connection:
+            connection.execute("""UPDATE lp_ai_daily_usage
+                SET short_window_started_at = statement_timestamp() - interval '31 seconds'
+                WHERE user_id = %s
+                  AND usage_date = timezone('UTC', statement_timestamp())::date""",
+                (owner,))
+        self.assertTrue(admit(owner, 5, 2, 30))
+        self.assertTrue(admit(owner, 5, 2, 30))
+        self.assertFalse(admit(owner, 5, 2, 30))
 
     def test_ai_daily_quota_is_atomic_under_concurrency(self):
         limit, attempts = 4, 12
@@ -100,9 +155,20 @@ class PostgresStorageTests(unittest.TestCase):
         def run():
             planner = self.Planner(self.dsn)
             barrier.wait(timeout=10)
-            return planner.admit_ai_request("quota-race", limit)
+            return planner.admit_ai_request("quota-race", limit, attempts, 60)
         with ThreadPoolExecutor(max_workers=attempts) as pool:
             results = [future.result(timeout=25) for future in [pool.submit(run) for _ in range(attempts)]]
+        self.assertEqual(limit, sum(results), results)
+
+    def test_ai_daily_and_short_limits_are_atomic_across_processes(self):
+        limit, attempts = 3, 8
+        context = multiprocessing.get_context("spawn")
+        barrier = context.Barrier(attempts)
+        args = [(self.dsn, "quota-process-race", 20, limit, 60)] * attempts
+        with ProcessPoolExecutor(max_workers=attempts, mp_context=context,
+                                 initializer=_set_ai_quota_barrier,
+                                 initargs=(barrier,)) as pool:
+            results = list(pool.map(_process_admit_ai_request, args, timeout=60))
         self.assertEqual(limit, sum(results), results)
 
     def test_plan_discovery_empty_single_exact_and_multiple_pages(self):

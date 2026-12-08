@@ -52,6 +52,8 @@ class OutfitRecommendationAPITests(SignedIdentityFixture, unittest.TestCase):
         self.ranker = FakeRanker(["office"])
         settings = self.settings(ai_outfit_ranking_enabled=True,
                                  ai_daily_request_limit_per_account=5,
+                                 ai_short_window_request_limit_per_account=5,
+                                 ai_short_window_seconds=60,
                                  openai_api_key="test-only-key", openai_model="unit-test")
         self.app = create_app(settings, outfit_ranker=self.ranker)
         self.client = LocalASGIClient(self.app)
@@ -80,7 +82,7 @@ class OutfitRecommendationAPITests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual("Linen shirt", result["candidates"][0]["items"][0]["name"])
         self.assertIn("nothing was added to a plan", result["provenance"])
         self.assertIn("using your saved preferred colors", result["provenance"])
-        self.admit.assert_called_once_with(self.owner, 5)
+        self.admit.assert_called_once_with(self.owner, 5, 5, 60)
         self.assertEqual(2, self.context.call_count)
         self.assertEqual([self.owner, self.owner],
                          [call.args[0] for call in self.context.call_args_list])
@@ -137,7 +139,7 @@ class OutfitRecommendationAPITests(SignedIdentityFixture, unittest.TestCase):
         self.admit.return_value = False
         response = self.client.post(self.url, headers=self.headers, json=self.body)
         self.assertEqual(429, response.status_code, response.text)
-        self.admit.assert_called_once_with(self.owner, 5)
+        self.admit.assert_called_once_with(self.owner, 5, 5, 60)
         self.context.assert_not_called()
         self.assertEqual([], self.ranker.calls)
 

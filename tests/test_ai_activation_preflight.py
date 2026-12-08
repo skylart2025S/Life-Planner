@@ -15,6 +15,8 @@ class AiActivationPreflightTests(unittest.TestCase):
         self.assertFalse(report["configuration_changed"])
         self.assertEqual(report["chat"]["provider_enabled"], "false")
         self.assertEqual(report["chat"]["daily_request_limit"], "zero")
+        self.assertEqual(report["chat"]["short_window_request_limit"], "zero")
+        self.assertEqual(report["chat"]["short_window_seconds"], "positive")
         self.assertEqual(report["chat"]["first_route_config_blocker_after_startup_auth"], "database_url_missing")
         self.assertEqual(report["outfit_ranking"]["first_route_config_blocker_after_startup_auth"], "database_url_missing")
 
@@ -32,6 +34,8 @@ class AiActivationPreflightTests(unittest.TestCase):
                 "OPENAI_API_KEY": "sk-private-test-key",
                 "OPENAI_MODEL": "private-model-name",
                 "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "12",
+                "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": "8",
+                "AI_SHORT_WINDOW_SECONDS": "60",
             }
 
             report = build_report(env)
@@ -62,6 +66,7 @@ class AiActivationPreflightTests(unittest.TestCase):
                 "AUTH_JWKS_PATH": str(jwks),
                 "AI_PROVIDER_ENABLED": "true",
                 "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "3",
+                "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": "8",
             }
 
             report = build_report(env)
@@ -107,6 +112,52 @@ class AiActivationPreflightTests(unittest.TestCase):
                 report = build_report({"AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": value})
                 self.assertEqual(report["chat"]["daily_request_limit"], expected)
 
+    def test_short_window_limit_and_window_validation_match_server(self):
+        for value, expected in (("000000", "zero"), ("00008", "positive"),
+                                ("10000", "positive"), ("10001", "invalid")):
+            with self.subTest(short_limit=value):
+                report = build_report({"AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": value})
+                self.assertEqual(report["chat"]["short_window_request_limit"], expected)
+        for value, expected in (("1", "positive"), ("00060", "positive"),
+                                ("3600", "positive"), ("0", "invalid"),
+                                ("3601", "invalid"), ("1.5", "invalid")):
+            with self.subTest(short_seconds=value):
+                report = build_report({"AI_SHORT_WINDOW_SECONDS": value})
+                self.assertEqual(report["chat"]["short_window_seconds"], expected)
+
+    def test_oversized_numeric_values_are_invalid_before_integer_conversion(self):
+        huge = "0" * 5000 + "1"
+        report = build_report({
+            "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": huge,
+            "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": huge,
+            "AI_SHORT_WINDOW_SECONDS": huge,
+        })
+        self.assertEqual(report["startup"]["first_startup_blocker"],
+                         "daily_request_limit_invalid")
+        self.assertEqual(report["chat"]["daily_request_limit"], "invalid")
+        self.assertEqual(report["chat"]["short_window_request_limit"], "invalid")
+        self.assertEqual(report["chat"]["short_window_seconds"], "invalid")
+
+    def test_zero_short_window_limit_is_first_route_blocker_after_daily_cap(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jwks = Path(directory) / "keys.json"
+            jwks.touch()
+            env = {
+                "DATABASE_URL": "configured",
+                "AUTH_ISSUER": "configured",
+                "AUTH_AUDIENCE": "configured",
+                "AUTH_JWKS_PATH": str(jwks),
+                "AI_PROVIDER_ENABLED": "true",
+                "OPENAI_API_KEY": "present-only",
+                "OPENAI_MODEL": "present-only",
+                "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "12",
+                "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": "0",
+            }
+            report = build_report(env)
+
+        self.assertEqual(report["chat"]["first_route_config_blocker_after_startup_auth"],
+                         "short_window_request_limit_is_zero")
+
     def test_valid_runtime_presence_does_not_claim_release_readiness(self):
         with tempfile.TemporaryDirectory() as directory:
             jwks = Path(directory) / "keys.json"
@@ -121,6 +172,8 @@ class AiActivationPreflightTests(unittest.TestCase):
                 "OPENAI_API_KEY": "present-only",
                 "OPENAI_MODEL": "present-only",
                 "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "1",
+                "AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT": "4",
+                "AI_SHORT_WINDOW_SECONDS": "30",
             }
 
             report = build_report(env)

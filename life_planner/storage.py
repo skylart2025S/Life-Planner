@@ -434,26 +434,53 @@ class PostgresPlanner:
         plans = tuple(PlanSummary(row["plan_id"], row["revision"]) for row in rows[:limit])
         return PlanPage(plans, plans[-1].plan_id if len(rows) > limit else None)
 
-    def admit_ai_request(self, user_id: str, daily_limit: int) -> bool:
-        """Atomically consume one owner-scoped UTC-day AI request allowance.
+    def admit_ai_request(self, user_id: str, daily_limit: int,
+                         short_window_limit: int, short_window_seconds: int) -> bool:
+        """Atomically consume one owner-scoped daily and short-window allowance.
 
         Attempts are counted before plan reads/provider I/O and remain counted if
         a later provider call fails, since a failed external attempt may still cost.
-        This limits request volume; it is not a dollar budget.
+        Both limits constrain request volume; neither is a dollar budget. A single
+        PostgreSQL upsert serializes admissions for an account across processes.
         """
         _required(user_id, "User ID")
         if type(daily_limit) is not int or not 0 <= daily_limit <= 10000:
             raise ValueError("AI request limit must be an integer from 0 to 10000")
-        if daily_limit == 0:
+        if type(short_window_limit) is not int or not 0 <= short_window_limit <= 10000:
+            raise ValueError("AI short-window request limit must be an integer from 0 to 10000")
+        if type(short_window_seconds) is not int or not 1 <= short_window_seconds <= 86400:
+            raise ValueError("AI short-window duration must be an integer from 1 to 86400 seconds")
+        if daily_limit == 0 or short_window_limit == 0:
             return False
         with self._connect() as connection:
             row = connection.execute("""INSERT INTO lp_ai_daily_usage
-                (user_id, usage_date, request_count)
-                VALUES (%s, timezone('UTC', CURRENT_TIMESTAMP)::date, 1)
+                (user_id, usage_date, request_count, short_window_started_at,
+                 short_window_request_count)
+                VALUES (%s, timezone('UTC', statement_timestamp())::date, 1,
+                        statement_timestamp(), 1)
                 ON CONFLICT (user_id, usage_date) DO UPDATE
                 SET request_count = lp_ai_daily_usage.request_count + 1
+                  , short_window_started_at = CASE
+                        WHEN lp_ai_daily_usage.short_window_started_at
+                             <= EXCLUDED.short_window_started_at - make_interval(secs => %s)
+                        THEN EXCLUDED.short_window_started_at
+                        ELSE lp_ai_daily_usage.short_window_started_at
+                    END
+                  , short_window_request_count = CASE
+                        WHEN lp_ai_daily_usage.short_window_started_at
+                             <= EXCLUDED.short_window_started_at - make_interval(secs => %s)
+                        THEN 1
+                        ELSE lp_ai_daily_usage.short_window_request_count + 1
+                    END
                 WHERE lp_ai_daily_usage.request_count < %s
-                RETURNING request_count""", (user_id, daily_limit)).fetchone()
+                  AND (
+                    lp_ai_daily_usage.short_window_started_at
+                        <= EXCLUDED.short_window_started_at - make_interval(secs => %s)
+                    OR lp_ai_daily_usage.short_window_request_count < %s
+                  )
+                RETURNING request_count""",
+                (user_id, short_window_seconds, short_window_seconds,
+                 daily_limit, short_window_seconds, short_window_limit)).fetchone()
         return row is not None
 
     def read_plan(self, user_id: str, plan_id: str) -> PlanSnapshot:

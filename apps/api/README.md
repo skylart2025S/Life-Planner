@@ -73,10 +73,13 @@ The endpoint can create only a revision-bound preview, never apply it. The
 account chat UI is conditionally available when a trusted host injects
 `LifePlannerSessionProvider.getAccessToken`; every message requires fresh
 sharing consent, and applying a proposal requires separate explicit confirmation.
-This repository does not include a production sign-in host. The endpoint also
-requires a positive `AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` setting,
-which defaults to zero and atomically limits each authenticated owner by UTC day. It
-counts requests rather than dollars; failed provider attempts consume a slot. Offline
+This repository does not include a production sign-in host. Both
+`AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT` and
+`AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT` must be positive; both default to zero
+and deny requests. PostgreSQL atomically enforces both per authenticated owner,
+shared across application processes and before private data reads. The short-window
+duration is `AI_SHORT_WINDOW_SECONDS` (default 60). These settings count requests,
+not dollars; failed provider attempts consume a slot. Offline
 fake-provider tests make no live calls, and no paid usage or production deployment is
 configured or claimed. See
 [`docs/AI_INTEGRATION.md`](../docs/AI_INTEGRATION.md) for provider and release gates.
