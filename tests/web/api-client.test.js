@@ -319,3 +319,96 @@ test('maps concurrent preference updates to a sanitized, typed conflict', async 
   const conflict = harness(response({ error: { code: 'preferences_conflict', message: 'private account preferences', request_id: 'safe-id' } }, { status: 409 }));
   await assert.rejects(conflict.client.getPreferences(), error => error.status === 409 && error.code === 'preferences_conflict' && !error.message.includes('private'));
 });
+
+test('reads and replaces the owner pantry at the exact route with fresh ephemeral tokens', async () => {
+  const saved = { id: 'rice-1', name: 'Brown rice' };
+  const calls = []; let tokenNumber = 0;
+  const client = createApiClient({ baseUrl: '/api/', getAccessToken: () => `pantry-${++tokenNumber}`,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return response(calls.length === 1
+        ? { revision: 0, ingredients: [] }
+        : { revision: 1, ingredients: [saved] });
+    } });
+
+  assert.deepEqual(await client.getPantry(), { revision: 0, ingredients: [] });
+  assert.deepEqual(await client.putPantry(0, [saved]), { revision: 1, ingredients: [saved] });
+  assert.deepEqual(calls.map(({ url, init }) => [url, init.method]), [
+    ['/api/v1/pantry', 'GET'], ['/api/v1/pantry', 'PUT'],
+  ]);
+  assert.equal(calls[0].init.body, undefined);
+  assert.deepEqual(JSON.parse(calls[1].init.body), { expected_revision: 0, ingredients: [saved] });
+  assert.deepEqual(calls.map(call => call.init.headers.Authorization), ['Bearer pantry-1', 'Bearer pantry-2']);
+  assert.equal(tokenNumber, 2, 'each call requests a fresh ephemeral token');
+  assert.equal(calls.every(call => !/[?&](?:owner|owner_id|user_id)=/i.test(call.url)), true);
+  assert.equal(JSON.stringify(client).includes('pantry-1'), false);
+  assert.equal(calls[0].init.credentials, 'omit');
+  assert.equal(calls[0].init.cache, 'no-store');
+});
+
+test('rejects malformed pantry responses and writes before requesting a token', async () => {
+  const valid = { revision: 0, ingredients: [] };
+  for (const pantry of [
+    { ...valid, extra: true },
+    { ...valid, revision: -1 },
+    { ...valid, revision: Number.MAX_SAFE_INTEGER + 1 },
+    { ...valid, ingredients: [{ id: 'bad/id', name: 'Rice' }] },
+    { ...valid, ingredients: [{ id: 'rice', name: ' Rice' }] },
+    { ...valid, ingredients: [{ id: 'rice', name: 'Rice ' }] },
+    { ...valid, ingredients: [{ id: 'rice', name: '\0Rice' }] },
+    { ...valid, ingredients: [{ id: 'rice', name: 'x'.repeat(101) }] },
+    { ...valid, ingredients: [{ id: 'rice', name: '\ud800' }] },
+    { ...valid, ingredients: [{ id: 'rice', name: 'Rice' }, { id: 'rice', name: 'Beans' }] },
+    { ...valid, ingredients: [{ id: 'one', name: 'Peanut butter' }, { id: 'two', name: 'PEANUT   BUTTER' }] },
+    { ...valid, ingredients: Array.from({ length: 51 }, (_, i) => ({ id: `i-${i}`, name: `item ${i}` })) },
+  ]) {
+    const { client } = harness(response(pantry));
+    await assert.rejects(client.getPantry(), error => error.kind === 'response');
+  }
+
+  let tokenCalls = 0, fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokenCalls++; return 't'; },
+    fetchImpl: async () => { fetchCalls++; return response(valid); } });
+  const malformed = [
+    [true, []], [-1, []], [Number.MAX_SAFE_INTEGER, []], [0, null], [0, Array(51).fill({ id: 'x', name: 'item' })],
+    [0, [{ id: 'bad/id', name: 'Rice' }]], [0, [{ id: 'rice', name: ' Rice' }]],
+    [0, [{ id: 'rice', name: 'Rice\n' }]], [0, [{ id: 'rice', name: 'x'.repeat(101) }]],
+    [0, [{ id: 'rice', name: '\ud800' }]], [0, [{ id: 'rice', name: 'Rice', extra: true }]],
+    [0, [{ id: 'rice', name: 'Rice' }, { id: 'rice', name: 'Beans' }]],
+    [0, [{ id: 'one', name: 'Peanut butter' }, { id: 'two', name: 'PEANUT   BUTTER' }]],
+  ];
+  for (const [revision, ingredients] of malformed) {
+    assert.throws(() => client.putPantry(revision, ingredients), error => error.kind === 'request');
+  }
+  assert.throws(() => client.getPantry({ ownerId: 'other-owner' }), error => error.kind === 'request');
+  assert.throws(() => client.putPantry(0, [], { ownerId: 'other-owner' }), error => error.kind === 'request');
+  assert.equal(tokenCalls, 0);
+  assert.equal(fetchCalls, 0);
+});
+
+test('sanitizes pantry conflicts and does not fetch after cancellation while obtaining a token', async () => {
+  const conflict = harness(response({ error: {
+    code: 'pantry_conflict', message: 'private pantry contents', request_id: 'safe-id',
+  } }, { status: 409 }));
+  await assert.rejects(conflict.client.putPantry(0, []), error => {
+    assert.equal(error.status, 409);
+    assert.equal(error.code, 'pantry_conflict');
+    assert.match(error.message, /pantry changed/i);
+    assert.equal(error.message.includes('private'), false);
+    return true;
+  });
+
+  const controller = new AbortController(); let fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: async () => {
+    controller.abort();
+    return 'temporary-token';
+  }, fetchImpl: async () => { fetchCalls++; return response({ revision: 0, ingredients: [] }); } });
+  await assert.rejects(client.getPantry({ signal: controller.signal }), error => error.kind === 'aborted');
+  assert.equal(fetchCalls, 0);
+});
+
+test('applies the shared response-size bound to pantry snapshots', async () => {
+  const client = createApiClient({ maxResponseBytes: 64, getAccessToken: () => 'temporary',
+    fetchImpl: async () => response({ revision: 0, ingredients: [{ id: 'rice', name: 'x'.repeat(100) }] }) });
+  await assert.rejects(client.getPantry(), error => error.kind === 'response' && /too large/i.test(error.message));
+});
