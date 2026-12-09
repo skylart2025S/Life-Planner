@@ -1,4 +1,12 @@
-# Merged and verified: LP-106E real-browser weekly routine journey — PR #89
+# LP-103B5 — add another owned account plan (reviewed; publishing pending)
+
+The account-plan browser now keeps the create form available after a saved-plan list has loaded. A user can preview and separately confirm an additional account plan; the new plan has a distinct generated ID, joins the visible list, opens immediately with focus on its heading, and leaves the prior plan available. The first-plan empty-account flow remains intact. Sign-out clears plan content. This flow uses the host-provided account API only; it does not alter the separate device calendar or call AI.
+
+The implementation is `808829765f6d3e053b513975e9a8ccaacbaa0f7c`. Independent review accepted this exact head with no remaining findings; see [review](reports/2026-12-09-LP-103B5-review.md). Coordinator-observed local checks: all 161 web tests passed; all 11 serialized Chrome/browser tests passed, including the new populated-account create/cancel/confirm journey; syntax checks and `git diff --check` passed. The limited sandbox initially denied loopback access, so the web/browser suites were rerun with local test-server permissions and passed. Python tests were not rerun for this browser-only change. GitHub API access failed during cycle discovery, so current-head PR checks, push, and merge have not yet been observed. See [coordination review](reports/2026-12-09-LP-103B5-coordination-review.md), [delivery report](reports/2026-12-09-LP-103B5-delivery.md), and [handoff](reports/2026-12-09-LP-103B5-handoff.md).
+
+This is a saved-plan browser improvement, not production sign-in or live AI. The product's provider flags remain default-off and its request allowance defaults to zero; no provider call, secret configuration, spend, or deployment occurred. Live activation still requires the production identity/session host, managed server-side credentials, governed spend and abuse controls, retention/deletion behavior, and held-out quality/cost evaluation.
+
+# Previous delivery: LP-106E real-browser weekly routine journey — PR #89
 
 The device-only weekly routine journey now has real Chrome coverage for its storage disclosure, preview/cancel, explicit routine confirmation, stable occurrence IDs across reload, and skip/restore preview and confirmation. The flow also starts with an existing one-off calendar plan and verifies its full event record and raw saved calendar value remain unchanged through routine create, skip, and restore. The browser flow exposed a production API wiring defect: `app.js` called `RU.validateSkippedDates`, but the recurrence UI module did not expose the existing domain validator. The UI API now forwards that validator; recurrence rule semantics are unchanged.
 

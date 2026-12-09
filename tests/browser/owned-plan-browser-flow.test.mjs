@@ -345,7 +345,7 @@ test('first account plan requires an explicit confirmation and never writes the 
   await page.fill('owned-plan-create-end', '2026-12-08T13:00');
   await page.evaluate('document.querySelector("#owned-plan-create-name").focus()');
   await page.key('Enter', 'Enter', 13);
-  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'local-only preview');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review this new account plan")', 'local-only preview');
   assert.equal(await page.evaluate('document.documentElement.scrollWidth <= document.documentElement.clientWidth'), true,
     'the creation form fits the narrow mobile viewport');
   assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'preview does not send an account mutation');
@@ -357,7 +357,7 @@ test('first account plan requires an explicit confirmation and never writes the 
 
   await page.evaluate('window.__holdCreate = true');
   await page.click('#owned-plan-create-preview-button');
-  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'second preview');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review this new account plan")', 'second preview');
   await page.clickButton('Confirm and save account plan', 'document.querySelector("#owned-plan-create-preview")');
   await page.waitFor('window.__createCalls.length === 1', 'account create request started');
   assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview button").disabled'), true, 'confirmation is disabled during the pending save');
@@ -385,7 +385,7 @@ test('first account plan requires an explicit confirmation and never writes the 
   await page.fill('owned-plan-create-start', '2026-12-08T12:00');
   await page.fill('owned-plan-create-end', '2026-12-08T13:00');
   await page.click('#owned-plan-create-preview-button');
-  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review your first account plan")', 'preview after reconnect');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review this new account plan")', 'preview after reconnect');
   await page.clickButton('Confirm and save account plan', 'document.querySelector("#owned-plan-create-preview")');
   assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview button").disabled'), true,
     'confirmation is disabled during the pending save');
@@ -428,4 +428,137 @@ test('first account plan requires an explicit confirmation and never writes the 
     list: document.querySelector('#owned-plans-list').textContent
   }))()`);
   assert.deepEqual(cleared, { title: '', preview: '', plan: '', list: '' }, 'disconnect clears private draft and result text');
+});
+
+test('a populated account plan list can create a distinct plan after review and confirmation', async t => {
+  const browser = await startWardrobeBrowser();
+  t.after(() => browser.close());
+  const { page } = browser;
+  await page.send('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' });
+  await page.navigate('/apps/web/index.html');
+  await page.evaluate(`(() => {
+    window.__accountPlans = {
+      'existing-plan': {
+        plan_id: 'existing-plan', revision: 4,
+        items: [{ id: 'existing-event', title: 'Existing account commitment', kind: 'personal',
+          start: '2026-12-09T17:00:00.000Z', end: '2026-12-09T18:00:00.000Z', linked_to: null, fixed: false }]
+      }
+    };
+    window.__planApiCalls = [];
+    window.__createCalls = [];
+    window.__providerCalls = 0;
+    window.__accountApi = {
+      async listPlans({ signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__planApiCalls.push('listPlans');
+        return { plans: Object.values(window.__accountPlans).map(plan => ({ plan_id: plan.plan_id, revision: plan.revision })), next_after: null };
+      },
+      async readPlan(planId, { signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__planApiCalls.push('readPlan');
+        if (!window.__accountPlans[planId]) throw Object.assign(new Error('missing'), { kind: 'http', status: 404 });
+        return structuredClone(window.__accountPlans[planId]);
+      },
+      async createPlan(planId, body, { signal }) {
+        if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        window.__createCalls.push({ planId, body: structuredClone(body) });
+        const plan = { plan_id: planId, revision: 0, items: structuredClone(body.items) };
+        window.__accountPlans[planId] = plan;
+        return structuredClone(plan);
+      },
+      async chatIntent() {
+        window.__providerCalls += 1;
+        throw new Error('AI must not be called by plan creation');
+      }
+    };
+    Object.defineProperty(window, 'LifePlannerApiClient', { configurable: true, value: {
+      createApiClient: () => window.__accountApi
+    } });
+    window.LifePlannerSessionProvider = { getAccessToken: async () => 'ephemeral-test-token', apiBaseUrl: '/' };
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+
+  assert.equal(await page.evaluate('document.querySelector("#owned-plans-controls").hidden'), false);
+  const deviceBefore = await page.evaluate('JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))');
+  await page.click('#owned-plans-load');
+  await page.waitFor('document.querySelectorAll("#owned-plans-list .owned-plan-choice").length === 1', 'existing account plan list loaded');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create").hidden'), false,
+    'the additional-plan form is available beside a populated list');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-title").textContent'), 'Create another account plan');
+  assert.match(await page.evaluate('document.querySelector("#owned-plans-list").textContent'), /Plan existing-plan · revision 4/);
+
+  const times = await page.evaluate(`(() => {
+    const start = new Date(); start.setHours(start.getHours() + 2, 0, 0, 0);
+    const end = new Date(start.getTime() + 60 * 60 * 1000);
+    const local = value => [value.getFullYear(), String(value.getMonth() + 1).padStart(2, '0'), String(value.getDate()).padStart(2, '0')].join('-') + 'T' + String(value.getHours()).padStart(2, '0') + ':' + String(value.getMinutes()).padStart(2, '0');
+    return { start: local(start), end: local(end) };
+  })()`);
+  await page.fill('owned-plan-create-name', 'New account plan event');
+  await page.fill('owned-plan-create-kind', 'study');
+  await page.fill('owned-plan-create-start', times.start);
+  await page.fill('owned-plan-create-end', times.end);
+  await page.click('#owned-plan-create-preview-button');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review this new account plan")', 'additional plan preview');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'preview makes no create request');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview").textContent.includes("New account plan event")'), true);
+  assert.equal(await page.evaluate('JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))'), deviceBefore,
+    'preview leaves device storage unchanged');
+  await page.clickButton('Cancel preview', 'document.querySelector("#owned-plan-create-preview")');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'cancel makes no create request');
+  assert.equal(await page.evaluate('document.querySelector("#owned-plan-create-preview").textContent'), '');
+  assert.match(await page.evaluate('document.querySelector("#owned-plans-list").textContent'), /Plan existing-plan · revision 4/);
+
+  await page.click('#owned-plan-create-preview-button');
+  await page.waitFor('document.querySelector("#owned-plan-create-preview").textContent.includes("Review this new account plan")', 'preview reopened for confirmation');
+  assert.equal(await page.evaluate('window.__createCalls.length'), 0, 'reopening preview still does not create');
+  await page.clickButton('Confirm and save account plan', 'document.querySelector("#owned-plan-create-preview")');
+  await page.waitFor('window.__createCalls.length === 1 && document.querySelector("#owned-plan-detail").textContent.includes("New account plan event")',
+    'explicit confirmation creates and opens the new plan');
+
+  const created = await page.evaluate(`(() => {
+    const choices = [...document.querySelectorAll('#owned-plans-list .owned-plan-choice')];
+    return {
+      createCalls: window.__createCalls,
+      planText: document.querySelector('#owned-plans-list').textContent,
+      buttons: choices.map(button => ({ label: button.textContent, pressed: button.getAttribute('aria-pressed') })),
+      activeText: document.activeElement?.textContent,
+      activeTag: document.activeElement?.tagName,
+      activeTabIndex: document.activeElement?.tabIndex,
+      detail: document.querySelector('#owned-plan-detail').textContent,
+      device: JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))
+    };
+  })()`);
+  assert.equal(created.createCalls.length, 1, 'only explicit confirmation sends a create');
+  const newPlanId = created.createCalls[0].planId;
+  assert.notEqual(newPlanId, 'existing-plan', 'new plan receives a unique ID');
+  assert.equal(created.createCalls[0].body.items.length, 1);
+  assert.equal(created.createCalls[0].body.items[0].title, 'New account plan event');
+  assert.match(created.planText, /Plan existing-plan · revision 4/, 'the prior account plan remains listed');
+  assert.match(created.planText, new RegExp(`Plan ${newPlanId} · revision 0`), 'new plan joins the loaded account list');
+  assert.deepEqual(created.buttons, [
+    { label: 'Plan existing-plan · revision 4', pressed: 'false' },
+    { label: `Plan ${newPlanId} · revision 0`, pressed: 'true' }
+  ], 'new account plan is selected while the prior plan stays available');
+  assert.match(created.detail, /New account plan event/);
+  assert.equal(created.activeTag, 'H3', 'focus moves to the newly opened plan heading');
+  assert.equal(created.activeTabIndex, -1, 'the selected plan heading is programmatically focusable');
+  assert.equal(created.device, deviceBefore, 'account plan creation never changes device localStorage');
+  assert.equal(await page.evaluate('window.__providerCalls'), 0, 'account plan creation never calls the AI provider');
+
+  await page.evaluate(`(() => {
+    window.LifePlannerSessionProvider = null;
+    window.dispatchEvent(new Event('lifeplanner:session-changed'));
+  })()`);
+  await page.waitFor('document.querySelector("#owned-plans-controls").hidden === true', 'sign-out hides account controls');
+  const signedOut = await page.evaluate(`(() => ({
+    list: document.querySelector('#owned-plans-list').textContent,
+    detail: document.querySelector('#owned-plan-detail').textContent,
+    preview: document.querySelector('#owned-plan-create-preview').textContent,
+    status: document.querySelector('#owned-plans-status').textContent
+  }))()`);
+  assert.deepEqual(signedOut, { list: '', detail: '', preview: '', status: '' }, 'sign-out clears the account plan list and selected plan');
+  assert.equal(signedOut.list.includes(newPlanId) || signedOut.detail.includes('New account plan event'), false,
+    'sign-out removes private account-plan content');
+  assert.equal(await page.evaluate('JSON.stringify(Object.keys(localStorage).sort().map(key => [key, localStorage.getItem(key)]))'), deviceBefore,
+    'sign-out continues to leave device localStorage unchanged');
 });
