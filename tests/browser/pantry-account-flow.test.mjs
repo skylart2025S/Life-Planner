@@ -36,6 +36,7 @@ test('account pantry is explicitly loaded, previewed, revision-guarded, and clea
     window.__accountCalls = [];
     window.__putCount = 0;
     window.__conflict = false;
+    window.__failSave = false;
     window.__saved = null;
     window.LifePlannerApiClient = { createApiClient() { return {
       async getPantry() {
@@ -45,6 +46,7 @@ test('account pantry is explicitly loaded, previewed, revision-guarded, and clea
       async putPantry(expectedRevision, ingredients) {
         window.__putCount++;
         window.__accountCalls.push({ method: 'PUT', expectedRevision, ingredients: structuredClone(ingredients) });
+        if (window.__failSave) throw Object.assign(new Error('private network detail'), { kind: 'network' });
         if (window.__conflict) throw Object.assign(new Error('The pantry changed. Reload before saving again'),
           { status: 409, code: 'pantry_conflict' });
         window.__saved = { revision: expectedRevision + 1, ingredients: structuredClone(ingredients) };
@@ -70,6 +72,13 @@ test('account pantry is explicitly loaded, previewed, revision-guarded, and clea
   assert.equal(await page.evaluate('window.__putCount'), 0, 'cancel performs no write');
 
   await page.click('form button[type="submit"]');
+  await page.evaluate('window.__failSave = true');
+  await page.click('#confirm-save');
+  await page.waitFor('document.querySelector("#review-error").hidden === false', 'save error appears inside confirmation dialog');
+  assert.equal(await page.evaluate('document.querySelector("#review-dialog").open'), true);
+  assert.equal(await page.evaluate('document.querySelector("#error").hidden'), true, 'page alert is not obscured behind modal');
+  assert.match(await page.evaluate('document.querySelector("#review-error").textContent'), /could not be saved/i);
+  await page.evaluate('window.__failSave = false');
   await page.click('#confirm-save');
   await page.waitFor('document.querySelector("#status").textContent.includes("revision 5")', 'confirmed pantry save');
   const saved = await page.evaluate(`(() => ({ call: window.__accountCalls.find(call => call.method === 'PUT'),
@@ -78,7 +87,7 @@ test('account pantry is explicitly loaded, previewed, revision-guarded, and clea
   assert.deepEqual(saved.call.ingredients.map(item => item.name), ['Rice', 'Lentils']);
   assert.deepEqual(saved.pantry.ingredients.map(item => item.name), ['Rice', 'Lentils']);
   assert.equal(saved.storage, await page.evaluate('window.__localSnapshot'), 'account pantry never mutates device storage');
-  assert.deepEqual(await page.evaluate('window.__accountCalls.map(call => call.method)'), ['GET', 'PUT']);
+  assert.deepEqual(await page.evaluate('window.__accountCalls.map(call => call.method)'), ['GET', 'PUT', 'PUT']);
 
   await page.evaluate('window.__conflict = true');
   await page.fill('ingredient-name', 'Olive oil');

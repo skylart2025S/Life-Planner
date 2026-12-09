@@ -238,11 +238,6 @@ function hasUnpairedSurrogate(value) {
   }
   return false;
 }
-function pantryNameKey(value) {
-  // JS lowercasing covers ordinary caseless matches; the API performs the
-  // authoritative Unicode casefold check (including multi-character folds).
-  return value.trim().split(/\s+/u).join(' ').toLowerCase();
-}
 function validatePantryIngredient(value) {
   hasKeys(value, ['id', 'name']);
   if (typeof value.id !== 'string' || !PANTRY_ID_RE.test(value.id) ||
@@ -254,13 +249,11 @@ function validatePantry(value) {
   hasKeys(value, ['revision', 'ingredients']);
   if (!Number.isSafeInteger(value.revision) || value.revision < 0 ||
       !Array.isArray(value.ingredients) || value.ingredients.length > 50) responseFailure();
-  const ids = new Set(), names = new Set();
+  const ids = new Set();
   for (const ingredient of value.ingredients) {
     validatePantryIngredient(ingredient);
-    const name = pantryNameKey(ingredient.name);
-    if (!name || ids.has(ingredient.id) || names.has(name)) responseFailure();
+    if (ids.has(ingredient.id)) responseFailure();
     ids.add(ingredient.id);
-    names.add(name);
   }
   return value;
 }

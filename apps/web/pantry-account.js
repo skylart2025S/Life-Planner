@@ -156,12 +156,6 @@
       if (dead || !state.connected || !state.snapshot || state.busy || state.stale) return false;
       try {
         const draft = copyIngredients(ingredients);
-        const names = new Set();
-        for (const ingredient of draft) {
-          const key = ingredient.name.normalize('NFKC').replace(/\s+/g, ' ').toLocaleLowerCase('und');
-          if (names.has(key)) throw new Error('Use a different name for each pantry item.');
-          names.add(key);
-        }
         publish({ ...state, draft, preview: null, error: null, notice: 'Draft updated. Review it before saving.' });
         return true;
       } catch (error) {
@@ -186,12 +180,6 @@
       if (dead || !state.connected || !state.snapshot || state.busy || state.stale) return false;
       try {
         const ingredients = copyIngredients(state.draft);
-        const names = new Set();
-        for (const ingredient of ingredients) {
-          const key = ingredient.name.normalize('NFKC').replace(/\s+/g, ' ').toLocaleLowerCase('und');
-          if (names.has(key)) throw new Error('Use a different name for each pantry item.');
-          names.add(key);
-        }
         const frozenItems = ingredients.map(item => Object.freeze({ ...item }));
         const candidate = Object.freeze({ expectedRevision: state.snapshot.revision, ingredients: Object.freeze(frozenItems) });
         publish({ ...state, preview: candidate, error: null, notice: 'Review every account pantry item before confirming the save.' });
@@ -255,6 +243,7 @@
     const editor = $('editor');
     const status = $('status');
     const error = $('error');
+    const reviewError = $('review-error');
     const validation = $('validation');
     const list = $('ingredient-list');
     const dialog = $('review-dialog');
@@ -267,6 +256,8 @@
       list.replaceChildren();
       reviewList.replaceChildren();
       validation.textContent = '';
+      reviewError.textContent = '';
+      reviewError.hidden = true;
       if (dialog.open) dialog.close();
       renderedSnapshot = null;
     }
@@ -310,8 +301,10 @@
       if (!state.connected) availability.textContent = state.notice || 'Sign-in is not configured here. No account request has been made.';
       panel.hidden = !state.connected;
       status.textContent = state.notice || '';
-      error.hidden = !state.error;
+      error.hidden = !state.error || !!state.preview;
       error.textContent = state.error || '';
+      reviewError.hidden = !state.error || !state.preview;
+      reviewError.textContent = state.error || '';
       if (!state.snapshot && renderedSnapshot !== null) clearForm();
       loadButton.hidden = !!state.snapshot;
       loadButton.disabled = state.busy || !state.connected;

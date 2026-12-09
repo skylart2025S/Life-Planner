@@ -359,7 +359,6 @@ test('rejects malformed pantry responses and writes before requesting a token', 
     { ...valid, ingredients: [{ id: 'rice', name: 'x'.repeat(101) }] },
     { ...valid, ingredients: [{ id: 'rice', name: '\ud800' }] },
     { ...valid, ingredients: [{ id: 'rice', name: 'Rice' }, { id: 'rice', name: 'Beans' }] },
-    { ...valid, ingredients: [{ id: 'one', name: 'Peanut butter' }, { id: 'two', name: 'PEANUT   BUTTER' }] },
     { ...valid, ingredients: Array.from({ length: 51 }, (_, i) => ({ id: `i-${i}`, name: `item ${i}` })) },
   ]) {
     const { client } = harness(response(pantry));
@@ -375,7 +374,6 @@ test('rejects malformed pantry responses and writes before requesting a token', 
     [0, [{ id: 'rice', name: 'Rice\n' }]], [0, [{ id: 'rice', name: 'x'.repeat(101) }]],
     [0, [{ id: 'rice', name: '\ud800' }]], [0, [{ id: 'rice', name: 'Rice', extra: true }]],
     [0, [{ id: 'rice', name: 'Rice' }, { id: 'rice', name: 'Beans' }]],
-    [0, [{ id: 'one', name: 'Peanut butter' }, { id: 'two', name: 'PEANUT   BUTTER' }]],
   ];
   for (const [revision, ingredients] of malformed) {
     assert.throws(() => client.putPantry(revision, ingredients), error => error.kind === 'request');
@@ -384,6 +382,23 @@ test('rejects malformed pantry responses and writes before requesting a token', 
   assert.throws(() => client.putPantry(0, [], { ownerId: 'other-owner' }), error => error.kind === 'request');
   assert.equal(tokenCalls, 0);
   assert.equal(fetchCalls, 0);
+});
+
+test('leaves pantry name-equivalence decisions to the API without Unicode normalization', async () => {
+  const casefoldNames = [{ id: 'one', name: 'Straße' }, { id: 'two', name: 'STRASSE' }];
+  let capturedBody;
+  const rejectedByServer = createApiClient({ getAccessToken: () => 'temporary',
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      return response({ error: { code: 'invalid_request', message: 'untrusted' } }, { status: 422 });
+    } });
+  await assert.rejects(rejectedByServer.putPantry(0, casefoldNames), error => error.code === 'invalid_request');
+  assert.deepEqual(capturedBody.ingredients, casefoldNames, 'server receives original names for authoritative casefold validation');
+
+  const compatibilityNames = [{ id: 'fullwidth', name: 'Ｒｉｃｅ' }, { id: 'ascii', name: 'Rice' }];
+  const acceptsDistinct = createApiClient({ getAccessToken: () => 'temporary',
+    fetchImpl: async () => response({ revision: 1, ingredients: compatibilityNames }) });
+  assert.deepEqual(await acceptsDistinct.putPantry(0, compatibilityNames), { revision: 1, ingredients: compatibilityNames });
 });
 
 test('sanitizes pantry conflicts and does not fetch after cancellation while obtaining a token', async () => {

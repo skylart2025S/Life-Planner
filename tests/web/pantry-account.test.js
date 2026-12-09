@@ -104,14 +104,17 @@ test('add, edit, remove and preview are local draft operations until explicit co
   assert.equal(c.getState().preview, null);
 });
 
-test('validates 50-item bound, names, duplicate IDs and duplicate normalized names', async () => {
+test('validates pantry bounds and IDs while leaving name-equivalence rules to the API', async () => {
   const api = fakeApi({ revision: 0, ingredients: [] });
   const c = makeController(api);
   await c.load();
   assert.equal(c.setDraft(Array.from({ length: 51 }, (_, index) => ({ id: `i${index}`, name: `Food ${index}` }))), false);
   assert.equal(c.setDraft([{ id: 'bad id', name: 'Food' }]), false);
   assert.equal(c.setDraft([{ id: 'valid', name: ' Food ' }]), false);
-  assert.equal(c.setDraft([{ id: 'one', name: 'Peanut butter' }, { id: 'two', name: 'PEANUT   BUTTER' }]), false);
+  assert.equal(c.setDraft([{ id: 'one', name: 'Straße' }, { id: 'two', name: 'STRASSE' }]), true);
+  assert.equal(c.preview(), true);
+  assert.equal(c.getState().preview.ingredients[0].name, 'Straße');
+  await c.cancelPreview();
   assert.equal(c.setDraft(Array.from({ length: 50 }, (_, index) => ({ id: `i${index}`, name: `Food ${index}` }))), true);
   assert.equal(c.addIngredient('Extra'), false);
   assert.equal(c.getState().draft.length, 50);
@@ -205,7 +208,7 @@ class FakeElement {
 
 function renderedPage() {
   const ids = ['account-panel', 'availability', 'load', 'reload', 'editor', 'status', 'error', 'validation',
-    'ingredient-list', 'review-dialog', 'review-list', 'ingredient-name', 'add-ingredient', 'review', 'cancel-review', 'confirm-save'];
+    'ingredient-list', 'review-dialog', 'review-error', 'review-list', 'ingredient-name', 'add-ingredient', 'review', 'cancel-review', 'confirm-save'];
   const elements = new Map(ids.map(id => [id, new FakeElement(id)]));
   const documentStub = {
     readyState: 'complete',
@@ -254,6 +257,28 @@ test('rendered boundary does not load until clicked, renders names as text, prev
   page.cleanup();
 });
 
+test('save failures remain visible in the open review dialog', async () => {
+  const page = renderedPage();
+  const api = fakeApi({ revision: 2, ingredients: [] });
+  page.window.LifePlannerSessionProvider = { async getAccessToken() { return 'host-token'; } };
+  page.window.LifePlannerApiClient = { createApiClient() { return api; } };
+  Pantry.initialize();
+  page.elements.get('load').click();
+  await new Promise(resolve => setImmediate(resolve));
+  page.elements.get('ingredient-name').value = 'Oats';
+  page.elements.get('add-ingredient').click();
+  page.elements.get('editor').dispatch('submit');
+  api.putPantry = async () => { throw Object.assign(new Error('private network details'), { kind: 'network' }); };
+  page.elements.get('confirm-save').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(page.elements.get('review-dialog').open, true);
+  assert.equal(page.elements.get('review-error').hidden, false);
+  assert.equal(page.elements.get('review-error').textContent,
+    'The account pantry could not be saved. Your confirmed preview remains available to retry or cancel.');
+  assert.equal(page.elements.get('error').hidden, true, 'page-level alert is hidden behind the modal');
+  page.cleanup();
+});
+
 test('rendered page without host session makes no request and account activation remains explicit-load', async () => {
   const page = renderedPage();
   const api = fakeApi();
@@ -275,7 +300,8 @@ test('page markup exposes keyboard-accessible boundaries and accurate pantry dis
   const html = fs.readFileSync(path.join(__dirname, '../../apps/web/pantry.html'), 'utf8');
   const source = fs.readFileSync(path.join(__dirname, '../../apps/web/pantry-account.js'), 'utf8');
   for (const id of ['load', 'availability', 'account-panel', 'status', 'error', 'ingredient-name', 'add-ingredient',
-    'ingredient-list', 'review-dialog', 'cancel-review', 'confirm-save', 'reload']) assert.match(html, new RegExp(`id="${id}"`));
+    'ingredient-list', 'review-dialog', 'review-error', 'cancel-review', 'confirm-save', 'reload']) assert.match(html, new RegExp(`id="${id}"`));
+  assert.match(html, /<dialog[^>]*>[\s\S]*id="review-error" role="alert" aria-live="assertive"/);
   assert.match(html, /not verified/i);
   assert.match(html, /not sent to AI in this slice/i);
   assert.match(html, /not evidence of allergy safety/i);
