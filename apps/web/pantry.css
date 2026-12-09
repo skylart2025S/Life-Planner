@@ -71,6 +71,22 @@ legend { padding: 0 .4rem; color: #315648; font-weight: 700; }
 #ingredient-list li { display: grid; grid-template-columns: minmax(5rem, 1fr) minmax(10rem, 3fr) auto; gap: .75rem; align-items: center; }
 #ingredient-list label { font-size: .9rem; font-weight: 650; }
 #ingredient-list input { width: 100%; }
+#recipe-list, #recipe-ingredients, #candidate-list { display: grid; gap: .75rem; padding-left: 1.5rem; }
+#recipe-list > li, #candidate-list > li { padding: .9rem; border: 1px solid #e1e7e1; border-radius: .7rem; background: #fbfcfa; }
+#recipe-list li p, #candidate-list li p { margin: .35rem 0; overflow-wrap: anywhere; }
+#recipe-editor label { display: block; margin: .8rem 0 .35rem; color: #315648; font-weight: 650; }
+#recipe-editor label span { color: #64716b; font-size: .86rem; font-weight: 400; }
+#recipe-editor input, #recipe-tags { display: block; width: 100%; }
+#recipe-tags { min-height: 5rem; border: 1px solid #b8c9be; border-radius: .55rem; padding: .65rem .85rem; font: inherit; }
+#recipe-ingredients { max-height: 16rem; overflow: auto; padding: .65rem; border: 1px solid #dce5de; border-radius: .6rem; list-style: none; }
+#recipe-ingredients label { display: flex; align-items: center; gap: .6rem; margin: .25rem 0; font-weight: 400; }
+#recipe-ingredients input { width: 1.15rem; min-height: 1.15rem; }
+#meal-error, #recipe-review-error { color: #9a3d34; }
+#candidate-results { margin-top: 1.25rem; padding: 1rem; border-radius: .8rem; background: #f2f6f2; }
+#clarification { padding: .85rem; border-left: 4px solid #b58d39; background: #fff9e9; line-height: 1.55; }
+#candidate-provenance { margin-top: 1rem; }
+#recipe-review-list li { margin: .65rem 0; overflow-wrap: anywhere; }
+textarea:focus-visible { outline: 3px solid #a5d6b9; outline-offset: 2px; }
 .add-row input { flex: 1 1 14rem; }
 #error, #validation { color: #9a3d34; }
 #validation { min-height: 1.4rem; }

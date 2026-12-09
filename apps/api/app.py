@@ -23,7 +23,9 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              OutfitRecommendationRequest, OutfitRecommendationResponse,
                              OutfitRecommendationClarificationResponse,
                              PantryPutRequest, PantryResponse, WardrobePutRequest,
-                             WardrobeResponse, parse_time)
+                             WardrobeResponse, RecipesPutRequest, RecipesResponse,
+                             MealCandidateRequest, MealCandidatesResponse,
+                             MealCandidateClarificationResponse, parse_time)
 from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
                                  Unsupported, interpret)
 from life_planner.intent_handoff import persist_validated_move
@@ -31,6 +33,9 @@ from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.outfit_recommendation import (InvalidRecommendation, MissingOutfitContext,
                                                  build_outfit_candidates,
                                                  validate_outfit_selection)
+from life_planner.meal_recommendation import (IngredientSnapshot, RecipeSnapshot,
+                                               InvalidMealRecommendation, MissingMealContext,
+                                               validate_meal_recommendations)
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
@@ -46,6 +51,31 @@ def _item_response(item):
             "start": utc(item.start), "end": utc(item.end), "linked_to": item.linked_to,
             "fixed": item.fixed,
             "outfit_snapshot": _outfit_snapshot_response(item.outfit_snapshot)}
+
+
+def _meal_candidate_question(question):
+    """Reword core clarifications for unverified owner-entered recipe notes."""
+    messages = {
+        "No trusted recipe source was supplied, so there are no meal candidates to review.":
+            "No saved account recipes are available to match against your pantry.",
+        "The trusted recipe source has no candidates to review.":
+            "No saved account recipes are available to match against your pantry.",
+        "No recipe selection was supplied, so there are no meal candidates to review.":
+            "No saved account recipes are available to match against your pantry.",
+        "A selected recipe requires ingredients not present in the supplied pantry snapshot.":
+            "A saved recipe lists ingredients missing from the current pantry snapshot.",
+        "A saved avoided-ingredient note did not exactly match the trusted source catalog; "
+        "please clarify the ingredient name.":
+            "A saved avoided-ingredient note did not exactly match any saved recipe ingredient name; "
+            "please clarify the ingredient name.",
+        "No source recipe declared every saved dietary restriction by exact name; "
+        "please review the restriction labels.":
+            "No saved recipe lists every dietary restriction by exact tag. These tags are unverified; "
+            "please review them.",
+        "No selected source recipe matched the saved avoided-ingredient notes.":
+            "No saved recipe matched the saved avoided-ingredient notes.",
+    }
+    return messages.get(question, question)
 
 
 def _outfit_snapshot_response(snapshot):
@@ -384,6 +414,117 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
             raise APIError(400, "invalid_request", "Invalid pantry snapshot") from None
         return {"revision": snapshot.revision,
                 "ingredients": list(snapshot.ingredients)}
+
+    @app.get("/v1/recipes", response_model=RecipesResponse,
+             description="Read only the authenticated owner's explicitly entered recipes. "
+                         "Names, ingredient lists, cuisine, and dietary tags are unverified user text; "
+                         "they are not an external recipe source or allergy-safety certification.")
+    def read_recipes(request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Recipes do not accept query parameters")
+        snapshot = storage_call(
+            "recipes_read", storage.read_recipes, user_id,
+            unavailable_message="Saved recipes are temporarily unavailable; retry the request")
+        return {"revision": snapshot.revision, "recipes": list(snapshot.recipes)}
+
+    @app.put("/v1/recipes", response_model=RecipesResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Replace the authenticated owner's unverified, explicitly entered recipe notes "
+                         "at an exact revision. This does not call AI or verify ingredients, tags, "
+                         "nutrition, or allergy safety.")
+    def write_recipes(body: RecipesPutRequest, request: Request,
+                      user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Recipes do not accept query parameters")
+        try:
+            snapshot = storage_call(
+                "recipes_put", storage.put_recipes, user_id, body.expected_revision,
+                [recipe.model_dump() for recipe in body.recipes],
+                unavailable_message="Saved recipes are temporarily unavailable; retry the request")
+        except ValueError:
+            raise APIError(400, "invalid_request", "Invalid saved recipes") from None
+        return {"revision": snapshot.revision, "recipes": list(snapshot.recipes)}
+
+    @app.post("/v1/recipes/meal-candidates",
+              response_model=MealCandidatesResponse | MealCandidateClarificationResponse,
+              responses={409: {"model": ErrorResponse}, 503: {"model": ErrorResponse}},
+              description="Deterministically matches the authenticated owner's saved unverified recipe "
+                          "notes against one read-only owner-scoped snapshot of their pantry and meal "
+                          "preferences. No provider is called. Results are not medical advice or an "
+                          "allergy-safety guarantee; recipes with any saved allergy notes yield clarification.")
+    async def meal_candidates(body: MealCandidateRequest, request: Request,
+                              user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Meal candidates do not accept query parameters")
+        context = await run_in_threadpool(
+            storage_call, "meal_context_read", storage.read_meal_candidate_context, user_id,
+            unavailable_message="Meal context is temporarily unavailable; retry the request")
+        pantry_revision = context.pantry.revision
+        preferences_revision = context.preferences.revision
+        recipe_revision = context.recipes.revision
+        if (body.pantry_revision != pantry_revision
+                or body.preferences_revision != preferences_revision
+                or body.recipe_revision != recipe_revision):
+            raise APIError(409, "meal_context_changed",
+                           "Saved meal context changed. Reload pantry, preferences, and recipes before requesting candidates")
+
+        ingredient_catalog = {}
+        source_recipes = []
+        selections = []
+        for recipe in context.recipes.recipes:
+            for ingredient in recipe["ingredients"]:
+                ingredient_catalog[ingredient["id"]] = ingredient
+            source_recipes.append({
+                "id": recipe["id"],
+                # Recipes are replaced as one collection, so the collection
+                # revision also versions each candidate record.
+                "revision": recipe_revision,
+                "name": recipe["name"],
+                "ingredient_ids": [item["id"] for item in recipe["ingredients"]],
+                "cuisine": recipe["cuisine"],
+                "dietary_tags": recipe["dietary_tags"],
+            })
+            selections.append({"recipe_id": recipe["id"],
+                               "recipe_revision": recipe_revision,
+                               "recipe_source_revision": recipe_revision})
+        source = RecipeSnapshot(
+            recipe_revision,
+            tuple(ingredient_catalog.values()),
+            tuple(source_recipes),
+        )
+        try:
+            result = validate_meal_recommendations(
+                IngredientSnapshot(pantry_revision, context.pantry.ingredients),
+                context.preferences, source, selections)
+        except (InvalidMealRecommendation, TypeError, ValueError, OverflowError):
+            raise APIError(503, "meal_candidates_unavailable",
+                           "Meal candidates are temporarily unavailable") from None
+
+        revisions = {"pantry_revision": pantry_revision,
+                     "preferences_revision": preferences_revision,
+                     "recipe_revision": recipe_revision,
+                     "recipe_source_revision": recipe_revision}
+        if isinstance(result, MissingMealContext):
+            return {"type": "clarification",
+                    "question": _meal_candidate_question(result.question),
+                    "candidates": [], **revisions}
+        candidates = [{
+            "id": candidate.id,
+            "recipe_revision": candidate.recipe_revision,
+            "name": candidate.name,
+            "ingredients": [{"id": item.id, "name": item.name}
+                            for item in candidate.ingredients],
+            "cuisine": candidate.cuisine,
+            "dietary_tags": list(candidate.dietary_tags),
+        } for candidate in result.candidates]
+        return {
+            "type": "recommendations", **revisions, "candidates": candidates,
+            "provenance": (
+                "Matched owner-entered, unverified recipe names, ingredients, and dietary tags "
+                "against the current account pantry and saved meal preferences by exact IDs and "
+                "names. Recipe completeness is not independently verified; no allergy-safety "
+                "claim is made. Candidates were selected deterministically without an AI/provider call."),
+        }
 
     @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
               responses={503: {"model": ErrorResponse}},

@@ -18,8 +18,9 @@ const MAX_CONFIGURED_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 65_536;
 const SAFE_ERROR_CODES = new Set([
   'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict', 'wardrobe_conflict',
-  'preferences_conflict', 'pantry_conflict',
+  'preferences_conflict', 'pantry_conflict', 'recipes_conflict', 'meal_context_changed',
   'outfit_recommendations_unavailable',
+  'meal_candidates_unavailable',
   'outfit_context_changed',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
   'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
@@ -33,6 +34,9 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['wardrobe_conflict', 'The account wardrobe changed. Reload it before importing again.'],
   ['preferences_conflict', 'Account preferences changed. Reload them before saving again.'],
   ['pantry_conflict', 'The pantry changed. Reload it before saving again.'],
+  ['recipes_conflict', 'The recipe library changed. Reload it before saving again.'],
+  ['meal_context_changed', 'The pantry, meal preferences, or recipe library changed. Reload before trying again.'],
+  ['meal_candidates_unavailable', 'Meal candidates are temporarily unavailable.'],
   ['outfit_recommendations_unavailable', 'AI outfit recommendations are temporarily unavailable.'],
   ['outfit_context_changed', 'The account wardrobe or saved preferences changed. Reload before trying again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
@@ -277,6 +281,144 @@ function validatePantryWriteResult(value, expectedRevision, ingredients) {
         ingredient.name !== ingredients[index].name)) responseFailure();
   return value;
 }
+const MAX_RECIPES = 100;
+const MAX_RECIPE_CATALOG_INGREDIENTS = 500;
+const MAX_RECIPE_INGREDIENTS = 50;
+const MAX_DIETARY_TAGS = 50;
+function validateRecipeIngredient(value) {
+  hasKeys(value, ['id', 'name']);
+  if (typeof value.id !== 'string' || !PANTRY_ID_RE.test(value.id) ||
+      typeof value.name !== 'string' || value.name.length < 1 || value.name.length > 100 ||
+      !value.name.trim() || value.name !== value.name.trim() ||
+      PANTRY_CONTROL_RE.test(value.name) || hasUnpairedSurrogate(value.name)) responseFailure();
+}
+function validateRecipe(value) {
+  hasKeys(value, ['id', 'name', 'ingredients', 'cuisine', 'dietary_tags']);
+  if (typeof value.id !== 'string' || !PANTRY_ID_RE.test(value.id) ||
+      typeof value.name !== 'string' || value.name.length < 1 || value.name.length > 120 ||
+      !value.name.trim() || value.name !== value.name.trim() ||
+      PANTRY_CONTROL_RE.test(value.name) || hasUnpairedSurrogate(value.name) ||
+      !(value.cuisine === null || (typeof value.cuisine === 'string' && value.cuisine.length > 0 &&
+        value.cuisine.length <= 80 && value.cuisine === value.cuisine.trim() &&
+        !PANTRY_CONTROL_RE.test(value.cuisine) && !hasUnpairedSurrogate(value.cuisine))) ||
+      !Array.isArray(value.ingredients) || value.ingredients.length < 1 ||
+      value.ingredients.length > MAX_RECIPE_INGREDIENTS ||
+      !Array.isArray(value.dietary_tags) || value.dietary_tags.length > MAX_DIETARY_TAGS) responseFailure();
+  const ingredientIds = new Set();
+  for (const ingredient of value.ingredients) {
+    validateRecipeIngredient(ingredient);
+    if (ingredientIds.has(ingredient.id)) responseFailure();
+    ingredientIds.add(ingredient.id);
+  }
+  for (const tag of value.dietary_tags) {
+    if (typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || tag.length > 100 ||
+        PANTRY_CONTROL_RE.test(tag) || hasUnpairedSurrogate(tag)) responseFailure();
+  }
+}
+function validateRecipes(value) {
+  hasKeys(value, ['revision', 'recipes']);
+  if (!Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      !Array.isArray(value.recipes) || value.recipes.length > MAX_RECIPES) responseFailure();
+  const ids = new Set();
+  const catalog = new Map();
+  for (const recipe of value.recipes) {
+    validateRecipe(recipe);
+    if (ids.has(recipe.id)) responseFailure();
+    ids.add(recipe.id);
+    for (const ingredient of recipe.ingredients) {
+      const known = catalog.get(ingredient.id);
+      if (known !== undefined && known !== ingredient.name) responseFailure();
+      catalog.set(ingredient.id, ingredient.name);
+    }
+  }
+  if (catalog.size > MAX_RECIPE_CATALOG_INGREDIENTS) responseFailure();
+  return value;
+}
+function validateRecipesWrite(recipes, expectedRevision) {
+  if (!Array.isArray(recipes) || recipes.length > MAX_RECIPES ||
+      !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+      expectedRevision >= Number.MAX_SAFE_INTEGER) {
+    throw new ApiClientError('A valid recipe library and revision are required.', { kind: 'request' });
+  }
+  try { validateRecipes({ revision: expectedRevision, recipes }); }
+  catch { throw new ApiClientError('A valid recipe library and revision are required.', { kind: 'request' }); }
+  // Build a fresh strict object so caller-owned objects and extra keys are never
+  // serialized to the account API.
+  return recipes.map(recipe => ({
+    id: recipe.id,
+    name: recipe.name,
+    ingredients: recipe.ingredients.map(({ id, name }) => ({ id, name })),
+    cuisine: recipe.cuisine,
+    dietary_tags: [...recipe.dietary_tags],
+  }));
+}
+function validateRecipesWriteResult(value, expectedRevision, recipes) {
+  validateRecipes(value);
+  const sameRecipe = (actual, expected) => actual.id === expected.id && actual.name === expected.name &&
+    actual.cuisine === expected.cuisine && actual.ingredients.length === expected.ingredients.length &&
+    actual.ingredients.every((ingredient, index) => ingredient.id === expected.ingredients[index].id &&
+      ingredient.name === expected.ingredients[index].name) &&
+    actual.dietary_tags.length === expected.dietary_tags.length &&
+    actual.dietary_tags.every((tag, index) => tag === expected.dietary_tags[index]);
+  if (value.revision !== expectedRevision + 1 || value.recipes.length !== recipes.length ||
+      value.recipes.some((recipe, index) => !sameRecipe(recipe, recipes[index]))) responseFailure();
+  return value;
+}
+function validRevision(value) { return Number.isSafeInteger(value) && value >= 0; }
+function validateMealCandidatesForRequest(value, revisions) {
+  validateMealCandidates(value);
+  if (value.pantry_revision !== revisions.pantryRevision ||
+      value.preferences_revision !== revisions.preferencesRevision ||
+      value.recipe_revision !== revisions.recipeRevision ||
+      value.recipe_source_revision !== revisions.recipeRevision ||
+      value.candidates.some(candidate => candidate.recipe_revision !== value.recipe_revision)) responseFailure();
+  return value;
+}
+function validateMealCandidates(value) {
+  if (value && value.type === 'clarification') {
+    hasKeys(value, ['type', 'question', 'candidates', 'pantry_revision', 'preferences_revision', 'recipe_revision', 'recipe_source_revision']);
+    if (typeof value.question !== 'string' || !value.question.trim() || value.question.length > 500 ||
+        PANTRY_CONTROL_RE.test(value.question) || hasUnpairedSurrogate(value.question) ||
+        !Array.isArray(value.candidates) || value.candidates.length !== 0 ||
+        !validRevision(value.pantry_revision) || !validRevision(value.preferences_revision) ||
+        !validRevision(value.recipe_revision) ||
+        !validRevision(value.recipe_source_revision)) responseFailure();
+    return value;
+  }
+  hasKeys(value, ['type', 'pantry_revision', 'preferences_revision', 'recipe_revision', 'recipe_source_revision', 'candidates', 'provenance']);
+  if (value.type !== 'recommendations' || !validRevision(value.pantry_revision) ||
+      !validRevision(value.preferences_revision) || !validRevision(value.recipe_revision) ||
+      !validRevision(value.recipe_source_revision) ||
+      !Array.isArray(value.candidates) || value.candidates.length < 1 || value.candidates.length > 3 ||
+      typeof value.provenance !== 'string' || !value.provenance.trim() || value.provenance.length > 800 ||
+      PANTRY_CONTROL_RE.test(value.provenance) || hasUnpairedSurrogate(value.provenance)) responseFailure();
+  const ids = new Set();
+  for (const candidate of value.candidates) {
+    hasKeys(candidate, ['id', 'recipe_revision', 'name', 'ingredients', 'cuisine', 'dietary_tags']);
+    if (typeof candidate.id !== 'string' || !PANTRY_ID_RE.test(candidate.id) || ids.has(candidate.id) ||
+        !validRevision(candidate.recipe_revision) || typeof candidate.name !== 'string' || !candidate.name.trim() ||
+        candidate.name.length > 120 || candidate.name !== candidate.name.trim() ||
+        PANTRY_CONTROL_RE.test(candidate.name) || hasUnpairedSurrogate(candidate.name) ||
+        !(candidate.cuisine === null || (typeof candidate.cuisine === 'string' && candidate.cuisine.length > 0 &&
+          candidate.cuisine.length <= 80 && candidate.cuisine === candidate.cuisine.trim() &&
+          !PANTRY_CONTROL_RE.test(candidate.cuisine) && !hasUnpairedSurrogate(candidate.cuisine))) ||
+        !Array.isArray(candidate.ingredients) || candidate.ingredients.length < 1 ||
+        candidate.ingredients.length > MAX_RECIPE_INGREDIENTS || !Array.isArray(candidate.dietary_tags) ||
+        candidate.dietary_tags.length > MAX_DIETARY_TAGS) responseFailure();
+    ids.add(candidate.id);
+    const ingredientIds = new Set();
+    for (const ingredient of candidate.ingredients) {
+      validateRecipeIngredient(ingredient);
+      if (ingredientIds.has(ingredient.id)) responseFailure();
+      ingredientIds.add(ingredient.id);
+    }
+    for (const tag of candidate.dietary_tags) {
+      if (typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || tag.length > 100 ||
+          PANTRY_CONTROL_RE.test(tag) || hasUnpairedSurrogate(tag)) responseFailure();
+    }
+  }
+  return value;
+}
 function validateOutfitRecommendations(value) {
   if (value && value.type === 'clarification') {
     hasKeys(value, ['type', 'question', 'wardrobe_revision', 'preference_revision']);
@@ -388,6 +530,8 @@ function validateResult(kind, value) {
     case 'wardrobe': validateWardrobe(value); break;
     case 'preferences': validatePreferences(value); break;
     case 'pantry': validatePantry(value); break;
+    case 'recipes': validateRecipes(value); break;
+    case 'meal-candidates': validateMealCandidates(value); break;
     case 'outfit-attachment':
       hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
@@ -650,6 +794,47 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
         expected_revision: expectedRevision, ingredients: input,
       }, signal: options.signal, expected: 'pantry' }).then(value =>
         validatePantryWriteResult(value, expectedRevision, input));
+    },
+    /** Read the authenticated owner's explicitly managed recipe library. */
+    getRecipes(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('The recipe library request is invalid.', { kind: 'request' });
+      }
+      return request('/v1/recipes', { signal: options.signal, expected: 'recipes' });
+    },
+    /** Replace the explicit recipe library using its current snapshot revision. */
+    putRecipes(expectedRevision, recipes, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('A valid recipe library revision is required.', { kind: 'request' });
+      }
+      const { signal } = options;
+      const bodyRecipes = validateRecipesWrite(recipes, expectedRevision);
+      return request('/v1/recipes', { method: 'PUT', body: {
+        expected_revision: expectedRevision, recipes: bodyRecipes,
+      }, signal, expected: 'recipes' }).then(value =>
+        validateRecipesWriteResult(value, expectedRevision, bodyRecipes));
+    },
+    /** Return deterministic meal candidates for exact, previously loaded revisions.
+     * This submits revision references only: pantry and recipe facts are not sent.
+     */
+    getMealCandidates(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['pantryRevision', 'preferencesRevision', 'recipeRevision', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid meal-candidate request is required.', { kind: 'request' });
+      }
+      const { pantryRevision, preferencesRevision, recipeRevision, signal } = options;
+      if (!validRevision(pantryRevision) || !validRevision(preferencesRevision) || !validRevision(recipeRevision)) {
+        throw new ApiClientError('Reload your pantry, preferences, and recipe library before requesting meal candidates.', { kind: 'request' });
+      }
+      return request('/v1/recipes/meal-candidates', { method: 'POST', body: {
+        pantry_revision: pantryRevision,
+        preferences_revision: preferencesRevision,
+        recipe_revision: recipeRevision,
+      }, signal, expected: 'meal-candidates' }).then(value => validateMealCandidatesForRequest(value, {
+        pantryRevision, preferencesRevision, recipeRevision,
+      }));
     },
     /** Attach an explicitly selected owner-wardrobe outfit to an account plan event. */
     attachOutfit(planId, itemId, selection, options = {}) {

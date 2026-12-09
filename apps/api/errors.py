@@ -45,6 +45,9 @@ def storage_call(operation, function, *args,
         message = str(error)
         if operation == "create" and message == "Plan already exists":
             raise APIError(409, "plan_exists", "Plan already exists") from None
+        if operation == "recipes_put" and message == "Stale recipes; reload before saving":
+            raise APIError(409, "recipes_conflict",
+                           "Saved recipes changed. Reload before saving again") from None
         if operation == "create" and message in (
             "Duplicate item ID", "Dependencies must link directly to a root item"
         ):

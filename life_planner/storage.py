@@ -69,6 +69,19 @@ class PantrySnapshot:
 
 
 @dataclass(frozen=True)
+class RecipeCatalogSnapshot:
+    revision: int
+    recipes: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class MealCandidateContext:
+    pantry: PantrySnapshot
+    preferences: PreferencesSnapshot
+    recipes: RecipeCatalogSnapshot
+
+
+@dataclass(frozen=True)
 class OutfitAttachmentResult:
     applied_revision: int
     snapshot: OutfitSnapshot
@@ -86,12 +99,17 @@ class StalePantryError(ValueError):
     """The pantry changed after the caller read its current revision."""
 
 
+class StaleRecipesError(ValueError):
+    """The account recipes changed after the caller read their current revision."""
+
+
 _EMPTY_MEAL_PREFERENCES = {
     "dietary_restrictions": [], "allergies": [], "avoided_ingredients": [],
     "preferred_cuisines": []
 }
 _EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
 _PANTRY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_RECIPE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def _normalize_pantry_name(value: str) -> str:
@@ -125,6 +143,79 @@ def _validate_pantry_ingredients(value) -> list[dict]:
         ids.add(identifier)
         names.add(normalized_name)
         validated.append({"id": identifier, "name": name})
+    return validated
+
+
+def _recipe_text(value, maximum: int, label: str) -> str:
+    if (type(value) is not str or not 1 <= len(value) <= maximum
+            or value != value.strip()
+            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)):
+        raise ValueError(f"Invalid recipe {label}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"Invalid recipe {label}") from None
+    return value
+
+
+def _validate_account_recipes(value) -> list[dict]:
+    """Validate bounded owner-entered recipe descriptions as unverified facts."""
+    if type(value) is not list or len(value) > 100:
+        raise ValueError("Recipe catalog supports at most 100 recipes")
+    validated = []
+    recipe_ids = set()
+    ingredients_by_id = {}
+    ids_by_name = {}
+    for recipe in value:
+        if type(recipe) is not dict or set(recipe) != {
+                "id", "name", "ingredients", "cuisine", "dietary_tags"}:
+            raise ValueError("Invalid account recipe")
+        identifier = recipe["id"]
+        if (type(identifier) is not str
+                or _RECIPE_ID_PATTERN.fullmatch(identifier) is None
+                or identifier in recipe_ids):
+            raise ValueError("Duplicate or invalid recipe ID")
+        name = _recipe_text(recipe["name"], 120, "name")
+        cuisine = recipe["cuisine"]
+        if cuisine is not None:
+            cuisine = _recipe_text(cuisine, 80, "cuisine")
+        raw_ingredients = recipe["ingredients"]
+        if type(raw_ingredients) is not list or not 1 <= len(raw_ingredients) <= 50:
+            raise ValueError("Each recipe requires 1 to 50 ingredients")
+        ingredients, current_ids, current_names = [], set(), set()
+        for ingredient in raw_ingredients:
+            if type(ingredient) is not dict or set(ingredient) != {"id", "name"}:
+                raise ValueError("Invalid recipe ingredient")
+            ingredient_id = ingredient["id"]
+            if (type(ingredient_id) is not str
+                    or _RECIPE_ID_PATTERN.fullmatch(ingredient_id) is None):
+                raise ValueError("Invalid recipe ingredient ID")
+            ingredient_name = _recipe_text(ingredient["name"], 100, "ingredient name")
+            normalized = _normalize_pantry_name(ingredient_name)
+            if ingredient_id in current_ids or normalized in current_names:
+                raise ValueError("Duplicate recipe ingredient")
+            if (ingredient_id in ingredients_by_id
+                    and ingredients_by_id[ingredient_id] != ingredient_name):
+                raise ValueError("Recipe ingredient IDs must have consistent names")
+            if normalized in ids_by_name and ids_by_name[normalized] != ingredient_id:
+                raise ValueError("Recipe ingredient names must have consistent IDs")
+            current_ids.add(ingredient_id)
+            current_names.add(normalized)
+            ingredients_by_id[ingredient_id] = ingredient_name
+            ids_by_name[normalized] = ingredient_id
+            ingredients.append({"id": ingredient_id, "name": ingredient_name})
+        tags = recipe["dietary_tags"]
+        if type(tags) is not list or len(tags) > 50:
+            raise ValueError("Recipe supports at most 50 dietary tags")
+        checked_tags = [_recipe_text(tag, 100, "dietary tag") for tag in tags]
+        normalized_tags = [_normalize_pantry_name(tag) for tag in checked_tags]
+        if len(set(normalized_tags)) != len(normalized_tags):
+            raise ValueError("Duplicate recipe dietary tag")
+        recipe_ids.add(identifier)
+        validated.append({"id": identifier, "name": name, "ingredients": ingredients,
+                          "cuisine": cuisine, "dietary_tags": checked_tags})
+    if len(ingredients_by_id) > 500:
+        raise ValueError("Recipe catalog supports at most 500 unique ingredients")
     return validated
 
 
@@ -460,18 +551,71 @@ class PostgresPlanner:
                 (updated_revision, _jsonb(meal), _jsonb(wardrobe), user_id))
         return PreferencesSnapshot(updated_revision, meal, wardrobe)
 
+    @staticmethod
+    def _pantry_snapshot(connection, user_id: str) -> PantrySnapshot:
+        row = connection.execute(
+            "SELECT revision, ingredients FROM lp_account_pantry WHERE user_id = %s",
+            (user_id,)).fetchone()
+        if row is None:
+            return PantrySnapshot(0, ())
+        ingredients = _validate_pantry_ingredients(row["ingredients"])
+        return PantrySnapshot(row["revision"], tuple(ingredients))
+
+    @staticmethod
+    def _recipe_catalog_snapshot(connection, user_id: str) -> RecipeCatalogSnapshot:
+        row = connection.execute(
+            "SELECT revision, recipes FROM lp_account_recipes WHERE user_id = %s",
+            (user_id,)).fetchone()
+        if row is None:
+            return RecipeCatalogSnapshot(0, ())
+        recipes = _validate_account_recipes(row["recipes"])
+        return RecipeCatalogSnapshot(row["revision"], tuple(recipes))
+
+    def read_recipes(self, user_id: str) -> RecipeCatalogSnapshot:
+        """Read only one authenticated owner's explicitly entered recipe facts."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            return self._recipe_catalog_snapshot(connection, user_id)
+
+    def put_recipes(self, user_id: str, expected_revision: int,
+                    recipes: list[dict]) -> RecipeCatalogSnapshot:
+        """Replace one owner's unverified recipe notes using serialized CAS."""
+        _required(user_id, "User ID")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 2:
+            raise ValueError("Invalid recipe revision")
+        recipes = _validate_account_recipes(recipes)
+        with self._connect() as connection:
+            connection.execute("""INSERT INTO lp_account_recipes (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            row = connection.execute("""SELECT revision FROM lp_account_recipes
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            revision = row["revision"]
+            if revision != expected_revision:
+                raise StaleRecipesError("Stale recipes; reload before saving")
+            updated_revision = revision + 1
+            connection.execute("""UPDATE lp_account_recipes
+                SET revision = %s, recipes = %s WHERE user_id = %s""",
+                (updated_revision, _jsonb(recipes), user_id))
+        return RecipeCatalogSnapshot(updated_revision, tuple(recipes))
+
+    def read_meal_candidate_context(self, user_id: str) -> MealCandidateContext:
+        """Read pantry, saved preferences, and recipes in one owner-scoped snapshot."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            return MealCandidateContext(
+                self._pantry_snapshot(connection, user_id),
+                self._preferences_snapshot(connection, user_id),
+                self._recipe_catalog_snapshot(connection, user_id),
+            )
+
     def read_pantry(self, user_id: str) -> PantrySnapshot:
         """Read only the authenticated owner's explicit pantry snapshot."""
         _required(user_id, "User ID")
         with self._connect() as connection:
             connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            row = connection.execute(
-                "SELECT revision, ingredients FROM lp_account_pantry WHERE user_id = %s",
-                (user_id,)).fetchone()
-            if row is None:
-                return PantrySnapshot(0, ())
-            ingredients = _validate_pantry_ingredients(row["ingredients"])
-            return PantrySnapshot(row["revision"], tuple(ingredients))
+            return self._pantry_snapshot(connection, user_id)
 
     def put_pantry(self, user_id: str, expected_revision: int,
                    ingredients: list[dict]) -> PantrySnapshot:
