@@ -16,6 +16,13 @@ from test_wardrobe_api import LocalASGIClient
 from test_auth import ISSUER, SignedIdentityFixture
 
 
+class RecipeASGIClient(LocalASGIClient):
+    """Local ASGI test client with the POST verb used by recipe routes."""
+
+    def post(self, path, **kwargs):
+        return self.request("POST", path, **kwargs)
+
+
 RICE_RECIPE = {
     "id": "rice_bowl",
     "name": "Simple rice bowl",
@@ -67,8 +74,10 @@ class RecipeModelTests(unittest.TestCase):
                 {"id": str(i), "name": f"ingredient {i}"} for i in range(51)
             ]}]},
             {"expected_revision": 0, "recipes": [RICE_RECIPE, RICE_RECIPE]},
-            {"expected_revision": 0, "recipes": [{**RICE_RECIPE, "ingredients": [
-                {"id": "rice", "name": "Rice"}, {"id": "beans", "name": "Bean"}]}]},
+            {"expected_revision": 0, "recipes": [RICE_RECIPE, {
+                "id": "another_recipe", "name": "Another bowl",
+                "ingredients": [{"id": "beans", "name": "Bean"}],
+                "cuisine": None, "dietary_tags": []}]},
         ]
         for payload in bad_requests:
             with self.subTest(payload=payload), self.assertRaises(ValueError):
@@ -98,7 +107,7 @@ class RecipeRouteTests(SignedIdentityFixture, unittest.TestCase):
 
         self.owner = derive_owner(ISSUER, "alice")
         self.app = create_app(self.settings())
-        self.client = LocalASGIClient(self.app)
+        self.client = RecipeASGIClient(self.app)
         self.headers = {"Authorization": "Bearer " + self.token()}
         self.empty_recipes = RecipeCatalogSnapshot(0, ())
         self.saved_recipes = RecipeCatalogSnapshot(1, (RICE_RECIPE,))

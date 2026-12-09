@@ -40,7 +40,7 @@ from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
                                   StalePantryError, StalePreferencesError,
-                                  StaleWardrobeError)
+                                  StaleWardrobeError, StaleRecipesError)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -441,6 +441,9 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
                 "recipes_put", storage.put_recipes, user_id, body.expected_revision,
                 [recipe.model_dump() for recipe in body.recipes],
                 unavailable_message="Saved recipes are temporarily unavailable; retry the request")
+        except StaleRecipesError:
+            raise APIError(409, "recipes_conflict",
+                           "Saved recipes changed. Reload before saving again") from None
         except ValueError:
             raise APIError(400, "invalid_request", "Invalid saved recipes") from None
         return {"revision": snapshot.revision, "recipes": list(snapshot.recipes)}
