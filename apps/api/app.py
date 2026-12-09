@@ -22,7 +22,8 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              PreferencesResponse, ProposalResponse,
                              OutfitRecommendationRequest, OutfitRecommendationResponse,
                              OutfitRecommendationClarificationResponse,
-                             WardrobePutRequest, WardrobeResponse, parse_time)
+                             PantryPutRequest, PantryResponse, WardrobePutRequest,
+                             WardrobeResponse, parse_time)
 from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
                                  Unsupported, interpret)
 from life_planner.intent_handoff import persist_validated_move
@@ -33,7 +34,8 @@ from life_planner.outfit_recommendation import (InvalidRecommendation, MissingOu
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
-                                  StalePreferencesError, StaleWardrobeError)
+                                  StalePantryError, StalePreferencesError,
+                                  StaleWardrobeError)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -351,6 +353,37 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
                            "Preferences changed. Reload before saving again") from None
         return {"revision": snapshot.revision, "meal": snapshot.meal,
                 "wardrobe": snapshot.wardrobe}
+
+    @app.get("/v1/pantry", response_model=PantryResponse,
+             description="Read only explicit pantry facts saved for the authenticated owner.")
+    def read_pantry(request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Pantry does not accept query parameters")
+        snapshot = storage_call("pantry_read", storage.read_pantry, user_id,
+                                unavailable_message="Pantry is temporarily unavailable; retry the request")
+        return {"revision": snapshot.revision,
+                "ingredients": list(snapshot.ingredients)}
+
+    @app.put("/v1/pantry", response_model=PantryResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Atomically replace the authenticated owner's explicit pantry facts "
+                         "when the supplied revision matches. Names are user-entered facts only.")
+    def write_pantry(body: PantryPutRequest, request: Request,
+                     user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Pantry does not accept query parameters")
+        try:
+            snapshot = storage_call(
+                "pantry_put", storage.put_pantry, user_id, body.expected_revision,
+                [ingredient.model_dump() for ingredient in body.ingredients],
+                unavailable_message="Pantry is temporarily unavailable; retry the request")
+        except StalePantryError:
+            raise APIError(409, "pantry_conflict",
+                           "The pantry changed. Reload before saving again") from None
+        except ValueError:
+            raise APIError(400, "invalid_request", "Invalid pantry snapshot") from None
+        return {"revision": snapshot.revision,
+                "ingredients": list(snapshot.ingredients)}
 
     @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
               responses={503: {"model": ErrorResponse}},
