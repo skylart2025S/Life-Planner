@@ -11,6 +11,7 @@ from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 import re
+import unicodedata
 from uuid import uuid4
 
 from life_planner.planning import Change, PlanItem, Planner, Proposal, utc
@@ -62,6 +63,12 @@ class PreferencesSnapshot:
 
 
 @dataclass(frozen=True)
+class PantrySnapshot:
+    revision: int
+    ingredients: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
 class OutfitAttachmentResult:
     applied_revision: int
     snapshot: OutfitSnapshot
@@ -75,11 +82,50 @@ class StalePreferencesError(ValueError):
     """Account preferences changed after the caller read their current revision."""
 
 
+class StalePantryError(ValueError):
+    """The pantry changed after the caller read its current revision."""
+
+
 _EMPTY_MEAL_PREFERENCES = {
     "dietary_restrictions": [], "allergies": [], "avoided_ingredients": [],
     "preferred_cuisines": []
 }
 _EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
+_PANTRY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _normalize_pantry_name(value: str) -> str:
+    """Match the meal consumer's Unicode case-folded, whitespace-collapsed key."""
+    return " ".join(value.casefold().split())
+
+
+def _validate_pantry_ingredients(value) -> list[dict]:
+    """Validate the explicit pantry facts accepted by the owner-scoped resource."""
+    if type(value) is not list or len(value) > 50:
+        raise ValueError("Pantry supports at most 50 ingredients")
+    validated = []
+    ids, names = set(), set()
+    for entry in value:
+        if type(entry) is not dict or set(entry) != {"id", "name"}:
+            raise ValueError("Invalid pantry ingredient")
+        identifier, name = entry["id"], entry["name"]
+        if (type(identifier) is not str or _PANTRY_ID_PATTERN.fullmatch(identifier) is None
+                or type(name) is not str or not 1 <= len(name) <= 100):
+            raise ValueError("Invalid pantry ingredient")
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Invalid pantry ingredient") from None
+        if (name != name.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in name)):
+            raise ValueError("Invalid pantry ingredient")
+        normalized_name = _normalize_pantry_name(name)
+        if not normalized_name or identifier in ids or normalized_name in names:
+            raise ValueError("Duplicate or empty pantry ingredient")
+        ids.add(identifier)
+        names.add(normalized_name)
+        validated.append({"id": identifier, "name": name})
+    return validated
 
 
 def _postgres_driver():
@@ -413,6 +459,41 @@ class PostgresPlanner:
                 SET revision = %s, meal = %s, wardrobe = %s WHERE user_id = %s""",
                 (updated_revision, _jsonb(meal), _jsonb(wardrobe), user_id))
         return PreferencesSnapshot(updated_revision, meal, wardrobe)
+
+    def read_pantry(self, user_id: str) -> PantrySnapshot:
+        """Read only the authenticated owner's explicit pantry snapshot."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = connection.execute(
+                "SELECT revision, ingredients FROM lp_account_pantry WHERE user_id = %s",
+                (user_id,)).fetchone()
+            if row is None:
+                return PantrySnapshot(0, ())
+            ingredients = _validate_pantry_ingredients(row["ingredients"])
+            return PantrySnapshot(row["revision"], tuple(ingredients))
+
+    def put_pantry(self, user_id: str, expected_revision: int,
+                   ingredients: list[dict]) -> PantrySnapshot:
+        """Atomically replace one owner's pantry after an exact revision match."""
+        _required(user_id, "User ID")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 2:
+            raise ValueError("Invalid pantry revision")
+        ingredients = _validate_pantry_ingredients(ingredients)
+        with self._connect() as connection:
+            # Insert-and-lock serializes the first writer as well as later CAS updates.
+            connection.execute("""INSERT INTO lp_account_pantry (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            row = connection.execute("""SELECT revision FROM lp_account_pantry
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            revision = row["revision"]
+            if revision != expected_revision:
+                raise StalePantryError("Stale pantry; reload before saving")
+            updated_revision = revision + 1
+            connection.execute("""UPDATE lp_account_pantry
+                SET revision = %s, ingredients = %s WHERE user_id = %s""",
+                (updated_revision, _jsonb(ingredients), user_id))
+        return PantrySnapshot(updated_revision, tuple(ingredients))
 
     def create_plan(self, user_id: str, plan_id: str, items: list[PlanItem]) -> None:
         scope = self._scope(user_id, plan_id)
