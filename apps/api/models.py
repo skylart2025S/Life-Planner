@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import re
+import unicodedata
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Annotated, Literal
 
@@ -407,6 +408,52 @@ class PreferencesPutRequest(StrictModel):
     expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
     meal: MealPreferences
     wardrobe: WardrobePreferences
+
+
+class PantryIngredient(StrictModel):
+    id: Annotated[str, Field(strict=True, min_length=1, max_length=64)]
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=100)]
+
+    @field_validator("id")
+    @classmethod
+    def valid_identifier(cls, value):
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) is None:
+            raise ValueError("ID must contain only ASCII letters, numbers, underscores, or hyphens")
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def valid_user_name(cls, value):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Name must be valid Unicode text") from None
+        if (not " ".join(value.split()) or value != value.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)):
+            raise ValueError("Name must be non-empty text without control characters")
+        return value
+
+
+def _pantry_name_key(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+class PantryPutRequest(StrictModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    ingredients: Annotated[list[PantryIngredient], Field(max_length=50)]
+
+    @model_validator(mode="after")
+    def unique_ingredients(self):
+        ids = [item.id for item in self.ingredients]
+        names = [_pantry_name_key(item.name) for item in self.ingredients]
+        if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+            raise ValueError("Duplicate pantry ingredients")
+        return self
+
+
+class PantryResponse(StrictModel):
+    revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    ingredients: Annotated[list[PantryIngredient], Field(max_length=50)]
 
 
 class PreferencesResponse(StrictModel):

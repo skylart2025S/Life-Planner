@@ -4,6 +4,17 @@ import psycopg
 from starlette.responses import JSONResponse
 
 
+_DEFAULT_STORAGE_UNAVAILABLE_MESSAGE = (
+    "Service temporarily unavailable; retry an apply with the same idempotency key")
+
+
+def _safe_unavailable_message(value):
+    if (type(value) is str and 1 <= len(value) <= 200 and value == value.strip()
+            and all(" " <= char <= "~" for char in value)):
+        return value
+    return _DEFAULT_STORAGE_UNAVAILABLE_MESSAGE
+
+
 class APIError(Exception):
     def __init__(self, status: int, code: str, message: str):
         self.status, self.code, self.message = status, code, message
@@ -19,14 +30,15 @@ def error_response(status, code, message, request_id):
                         status_code=status, headers=headers)
 
 
-def storage_call(operation, function, *args, **kwargs):
+def storage_call(operation, function, *args,
+                 unavailable_message=_DEFAULT_STORAGE_UNAVAILABLE_MESSAGE, **kwargs):
     try:
         return function(*args, **kwargs)
     except KeyError:
         raise APIError(404, "not_found", "Resource not found") from None
     except psycopg.OperationalError:
         raise APIError(503, "temporarily_unavailable",
-                       "Service temporarily unavailable; retry an apply with the same idempotency key") from None
+                       _safe_unavailable_message(unavailable_message)) from None
     except ValueError as error:
         # Only known domain failures are client errors. Corrupt stored proposals,
         # mismatched before-images, and unknown failures remain internal errors.
