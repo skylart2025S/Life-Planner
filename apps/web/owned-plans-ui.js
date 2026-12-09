@@ -52,6 +52,7 @@
     resetCreateForm();
     let controller = null;
     let hadConnectedSession = false;
+    let focusedCreatedPlan = null;
 
     function resetCreateForm() {
       const start = new Date();
@@ -226,7 +227,7 @@
       if (!preview) return;
       const section = el('section', undefined, 'owned-plan-preview');
       section.setAttribute('aria-labelledby', 'owned-plan-create-preview-title');
-      const heading = el('h4', state.createOutcomeUncertain ? 'Check your account-plan save' : 'Review your first account plan');
+      const heading = el('h4', state.createOutcomeUncertain ? 'Check your account-plan save' : 'Review this new account plan');
       heading.id = 'owned-plan-create-preview-title';
       section.append(heading);
       section.append(el('p', 'This preview contains one event. Confirming sends it to your account. The separate calendar on this device is untouched.', 'calendar-caption'));
@@ -296,7 +297,11 @@
       else moreButton.textContent = 'Load more plans';
       dateInput.disabled = state.selecting || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
       const hasPlans = (state.plans || []).length > 0;
-      createSection.hidden = hasPlans || (state.status !== 'empty' && !state.createPreview);
+      const accountListLoaded = state.status === 'empty' || state.status === 'ready' || state.status === 'selection';
+      createSection.hidden = !accountListLoaded && !state.createPreview;
+      document.getElementById('owned-plan-create-title').textContent = hasPlans
+        ? 'Create another account plan'
+        : 'Create your first account plan';
       const formLocked = createLocked || !!state.selecting || !!state.previewing || !!state.applying;
       for (const field of [createTitle, createKind, createStart, createEnd, createFixed]) field.disabled = formLocked;
       createButton.disabled = formLocked;
@@ -331,6 +336,15 @@
         if (preview) detail.append(preview);
         const outfitPreview = renderOutfitPreview(state);
         if (outfitPreview) detail.append(outfitPreview);
+      }
+
+      if (state.createSaved && state.createSaved.plan_id !== focusedCreatedPlan && state.selectedPlan?.plan_id === state.createSaved.plan_id) {
+        focusedCreatedPlan = state.createSaved.plan_id;
+        const heading = detail.querySelector('h3');
+        if (heading) {
+          heading.tabIndex = -1;
+          heading.focus();
+        }
       }
     }
 
