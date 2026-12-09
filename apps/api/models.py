@@ -462,6 +462,144 @@ class PreferencesResponse(StrictModel):
     wardrobe: WardrobePreferences
 
 
+# Recipes in this API are explicit account-entered descriptions. Their ingredient
+# lists and dietary tags have not been independently verified, and the schemas
+# must not be read as a nutrition or allergy-safety guarantee.
+RecipeID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
+                                pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+RecipeText = Annotated[str, Field(strict=True, min_length=1, max_length=120)]
+
+
+class RecipeIngredientRecord(StrictModel):
+    id: RecipeID
+    name: Annotated[str, Field(strict=True, min_length=1, max_length=100)]
+
+    @field_validator("name")
+    @classmethod
+    def valid_recipe_ingredient_name(cls, value):
+        return _recipe_text(value, 100, "ingredient name")
+
+
+def _recipe_text(value, maximum, label):
+    if (value != value.strip() or len(value) > maximum
+            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)):
+        raise ValueError(f"Invalid recipe {label}")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"Invalid recipe {label}") from None
+    return value
+
+
+class AccountRecipe(StrictModel):
+    id: RecipeID
+    name: RecipeText
+    ingredients: Annotated[list[RecipeIngredientRecord], Field(min_length=1, max_length=50)]
+    cuisine: Annotated[str, Field(strict=True, min_length=1, max_length=80)] | None = None
+    dietary_tags: Annotated[list[Annotated[str, Field(strict=True, min_length=1, max_length=100)]],
+                            Field(max_length=50)]
+
+    @field_validator("name")
+    @classmethod
+    def valid_recipe_name(cls, value):
+        return _recipe_text(value, 120, "name")
+
+    @field_validator("cuisine")
+    @classmethod
+    def valid_cuisine(cls, value):
+        return None if value is None else _recipe_text(value, 80, "cuisine")
+
+    @field_validator("dietary_tags")
+    @classmethod
+    def valid_dietary_tags(cls, values):
+        checked = [_recipe_text(value, 100, "dietary tag") for value in values]
+        normalized = [" ".join(value.casefold().split()) for value in checked]
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("Duplicate recipe dietary tag")
+        return checked
+
+    @model_validator(mode="after")
+    def unique_ingredients(self):
+        ids = [item.id for item in self.ingredients]
+        names = [" ".join(item.name.casefold().split()) for item in self.ingredients]
+        if len(set(ids)) != len(ids) or len(set(names)) != len(names):
+            raise ValueError("Duplicate recipe ingredient")
+        return self
+
+
+def _recipe_name_key(value):
+    return " ".join(value.casefold().split())
+
+
+class RecipesPutRequest(StrictModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    recipes: Annotated[list[AccountRecipe], Field(max_length=100)]
+
+    @model_validator(mode="after")
+    def unique_and_consistent_ingredients(self):
+        ids = [recipe.id for recipe in self.recipes]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Duplicate recipe IDs")
+        # The matching contract uses stable exact ingredient IDs. A name/ID must
+        # therefore mean the same explicit fact across all saved recipes.
+        ingredients_by_id = {}
+        ids_by_name = {}
+        for recipe in self.recipes:
+            for ingredient in recipe.ingredients:
+                normalized = _recipe_name_key(ingredient.name)
+                if (ingredient.id in ingredients_by_id
+                        and ingredients_by_id[ingredient.id] != ingredient.name):
+                    raise ValueError("Recipe ingredient IDs must have consistent names")
+                if (normalized in ids_by_name and ids_by_name[normalized] != ingredient.id):
+                    raise ValueError("Recipe ingredient names must have consistent IDs")
+                ingredients_by_id[ingredient.id] = ingredient.name
+                ids_by_name[normalized] = ingredient.id
+        if len(ingredients_by_id) > 500:
+            raise ValueError("Recipe catalog supports at most 500 unique ingredients")
+        return self
+
+
+class RecipesResponse(StrictModel):
+    revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipes: Annotated[list[AccountRecipe], Field(max_length=100)]
+
+
+class MealCandidateRequest(StrictModel):
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+
+
+class MealCandidate(StrictModel):
+    id: RecipeID
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    name: RecipeText
+    ingredients: Annotated[list[RecipeIngredientRecord], Field(min_length=1, max_length=50)]
+    cuisine: Annotated[str, Field(strict=True, min_length=1, max_length=80)] | None
+    dietary_tags: Annotated[list[Annotated[str, Field(strict=True, min_length=1, max_length=100)]],
+                            Field(max_length=50)]
+
+
+class MealCandidatesResponse(StrictModel):
+    type: Literal["recommendations"]
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_source_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    candidates: Annotated[list[MealCandidate], Field(min_length=1, max_length=3)]
+    provenance: Annotated[str, Field(strict=True, min_length=1, max_length=800)]
+
+
+class MealCandidateClarificationResponse(StrictModel):
+    type: Literal["clarification"]
+    question: Annotated[str, Field(strict=True, min_length=1, max_length=500)]
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_source_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    candidates: Annotated[list[MealCandidate], Field(max_length=0)] = Field(default_factory=list)
+
+
 class ErrorDetail(StrictModel):
     code: str
     message: str

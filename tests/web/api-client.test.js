@@ -427,3 +427,182 @@ test('applies the shared response-size bound to pantry snapshots', async () => {
     fetchImpl: async () => response({ revision: 0, ingredients: [{ id: 'rice', name: 'x'.repeat(100) }] }) });
   await assert.rejects(client.getPantry(), error => error.kind === 'response' && /too large/i.test(error.message));
 });
+
+const recipeCatalog = [
+  { id: 'rice-bowl', name: 'Chickpea rice bowl', ingredients: [
+    { id: 'rice', name: 'Brown rice' }, { id: 'chickpea', name: 'Chickpeas' },
+  ], cuisine: 'Mediterranean', dietary_tags: ['vegan', 'gluten-free'] },
+  { id: 'rice-soup', name: 'Rice and chickpea soup', ingredients: [
+    { id: 'rice', name: 'Brown rice' }, { id: 'chickpea', name: 'Chickpeas' },
+  ], cuisine: null, dietary_tags: ['vegan'] },
+];
+
+test('reads and replaces the exact account recipe-library contract with fresh ephemeral tokens', async () => {
+  const calls = []; let tokenNumber = 0;
+  const client = createApiClient({ baseUrl: '/api/', getAccessToken: () => `recipe-${++tokenNumber}`,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return response(calls.length === 1
+        ? { revision: 4, recipes: recipeCatalog }
+        : { revision: 5, recipes: recipeCatalog });
+    } });
+
+  assert.deepEqual(await client.getRecipes(), { revision: 4, recipes: recipeCatalog });
+  assert.deepEqual(await client.putRecipes(4, recipeCatalog), { revision: 5, recipes: recipeCatalog });
+  assert.deepEqual(calls.map(({ url, init }) => [url, init.method]), [
+    ['/api/v1/recipes', 'GET'], ['/api/v1/recipes', 'PUT'],
+  ]);
+  assert.equal(calls[0].init.body, undefined);
+  assert.deepEqual(JSON.parse(calls[1].init.body), { expected_revision: 4, recipes: recipeCatalog });
+  assert.deepEqual(calls.map(call => call.init.headers.Authorization), ['Bearer recipe-1', 'Bearer recipe-2']);
+  assert.equal(tokenNumber, 2, 'each request obtains a fresh token from the host');
+  assert.equal(calls.every(call => !call.url.includes('Chickpeas') && !call.url.includes('rice-bowl')), true);
+  assert.equal(calls.every(call => call.init.credentials === 'omit' && call.init.cache === 'no-store'), true);
+  assert.equal(JSON.stringify(client).includes('recipe-1'), false);
+});
+
+test('rejects malformed recipes, unknown fields, and oversized recipe catalogs', async () => {
+  const good = { revision: 1, recipes: recipeCatalog };
+  const tooManyRecipes = { revision: 1, recipes: Array.from({ length: 101 }, (_, index) => ({
+    ...recipeCatalog[0], id: `recipe-${index}`,
+  })) };
+  const tooManyUniqueIngredients = { revision: 1, recipes: Array.from({ length: 11 }, (_, recipeIndex) => ({
+    id: `recipe-${recipeIndex}`, name: 'Recipe', cuisine: null, dietary_tags: [],
+    ingredients: Array.from({ length: 50 }, (_, ingredientIndex) => ({
+      id: `i-${recipeIndex}-${ingredientIndex}`, name: `Ingredient ${recipeIndex}-${ingredientIndex}`,
+    })),
+  })) };
+  const invalidResponses = [
+    { ...good, extra: true },
+    { ...good, revision: -1 },
+    { ...good, revision: Number.MAX_SAFE_INTEGER + 1 },
+    tooManyRecipes,
+    tooManyUniqueIngredients,
+    { revision: 1, recipes: [{ ...recipeCatalog[0], extra: true }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], name: ' Recipe' }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], name: '\ud800' }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], cuisine: 'x'.repeat(81) }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], dietary_tags: Array(51).fill('vegan') }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], dietary_tags: [' vegan'] }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], ingredients: [{ id: 'bad/id', name: 'Rice' }] }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], ingredients: [{ ...recipeCatalog[0].ingredients[0], extra: true }] }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], ingredients: [recipeCatalog[0].ingredients[0], recipeCatalog[0].ingredients[0]] }] },
+    { revision: 1, recipes: [{ ...recipeCatalog[0], ingredients: [{ id: 'rice', name: 'Brown rice' }, { id: 'rice', name: 'White rice' }] }] },
+    { revision: 1, recipes: [recipeCatalog[0], { ...recipeCatalog[1], id: recipeCatalog[0].id }] },
+  ];
+  for (const payload of invalidResponses) {
+    const { client } = harness(response(payload));
+    await assert.rejects(client.getRecipes(), error => error.kind === 'response');
+  }
+  const badSaveResponse = createApiClient({ getAccessToken: () => 't', fetchImpl: async () => response({
+    revision: 2, recipes: [{ ...recipeCatalog[0], name: 'Server changed this' }],
+  }) });
+  await assert.rejects(badSaveResponse.putRecipes(1, [recipeCatalog[0]]), error => error.kind === 'response');
+});
+
+test('validates recipe-library writes before auth and strips no unknown data into the request', () => {
+  let tokenCalls = 0, fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokenCalls++; return 't'; },
+    fetchImpl: async () => { fetchCalls++; return response({ revision: 1, recipes: recipeCatalog }); } });
+  for (const [revision, recipes, options] of [
+    [0, [{ ...recipeCatalog[0], secret: 'do not send' }], {}],
+    [0, [{ ...recipeCatalog[0], ingredients: [] }], {}],
+    [0, [{ ...recipeCatalog[0], dietary_tags: ['\0'] }], {}],
+    [0, [{ ...recipeCatalog[0], name: 'x'.repeat(121) }], {}],
+    [0, [{ ...recipeCatalog[0], ingredients: Array(51).fill(recipeCatalog[0].ingredients[0]) }], {}],
+    [0, Array.from({ length: 101 }, (_, index) => ({ ...recipeCatalog[0], id: `recipe-${index}` })), {}],
+    [Number.MAX_SAFE_INTEGER, recipeCatalog, {}],
+    [0, recipeCatalog, { ownerId: 'other-account' }],
+  ]) assert.throws(() => client.putRecipes(revision, recipes, options), error => error.kind === 'request');
+  assert.throws(() => client.getRecipes({ ownerId: 'other-account' }), error => error.kind === 'request');
+  assert.equal(tokenCalls, 0);
+  assert.equal(fetchCalls, 0);
+});
+
+test('sends only revision references to the meal-candidate route and validates bound results', async () => {
+  const recommended = { type: 'recommendations', pantry_revision: 7, preferences_revision: 8, recipe_revision: 9,
+    recipe_source_revision: 9, candidates: [{ id: 'rice-bowl', recipe_revision: 9,
+      name: 'Chickpea rice bowl', ingredients: recipeCatalog[0].ingredients,
+      cuisine: 'Mediterranean', dietary_tags: ['vegan'] }], provenance: 'Copied from the trusted catalog.' };
+  const clarification = { type: 'clarification', question: 'Review the saved allergy notes before proceeding.', candidates: [],
+    pantry_revision: 7, preferences_revision: 8, recipe_revision: 9, recipe_source_revision: 9 };
+  const calls = []; let tokenNumber = 0;
+  const client = createApiClient({ baseUrl: '/api', getAccessToken: () => `meal-${++tokenNumber}`,
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return response(calls.length === 1 ? recommended : clarification);
+    } });
+  assert.deepEqual(await client.getMealCandidates({ pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9 }), recommended);
+  assert.deepEqual(await client.getMealCandidates({ pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9 }), clarification);
+  assert.deepEqual(calls.map(call => [call.url, call.init.method]), [
+    ['/api/v1/recipes/meal-candidates', 'POST'], ['/api/v1/recipes/meal-candidates', 'POST'],
+  ]);
+  assert.deepEqual(calls.map(call => JSON.parse(call.init.body)), [
+    { pantry_revision: 7, preferences_revision: 8, recipe_revision: 9 },
+    { pantry_revision: 7, preferences_revision: 8, recipe_revision: 9 },
+  ]);
+  assert.deepEqual(calls.map(call => call.init.headers.Authorization), ['Bearer meal-1', 'Bearer meal-2']);
+  assert.equal(calls.every(call => !call.url.includes('rice-bowl') && !call.url.includes('Chickpeas')), true);
+  assert.equal(calls.every(call => !call.init.body.includes('Chickpeas') && !call.init.body.includes('Mediterranean')), true);
+  assert.equal(calls.every(call => call.init.credentials === 'omit' && call.init.cache === 'no-store'), true);
+  assert.equal(tokenNumber, 2);
+});
+
+test('rejects malformed meal-candidate context and hides server error details', async () => {
+  const good = { type: 'recommendations', pantry_revision: 7, preferences_revision: 8, recipe_revision: 9,
+    recipe_source_revision: 9, candidates: [{ id: 'rice-bowl', recipe_revision: 9,
+      name: 'Chickpea rice bowl', ingredients: recipeCatalog[0].ingredients,
+      cuisine: 'Mediterranean', dietary_tags: ['vegan'] }], provenance: 'Copied from the trusted catalog.' };
+  for (const payload of [
+    { ...good, extra: 'private' },
+    { ...good, pantry_revision: 6 },
+    { ...good, recipe_source_revision: 8 },
+    { ...good, candidates: [{ ...good.candidates[0], recipe_revision: 8 }] },
+    { ...good, candidates: [{ ...good.candidates[0], recipe_revision: -1 }] },
+    { ...good, candidates: [{ ...good.candidates[0], ingredients: [{ id: 'bad/id', name: 'Rice' }] }] },
+    { ...good, candidates: [{ ...good.candidates[0], secret: 'private' }] },
+    { ...good, candidates: [{ ...good.candidates[0], dietary_tags: [' vegan'] }] },
+    { type: 'clarification', question: 'Need context', candidates: [good.candidates[0]], pantry_revision: 7,
+      preferences_revision: 8, recipe_revision: 9, recipe_source_revision: 9 },
+    { type: 'clarification', question: 'Need context', candidates: [], pantry_revision: 7,
+      preferences_revision: 8, recipe_revision: 9, recipe_source_revision: 9, secret: 'private' },
+  ]) {
+    const { client } = harness(response(payload));
+    await assert.rejects(client.getMealCandidates({ pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9 }), error => error.kind === 'response');
+  }
+  let tokens = 0, calls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokens++; return 't'; }, fetchImpl: async () => { calls++; return response(good); } });
+  for (const options of [
+    {}, { pantryRevision: -1, preferencesRevision: 8, recipeRevision: 9 },
+    { pantryRevision: Number.MAX_SAFE_INTEGER + 1, preferencesRevision: 8, recipeRevision: 9 },
+    { pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9, pantry: ['rice'] },
+  ]) assert.throws(() => client.getMealCandidates(options), error => error.kind === 'request');
+  assert.equal(tokens, 0); assert.equal(calls, 0);
+
+  const conflict = harness(response({ error: { code: 'meal_context_changed', message: 'private pantry and allergy facts', request_id: 'meal-conflict' } }, { status: 409 }));
+  await assert.rejects(conflict.client.getMealCandidates({ pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9 }), error => {
+    assert.equal(error.code, 'meal_context_changed');
+    assert.equal(error.status, 409);
+    assert.equal(error.requestId, 'meal-conflict');
+    assert.doesNotMatch(error.message, /private pantry|allergy facts/);
+    return true;
+  });
+  const unavailable = harness(response({ error: {
+    code: 'meal_candidates_unavailable', message: 'provider details and private meal data', request_id: 'meal-unavailable',
+  } }, { status: 503 }));
+  await assert.rejects(unavailable.client.getMealCandidates({ pantryRevision: 7, preferencesRevision: 8, recipeRevision: 9 }), error => {
+    assert.equal(error.code, 'meal_candidates_unavailable');
+    assert.equal(error.status, 503);
+    assert.doesNotMatch(error.message, /provider details|private meal data/);
+    return true;
+  });
+  const missingSession = createApiClient({ getAccessToken: () => { throw new Error('do not expose this'); },
+    fetchImpl: async () => assert.fail('an unavailable session must not fetch') });
+  await assert.rejects(missingSession.getRecipes(), error => error.kind === 'auth' && !error.message.includes('do not expose'));
+});
+
+test('applies the common response bound to account recipe data', async () => {
+  const client = createApiClient({ maxResponseBytes: 64, getAccessToken: () => 'temporary',
+    fetchImpl: async () => response({ revision: 1, recipes: recipeCatalog }) });
+  await assert.rejects(client.getRecipes(), error => error.kind === 'response' && /too large/i.test(error.message));
+});
