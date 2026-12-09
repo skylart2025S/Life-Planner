@@ -18,7 +18,7 @@ const MAX_CONFIGURED_RESPONSE_BYTES = 8 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 65_536;
 const SAFE_ERROR_CODES = new Set([
   'invalid_request', 'invalid_token', 'not_found', 'plan_exists', 'plan_conflict', 'wardrobe_conflict',
-  'preferences_conflict',
+  'preferences_conflict', 'pantry_conflict',
   'outfit_recommendations_unavailable',
   'outfit_context_changed',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
@@ -32,6 +32,7 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['plan_conflict', 'The plan changed or conflicts with this request. Reload it and try again.'],
   ['wardrobe_conflict', 'The account wardrobe changed. Reload it before importing again.'],
   ['preferences_conflict', 'Account preferences changed. Reload them before saving again.'],
+  ['pantry_conflict', 'The pantry changed. Reload it before saving again.'],
   ['outfit_recommendations_unavailable', 'AI outfit recommendations are temporarily unavailable.'],
   ['outfit_context_changed', 'The account wardrobe or saved preferences changed. Reload before trying again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
@@ -224,6 +225,58 @@ function validatePreferences(value) {
   validatePreferenceGroup(value.wardrobe, WARDROBE_PREFERENCE_FIELDS);
   return value;
 }
+const PANTRY_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const PANTRY_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+function hasUnpairedSurrogate(value) {
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      index++;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) return true;
+  }
+  return false;
+}
+function validatePantryIngredient(value) {
+  hasKeys(value, ['id', 'name']);
+  if (typeof value.id !== 'string' || !PANTRY_ID_RE.test(value.id) ||
+      typeof value.name !== 'string' || value.name.length < 1 || value.name.length > 100 ||
+      !value.name.trim() || value.name !== value.name.trim() ||
+      PANTRY_CONTROL_RE.test(value.name) || hasUnpairedSurrogate(value.name)) responseFailure();
+}
+function validatePantry(value) {
+  hasKeys(value, ['revision', 'ingredients']);
+  if (!Number.isSafeInteger(value.revision) || value.revision < 0 ||
+      !Array.isArray(value.ingredients) || value.ingredients.length > 50) responseFailure();
+  const ids = new Set();
+  for (const ingredient of value.ingredients) {
+    validatePantryIngredient(ingredient);
+    if (ids.has(ingredient.id)) responseFailure();
+    ids.add(ingredient.id);
+  }
+  return value;
+}
+function validatePantryWrite(expectedRevision, ingredients) {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 ||
+      expectedRevision >= Number.MAX_SAFE_INTEGER || !Array.isArray(ingredients) || ingredients.length > 50) {
+    throw new ApiClientError('A valid pantry snapshot and revision are required.', { kind: 'request' });
+  }
+  try {
+    validatePantry({ revision: expectedRevision, ingredients });
+  } catch {
+    throw new ApiClientError('A valid pantry snapshot and revision are required.', { kind: 'request' });
+  }
+  // Copy only the reviewed schema fields into a fresh JSON request object.
+  return ingredients.map(({ id, name }) => ({ id, name }));
+}
+function validatePantryWriteResult(value, expectedRevision, ingredients) {
+  validatePantry(value);
+  if (value.revision !== expectedRevision + 1 || value.ingredients.length !== ingredients.length ||
+      value.ingredients.some((ingredient, index) => ingredient.id !== ingredients[index].id ||
+        ingredient.name !== ingredients[index].name)) responseFailure();
+  return value;
+}
 function validateOutfitRecommendations(value) {
   if (value && value.type === 'clarification') {
     hasKeys(value, ['type', 'question', 'wardrobe_revision', 'preference_revision']);
@@ -334,6 +387,7 @@ function validateResult(kind, value) {
       break;
     case 'wardrobe': validateWardrobe(value); break;
     case 'preferences': validatePreferences(value); break;
+    case 'pantry': validatePantry(value); break;
     case 'outfit-attachment':
       hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
@@ -576,6 +630,26 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       return request('/v1/preferences', { method: 'PUT', body: {
         expected_revision: expectedRevision, meal: preferences.meal, wardrobe: preferences.wardrobe,
       }, signal, expected: 'preferences' });
+    },
+    /** Read the authenticated owner's explicit pantry snapshot. */
+    getPantry(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('The pantry request is invalid.', { kind: 'request' });
+      }
+      return request('/v1/pantry', { signal: options.signal, expected: 'pantry' });
+    },
+    /** Replace the authenticated owner's explicit pantry snapshot at its expected revision. */
+    putPantry(expectedRevision, ingredients, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('A valid pantry request is required.', { kind: 'request' });
+      }
+      const input = validatePantryWrite(expectedRevision, ingredients);
+      return request('/v1/pantry', { method: 'PUT', body: {
+        expected_revision: expectedRevision, ingredients: input,
+      }, signal: options.signal, expected: 'pantry' }).then(value =>
+        validatePantryWriteResult(value, expectedRevision, input));
     },
     /** Attach an explicitly selected owner-wardrobe outfit to an account plan event. */
     attachOutfit(planId, itemId, selection, options = {}) {

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#fffdfb">
+  <title>Life Planner — Account pantry</title>
+  <link rel="stylesheet" href="pantry.css?v=1">
+  <script src="api-client.js?v=pantry-1" defer></script>
+  <script src="pantry-account.js?v=1" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to account pantry</a>
+  <header>
+    <a class="brand" href="index.html">life planner</a>
+    <nav aria-label="Main navigation">
+      <a href="index.html">Calendar</a>
+      <a href="wardrobe.html">Wardrobe</a>
+      <a href="preferences.html">Preferences</a>
+    </nav>
+  </header>
+  <main id="main">
+    <p class="eyebrow">Separate from this device</p>
+    <h1>Account pantry</h1>
+    <p class="intro">Keep a list of ingredients you choose to record under your signed-in account. This is a separate account resource, not your device calendar or local data.</p>
+    <aside class="disclosure" aria-labelledby="pantry-disclosure-title">
+      <h2 id="pantry-disclosure-title">About this inventory</h2>
+      <p>This inventory is user-entered and may be incomplete or inaccurate. It is not verified, is not sent to AI in this slice, and is not evidence of allergy safety. Check product labels and other reliable sources for allergy and food-safety decisions.</p>
+    </aside>
+    <p id="availability" role="status" aria-live="polite">Sign-in is not configured here. No account request has been made.</p>
+    <section id="account-panel" aria-labelledby="account-heading" hidden>
+      <h2 id="account-heading">Your account pantry</h2>
+      <p class="separation">This list is stored under your signed-in account and is separate from information saved only in this browser.</p>
+      <div class="actions">
+        <button id="load" class="primary" type="button">Load account pantry</button>
+        <button id="reload" type="button" hidden>Reload account pantry</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p id="error" role="alert" hidden></p>
+      <form id="editor" hidden>
+        <fieldset>
+          <legend>Ingredients you entered</legend>
+          <p class="helper">Up to 50 items. Enter names as they appear to you; this list does not check what is currently in your kitchen.</p>
+          <ol id="ingredient-list" aria-label="Account pantry items"></ol>
+          <label for="ingredient-name">Add an ingredient</label>
+          <div class="add-row">
+            <input id="ingredient-name" type="text" maxlength="100" autocomplete="off" placeholder="For example, rolled oats">
+            <button id="add-ingredient" type="button">Add item</button>
+          </div>
+          <p id="validation" role="status" aria-live="polite"></p>
+        </fieldset>
+        <button id="review" class="primary" type="submit">Review pantry changes</button>
+      </form>
+    </section>
+    <footer>
+      <p>Account access is provided by the host application when available. This page makes no account request until you choose Load, and this slice does not send pantry details to a provider.</p>
+    </footer>
+  </main>
+  <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-message">
+    <h2 id="review-title">Review account pantry</h2>
+    <p id="review-message">Check the full list and account revision before saving. Cancel leaves the account pantry unchanged.</p>
+    <p id="review-error" role="alert" aria-live="assertive" hidden></p>
+    <ul id="review-list"></ul>
+    <div class="dialog-actions">
+      <button id="cancel-review" type="button" autofocus>Cancel</button>
+      <button id="confirm-save" class="primary" type="button">Confirm and save</button>
+    </div>
+  </dialog>
+</body>
+</html>
