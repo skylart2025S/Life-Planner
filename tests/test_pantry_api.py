@@ -203,7 +203,8 @@ class PantryPostgresTests(unittest.TestCase):
         self.assertEqual(first, restarted.read_pantry("alice"))
         second = restarted.put_pantry("alice", 1, [{"id": "x", "name": "New item"}])
         self.assertEqual(2, second.revision)
-        self.assertEqual(first, self.planner.read_pantry("alice"))
+        self.assertEqual(second, self.planner.read_pantry("alice"),
+                         "replacement must be visible across planner instances")
 
     def test_database_constraints_reject_malformed_or_duplicate_direct_writes(self):
         invalid = [
