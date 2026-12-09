@@ -23,3 +23,9 @@ Acceptance requires API-client/controller tests plus a real-Chrome browser journ
 | Pantry UI specialist | `apps/web/pantry.html`, `apps/web/pantry.css`, `apps/web/pantry-account.js`, `tests/web/pantry-account.test.js` |
 | Coordinator | `apps/web/index.html`, `tests/browser/pantry-account-flow.test.mjs`, `docs/BACKLOG.md`, `docs/STATUS.md`, dated delivery/coordination reports, integration and GitHub workflow |
 | Independent reviewer | Read-only implementation review and their own dated review report |
+
+## Implementation and review follow-up
+
+The first independent review of implementation `812c8c8d73f1a23e3232e751b00624b5aece82ec` found two P2 items: browser-side pantry name-equivalence used different Unicode normalization than the Python API, and generic save errors were rendered outside the still-open confirmation modal. The coordinator removed local name-equivalence checks while retaining strict IDs and field validation; the server remains the uniqueness authority. The controller now renders sanitized save feedback as an alert inside the modal and hides the page-level alert while the preview is open. Added regression coverage for `Straße`/`STRASSE` delegation and distinct full-width/ASCII names, plus retryable network failure feedback in controller and Chrome tests. These fixes are committed in `72ccf209400e5564f4ad2c0894dcdd4f7e64472a`; the reviewer has been asked to re-review this exact head read-only.
+
+After those changes, focused API tests passed 22/22, controller/UI tests 11/11, the full web suite 177/177, and the complete serialized Chrome suite 12/12. `node --check` passed for the changed JavaScript files and `git diff --check` passed. Default-sandbox full web discovery failed only because the existing timezone test launches a subprocess and received `EPERM`; the same full suite passed when rerun with permission for its test subprocess. Current-head PR CI remains pending.
