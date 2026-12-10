@@ -1,5 +1,47 @@
 # Intent evaluation scaffold
 
+## Public meal-ranker structural scaffold (LP-107C9)
+
+`meal_candidate_cases.jsonl` is a fixed, public, synthetic corpus for the
+LP-107C8 account meal ranker's candidate-payload contract. Each candidate has
+only the fields C8 sends (`id`, `name`, ingredient names, `cuisine`, and
+`unverified_tags`), plus evaluator-only case IDs/categories. It includes one-
+and multi-candidate payloads and instruction-like strings represented as data.
+It contains no saved preferences, pantry snapshot, plan, free-form request,
+allergy evaluation, or expected order. Similar candidates have no scored
+ordering; C8 does not invoke the provider when deterministic clarification is
+required.
+
+Validate the bounded fixed roster offline:
+
+```sh
+python evals/validate_meal_candidate_cases.py
+```
+
+To check separately recorded candidate-ID outputs (one JSONL row per case,
+exactly `{"id":"case_id","candidate_ids":["candidate-id"]}`):
+
+```sh
+python evals/score_meal_ranker.py --predictions /path/to/recorded-meal-predictions.jsonl
+```
+
+The scorer checks exact case coverage and a complete permutation of each
+case's offered IDs. It emits only fixed case IDs/categories and structural
+outcomes/counts; it does not print candidate facts. It makes no provider,
+network, database, or credential access. The checked-in corpus is public and
+**not held out**. A passing report says nothing about ranking quality,
+preference grounding, practical usefulness, tie quality, nutrition, allergy or
+food safety, or resistance to instruction-like text. The fixture strings are
+not an attack-resistance test.
+
+Before a future quality evaluation, reviewers must define a separate human
+rubric and thresholds in advance, judge usefulness and variety using only the
+candidate facts actually disclosed to the model, and explicitly exclude
+medical/allergy-safety conclusions. A separately governed held-out set,
+independent review of critical cases, and measured live quality, cost, and
+latency remain necessary; LP-107C9 is preparation only and closes none of those
+gates.
+
 ## Public outfit-ranker candidate set (LP-107C3)
 
 `outfit_candidate_cases.jsonl` is a synthetic, public development corpus for the
