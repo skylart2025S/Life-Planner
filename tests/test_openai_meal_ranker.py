@@ -294,7 +294,8 @@ class OpenAIMealRankerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(candidate_input=candidate_input), self.assertRaises(OpenAIMealRankerError):
                 await OpenAIMealRanker(KEY, MODEL, transport=transport).rank(candidate_input)
             self.assertEqual([], transport.calls)
-            self.assertTrue(transport.closed)
+            # Invalid candidates are rejected before a client takes ownership of the transport.
+            self.assertFalse(transport.closed)
 
     async def test_redirects_disabled_trust_env_disabled_and_timeout_is_sanitized(self):
         stream = WaitingStream()
