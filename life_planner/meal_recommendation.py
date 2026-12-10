@@ -368,3 +368,27 @@ def validate_meal_recommendations(
             "Source metadata is not an allergy-safety certification."
         ),
     )
+
+
+def validate_meal_candidate_order(candidates, candidate_ids) -> tuple[MealCandidate, ...]:
+    """Return the trusted candidates in a provider's exact full permutation.
+
+    The provider may only choose order. It cannot omit, duplicate, add, or
+    change a recipe. The returned objects are the original validated
+    ``MealCandidate`` instances supplied by the deterministic eligibility
+    step, not objects reconstructed from model output.
+    """
+    if not isinstance(candidates, (list, tuple)) or not 1 <= len(candidates) <= MAX_RECOMMENDATIONS:
+        raise InvalidMealRecommendation("Invalid meal candidate set")
+    if any(not isinstance(candidate, MealCandidate) for candidate in candidates):
+        raise InvalidMealRecommendation("Invalid meal candidate set")
+    expected = [candidate.id for candidate in candidates]
+    if (not isinstance(candidate_ids, (list, tuple))
+            or any(type(identifier) is not str or not _ID.fullmatch(identifier)
+                   for identifier in candidate_ids)
+            or len(candidate_ids) != len(expected)
+            or len(set(candidate_ids)) != len(candidate_ids)
+            or set(candidate_ids) != set(expected)):
+        raise InvalidMealRecommendation("Provider did not return an exact meal candidate permutation")
+    by_id = {candidate.id: candidate for candidate in candidates}
+    return tuple(by_id[identifier] for identifier in candidate_ids)

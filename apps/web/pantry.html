@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#fffdfb">
   <title>Life Planner — Account pantry</title>
-  <link rel="stylesheet" href="pantry.css?v=2">
-  <script src="api-client.js?v=pantry-1" defer></script>
-  <script src="pantry-account.js?v=2" defer></script>
+  <link rel="stylesheet" href="pantry.css?v=meal-rank-1">
+  <script src="api-client.js?v=meal-rank-1" defer></script>
+  <script src="pantry-account.js?v=meal-rank-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to account pantry</a>
@@ -25,7 +25,7 @@
     <p class="intro">Keep a list of ingredients you choose to record under your signed-in account. This is a separate account resource, not your device calendar or local data.</p>
     <aside class="disclosure" aria-labelledby="pantry-disclosure-title">
       <h2 id="pantry-disclosure-title">About this inventory</h2>
-      <p>This inventory and any recipes or tags you add are user-entered and unverified. Pantry details are not sent to AI in this slice: this page uses no trusted external recipe source, makes no AI or other provider call, and does not share your data with an AI provider. Results are not evidence of allergy safety. Check product labels and other reliable sources for allergy and food-safety decisions. Nothing here touches this device's local storage or calendar.</p>
+      <p>This inventory and any recipes or tags you add are user-entered and unverified. The deterministic candidate-matching slice uses no trusted external recipe source, makes no AI or other provider call, and does not send pantry details to AI in this slice. Your pantry inventory is not sent to AI in this slice. Separately, after candidates are found, you may opt in for one OpenAI ranking request. That request shares only the current eligible candidate IDs and recipe names, ingredient names, cuisine notes, and unverified tags; it does not share the pantry itself, saved preferences, plan data, or a freeform request. OpenAI can only reorder those candidates. Results are not evidence of allergy safety. This feature does not verify ingredients or provide allergy or food-safety guidance. Check product labels and other reliable sources for allergy and food-safety decisions. Nothing here touches this device's local storage or calendar.</p>
     </aside>
     <p id="availability" role="status" aria-live="polite">Sign-in is not configured here. No account request has been made.</p>
     <section id="account-panel" aria-labelledby="account-heading" hidden>
@@ -84,11 +84,20 @@
           <p id="clarification" role="status" aria-live="polite" hidden></p>
           <ul id="candidate-list"></ul>
           <p id="candidate-provenance" class="helper"></p>
+          <fieldset id="meal-ranking-controls" hidden>
+            <legend>Optional AI ranking</legend>
+            <p id="meal-ranking-disclosure" class="helper">If you check the box and choose “Ask AI to rank,” one request shares only the current eligible candidate IDs and recipe names, ingredient names, cuisine notes, and user-entered unverified tags with OpenAI. The pantry itself, saved preferences, plan data, and any freeform request are not sent. OpenAI can only reorder the current candidates; this is not an allergy-safety check or food-safety advice.</p>
+            <label class="consent-label" for="share-meal-context-with-ai">
+              <input id="share-meal-context-with-ai" type="checkbox" aria-describedby="meal-ranking-disclosure">
+              Share these eligible recipe details with AI for this ranking request
+            </label>
+            <button id="rank-meals" type="button" disabled>Ask AI to rank these candidates</button>
+          </fieldset>
         </section>
       </section>
     </section>
     <footer>
-      <p>Account access is provided by the host application when available. This page makes no account request until you choose Load, and this slice does not send pantry details to a provider.</p>
+      <p>Account access is provided by the host application when available. This page makes no account request until you choose Load. AI sharing is optional, limited to the recipe fields described above, and requires a fresh unchecked-by-default choice for each ranking request.</p>
     </footer>
   </main>
   <dialog id="review-dialog" aria-labelledby="review-title" aria-describedby="review-message">

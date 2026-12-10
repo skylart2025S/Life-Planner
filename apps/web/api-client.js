@@ -21,6 +21,7 @@ const SAFE_ERROR_CODES = new Set([
   'preferences_conflict', 'pantry_conflict', 'recipes_conflict', 'meal_context_changed',
   'outfit_recommendations_unavailable',
   'meal_candidates_unavailable',
+  'meal_recommendations_unavailable',
   'outfit_context_changed',
   'temporarily_unavailable', 'ai_unavailable', 'intent_unavailable', 'ai_request_limit',
   'request_too_large', 'request_timeout', 'unsupported_media_type', 'internal_error',
@@ -37,6 +38,7 @@ const SAFE_ERROR_MESSAGES = new Map([
   ['recipes_conflict', 'The recipe library changed. Reload it before saving again.'],
   ['meal_context_changed', 'The pantry, meal preferences, or recipe library changed. Reload before trying again.'],
   ['meal_candidates_unavailable', 'Meal candidates are temporarily unavailable.'],
+  ['meal_recommendations_unavailable', 'AI meal ranking is temporarily unavailable.'],
   ['outfit_recommendations_unavailable', 'AI outfit recommendations are temporarily unavailable.'],
   ['outfit_context_changed', 'The account wardrobe or saved preferences changed. Reload before trying again.'],
   ['temporarily_unavailable', 'The service is temporarily unavailable.'],
@@ -374,6 +376,40 @@ function validateMealCandidatesForRequest(value, revisions) {
       value.candidates.some(candidate => candidate.recipe_revision !== value.recipe_revision)) responseFailure();
   return value;
 }
+function validateMealRankingForRequest(value, revisions, sourceCandidates) {
+  if (value && value.type === 'clarification') {
+    validateMealCandidatesForRequest(value, revisions);
+    return value;
+  }
+  hasKeys(value, ['type', 'pantry_revision', 'preferences_revision', 'recipe_revision', 'recipe_source_revision', 'candidates', 'provenance']);
+  if (value.type !== 'ranking' || !validRevision(value.pantry_revision) ||
+      !validRevision(value.preferences_revision) || !validRevision(value.recipe_revision) ||
+      !validRevision(value.recipe_source_revision) ||
+      value.pantry_revision !== revisions.pantryRevision ||
+      value.preferences_revision !== revisions.preferencesRevision ||
+      value.recipe_revision !== revisions.recipeRevision ||
+      value.recipe_source_revision !== revisions.recipeRevision ||
+      typeof value.provenance !== 'string' || !value.provenance.trim() || value.provenance.length > 800 ||
+      PANTRY_CONTROL_RE.test(value.provenance) || hasUnpairedSurrogate(value.provenance) ||
+      !Array.isArray(value.candidates) || value.candidates.length < 1 || value.candidates.length > 3 ||
+      !Array.isArray(sourceCandidates) || sourceCandidates.length !== value.candidates.length) responseFailure();
+  const trusted = validateMealCandidates({ type: 'recommendations', pantry_revision: value.pantry_revision,
+    preferences_revision: value.preferences_revision, recipe_revision: value.recipe_revision,
+    recipe_source_revision: value.recipe_source_revision, candidates: value.candidates, provenance: value.provenance });
+  const byId = new Map(sourceCandidates.map(candidate => [candidate.id, candidate]));
+  const sameCandidate = (left, right) => left.id === right.id && left.recipe_revision === right.recipe_revision &&
+    left.name === right.name && left.cuisine === right.cuisine &&
+    left.dietary_tags.length === right.dietary_tags.length &&
+    left.dietary_tags.every((tag, index) => tag === right.dietary_tags[index]) &&
+    left.ingredients.length === right.ingredients.length &&
+    left.ingredients.every((ingredient, index) => ingredient.id === right.ingredients[index].id &&
+      ingredient.name === right.ingredients[index].name);
+  if (byId.size !== sourceCandidates.length || trusted.candidates.some(candidate => {
+    const original = byId.get(candidate.id);
+    return !original || !sameCandidate(candidate, original);
+  }) || trusted.candidates.length !== byId.size) responseFailure();
+  return { ...value, candidates: trusted.candidates };
+}
 function validateMealCandidates(value) {
   if (value && value.type === 'clarification') {
     hasKeys(value, ['type', 'question', 'candidates', 'pantry_revision', 'preferences_revision', 'recipe_revision', 'recipe_source_revision']);
@@ -532,6 +568,13 @@ function validateResult(kind, value) {
     case 'pantry': validatePantry(value); break;
     case 'recipes': validateRecipes(value); break;
     case 'meal-candidates': validateMealCandidates(value); break;
+    case 'meal-ranking':
+      if (value && value.type === 'clarification') validateMealCandidates(value);
+      else {
+        if (!value || value.type !== 'ranking') responseFailure();
+        validateMealCandidates({ ...value, type: 'recommendations' });
+      }
+      break;
     case 'outfit-attachment':
       hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
@@ -835,6 +878,36 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       }, signal, expected: 'meal-candidates' }).then(value => validateMealCandidatesForRequest(value, {
         pantryRevision, preferencesRevision, recipeRevision,
       }));
+    },
+    /** Ask the server to reorder the current deterministic candidates.
+     * Only revision references and an explicit per-request consent bit are sent;
+     * candidate facts are kept locally and are used to validate the permutation.
+     */
+    rankMealCandidates(options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['pantryRevision', 'preferencesRevision', 'recipeRevision', 'sourceCandidates', 'shareMealContextWithAI', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid AI meal-ranking request is required.', { kind: 'request' });
+      }
+      const { pantryRevision, preferencesRevision, recipeRevision, sourceCandidates, shareMealContextWithAI, signal } = options;
+      if (shareMealContextWithAI !== true) {
+        throw new ApiClientError('Choose to share the current eligible recipe details before asking AI to rank them.', { kind: 'consent' });
+      }
+      if (!validRevision(pantryRevision) || !validRevision(preferencesRevision) || !validRevision(recipeRevision) ||
+          !Array.isArray(sourceCandidates) || sourceCandidates.length < 1 || sourceCandidates.length > 3) {
+        throw new ApiClientError('Reload meal context and deterministic candidates before requesting AI ranking.', { kind: 'request' });
+      }
+      validateMealCandidates({ type: 'recommendations', pantry_revision: pantryRevision,
+        preferences_revision: preferencesRevision, recipe_revision: recipeRevision,
+        recipe_source_revision: recipeRevision, candidates: sourceCandidates,
+        provenance: 'Locally validated deterministic candidates.' });
+      return request('/v1/recipes/meal-recommendations', { method: 'POST', body: {
+        pantry_revision: pantryRevision,
+        preferences_revision: preferencesRevision,
+        recipe_revision: recipeRevision,
+        share_meal_context_with_ai: true,
+      }, signal, expected: 'meal-ranking' }).then(value => validateMealRankingForRequest(value, {
+        pantryRevision, preferencesRevision, recipeRevision,
+      }, sourceCandidates));
     },
     /** Attach an explicitly selected owner-wardrobe outfit to an account plan event. */
     attachOutfit(planId, itemId, selection, options = {}) {

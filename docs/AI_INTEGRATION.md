@@ -1,4 +1,4 @@
-# AI interpretation integration — LP-104A1, LP-104B3, and LP-107C2
+# AI integration: interpretation and candidate ranking — LP-104A1, LP-104B3, LP-107C2, and LP-107C8
 
 The provider-neutral service in `life_planner/intent.py` interprets one request against an immutable, authorized plan snapshot. The OpenAI Responses adapter is wired to the authenticated API behind an explicit server flag and per-request data-sharing consent. The account-plan chat UI is also wired to this endpoint when a trusted host injects a short-lived session-token callback; that host is not included or configured here. Provider flags default off and the request quota defaults to zero, so live requests require explicit runtime configuration. LP-107C2 adds a separate account-wardrobe recommendation UI and Responses adapter behind its own flag and the same default-deny request quota. Controlled providers and browser fakes validate integration contracts; they do not demonstrate live language understanding, prompt-injection resistance, or recommendation quality.
 
@@ -45,8 +45,8 @@ A validated move can create only a revision-bound preview proposal. Clarificatio
 ## Read-only activation preflight
 
 Run `python3 scripts/ai_activation_preflight.py` from the repository root to see
-which startup or route-configuration gate would reject the account-chat and
-account-outfit routes first (route checks are reported after startup and
+which startup or route-configuration gate would reject the account-chat,
+account-outfit, and account-meal-ranking routes first (route checks are reported after startup and
 authentication). It prints only booleans, enabled/disabled/invalid states, and
 blocker codes; it never prints values, validates the database or
 JWKS contents, changes configuration, starts the API, or contacts OpenAI. A
@@ -76,6 +76,7 @@ A trusted server integration can construct the adapter from secure server enviro
 ```text
 AI_PROVIDER_ENABLED=false  # default; set true only after activation gates
 AI_OUTFIT_RANKING_ENABLED=false  # separate outfit-ranker gate; default off
+AI_MEAL_RANKING_ENABLED=false  # separate meal-ranker gate; default off
 AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; request count, not dollars
 AI_SHORT_WINDOW_REQUEST_LIMIT_PER_ACCOUNT=0  # zero denies every request; per-account burst count
 AI_SHORT_WINDOW_SECONDS=60  # duration bounded to 1..3600 seconds in API configuration
@@ -83,7 +84,7 @@ OPENAI_API_KEY=<server-side secret>
 OPENAI_MODEL=<supported model ID>
 ```
 
-Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; integration development does not authorize paid traffic or deployment. Keep the flags false until a trusted identity/session host, approved budget, deliberate positive request limit and operational safeguards are ready. The account-plan chat and LP-107C2 wardrobe recommendation UI both use a host-injected session callback when available; neither includes its own sign-in implementation.
+Keep keys server-side. Do not paste them into chat, browser forms or repository files. A configured provider may incur usage charges; integration development does not authorize paid traffic or deployment. Keep the flags false until a trusted identity/session host, approved budget, deliberate positive request limit and operational safeguards are ready. The account-plan chat, LP-107C2 wardrobe recommendation, and LP-107C8 meal-ranking UIs use a host-injected session callback when available; none includes its own sign-in implementation.
 
 ## Model-backed account-wardrobe outfit ranking (LP-107C2)
 
@@ -127,3 +128,35 @@ identity/session host, server secret, approved spend budget, positive request
 limit, distributed abuse controls, retention/deletion policy, and held-out
 quality/cost/latency/adversarial evaluations are still required. See
 [`decision 0004`](decisions/0004-outfit-ranking-data-consent.md).
+
+## Model-backed account meal-candidate ranking (LP-107C8)
+
+`POST /v1/recipes/meal-recommendations` is distinct from the deterministic
+`POST /v1/recipes/meal-candidates` route. It requires
+`share_meal_context_with_ai: true` for that request and trusted server setting
+`AI_MEAL_RANKING_ENABLED=true`, which defaults to false. It shares the existing
+server-side OpenAI configuration and atomic per-account request-count quotas;
+those counts are not a dollar limit. Before reading account context, the route
+checks authentication, explicit consent, its independent feature flag, and
+quota admission.
+
+The API rebuilds candidates through the deterministic owner-scoped pantry,
+preference, and saved-recipe snapshot contract. Allergy notes or any
+deterministic clarification return an empty candidate list without a provider
+call. Only the exact candidate IDs, names, ingredient names, cuisine, and
+unverified user-entered tags are sent to OpenAI. The model can return only a
+complete permutation of the exact eligible IDs; the server validates the set
+and reorders the original validated candidate objects. Missing, duplicate, or
+unknown IDs, refusals, malformed output, provider errors, and stale snapshots
+fail closed. No plan mutation or persistence occurs.
+
+The account pantry UI requires an unchecked per-request sharing control. It
+discloses those exact candidate fields and states that pantry contents, saved
+preferences, plans, and a free-form request are not sent. The output is an
+inert ranking with no model-authored explanation. User-entered recipe notes
+and tags are unverified; deterministic filtering and allergy clarification do
+not certify ingredient completeness, cross-contamination status, or medical
+safety. Tests use fakes only. No live request or paid use is evidenced, and
+production sign-in, approved spend, deliberate request caps, abuse and
+retention/deletion safeguards, and held-out quality/latency/cost evaluation
+remain required. See [decision 0005](decisions/0005-meal-ranking-data-consent.md).

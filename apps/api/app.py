@@ -25,6 +25,7 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              PantryPutRequest, PantryResponse, WardrobePutRequest,
                              WardrobeResponse, RecipesPutRequest, RecipesResponse,
                              MealCandidateRequest, MealCandidatesResponse,
+                             MealRankingRequest, MealRankingResponse,
                              MealCandidateClarificationResponse, parse_time)
 from life_planner.intent import (ClarificationContinuation, IntentContext, IntentFailure,
                                  Unsupported, interpret)
@@ -35,7 +36,8 @@ from life_planner.outfit_recommendation import (InvalidRecommendation, MissingOu
                                                  validate_outfit_selection)
 from life_planner.meal_recommendation import (IngredientSnapshot, RecipeSnapshot,
                                                InvalidMealRecommendation, MissingMealContext,
-                                               validate_meal_recommendations)
+                                               validate_meal_recommendations,
+                                               validate_meal_candidate_order)
 from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
@@ -89,7 +91,8 @@ def _outfit_snapshot_response(snapshot):
                        "color": piece.color} for piece in snapshot.items]}
 
 
-def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) -> FastAPI:
+def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
+               meal_ranker=None) -> FastAPI:
     verifier = TokenVerifier(settings)
     storage = PostgresPlanner(settings.service_dsn())
     if settings.ai_provider_enabled:
@@ -109,12 +112,21 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
             outfit_ranker = OpenAIOutfitRanker(settings.openai_api_key, settings.openai_model)
     else:
         outfit_ranker = None
+    if settings.ai_meal_ranking_enabled:
+        # Meal ranking shares the trusted server-side provider credentials and
+        # account request-count limits, but has an independent default-off flag.
+        if meal_ranker is None:
+            from life_planner.openai_meal_ranker import OpenAIMealRanker
+            meal_ranker = OpenAIMealRanker(settings.openai_api_key, settings.openai_model)
+    else:
+        meal_ranker = None
     app = FastAPI(title="AI Life Planner API", version="0.2.0",
                   responses={status: {"model": ErrorResponse} for status in
                              (400, 401, 404, 408, 409, 413, 415, 429, 500, 503)})
     app.state.planner = storage
     app.state.intent_provider = intent_provider
     app.state.outfit_ranker = outfit_ranker
+    app.state.meal_ranker = meal_ranker
     app.add_middleware(RequestBoundsMiddleware)
     bearer = HTTPBearer(auto_error=False)
 
@@ -528,6 +540,130 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None) 
                 "names. Recipe completeness is not independently verified; no allergy-safety "
                 "claim is made. Candidates were selected deterministically without an AI/provider call."),
         }
+
+    @app.post("/v1/recipes/meal-recommendations",
+              response_model=MealRankingResponse | MealCandidateClarificationResponse,
+              responses={409: {"model": ErrorResponse}, 429: {"model": ErrorResponse},
+                         503: {"model": ErrorResponse}},
+              description="Ranks only the exact deterministic meal candidates from the authenticated owner's "
+                          "saved pantry, meal preferences, and user-entered recipe notes. The model may only "
+                          "reorder eligible candidate IDs. Allergy notes or any deterministic clarification "
+                          "return no candidates and do not call a provider; this is not allergy-safety advice.")
+    async def meal_recommendations(body: MealRankingRequest, request: Request,
+                                   user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Meal recommendations do not accept query parameters")
+        ranker = app.state.meal_ranker
+        # Check the feature gate and request consent before private account reads.
+        if ranker is None:
+            raise APIError(503, "ai_unavailable", "AI meal recommendations are temporarily unavailable")
+        daily_limit = settings.ai_daily_request_limit_per_account
+        burst_limit = settings.ai_short_window_request_limit_per_account
+        burst_window_seconds = settings.ai_short_window_seconds
+        if daily_limit == 0 or burst_limit == 0:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+        admitted = await run_in_threadpool(
+            storage_call, "ai_admit", storage.admit_ai_request, user_id, daily_limit,
+            burst_limit, burst_window_seconds)
+        if not admitted:
+            raise APIError(429, "ai_request_limit", "AI request limit reached")
+
+        context = await run_in_threadpool(
+            storage_call, "meal_context_read", storage.read_meal_candidate_context, user_id,
+            unavailable_message="Meal context is temporarily unavailable; retry the request")
+        pantry_revision = context.pantry.revision
+        preferences_revision = context.preferences.revision
+        recipe_revision = context.recipes.revision
+        if (body.pantry_revision != pantry_revision
+                or body.preferences_revision != preferences_revision
+                or body.recipe_revision != recipe_revision):
+            raise APIError(409, "meal_context_changed",
+                           "Saved meal context changed. Reload pantry, preferences, and recipes before ranking")
+
+        ingredient_catalog = {}
+        source_recipes = []
+        selections = []
+        for recipe in context.recipes.recipes:
+            for ingredient in recipe["ingredients"]:
+                ingredient_catalog[ingredient["id"]] = ingredient
+            source_recipes.append({
+                "id": recipe["id"],
+                "revision": recipe_revision,
+                "name": recipe["name"],
+                "ingredient_ids": [item["id"] for item in recipe["ingredients"]],
+                "cuisine": recipe["cuisine"],
+                "dietary_tags": recipe["dietary_tags"],
+            })
+            selections.append({"recipe_id": recipe["id"],
+                               "recipe_revision": recipe_revision,
+                               "recipe_source_revision": recipe_revision})
+        source = RecipeSnapshot(recipe_revision, tuple(ingredient_catalog.values()),
+                                tuple(source_recipes))
+        try:
+            eligible = validate_meal_recommendations(
+                IngredientSnapshot(pantry_revision, context.pantry.ingredients),
+                context.preferences, source, selections)
+        except (InvalidMealRecommendation, TypeError, ValueError, OverflowError):
+            raise APIError(503, "meal_recommendations_unavailable",
+                           "AI meal recommendations are temporarily unavailable") from None
+
+        revisions = {"pantry_revision": pantry_revision,
+                     "preferences_revision": preferences_revision,
+                     "recipe_revision": recipe_revision,
+                     "recipe_source_revision": recipe_revision}
+        if isinstance(eligible, MissingMealContext):
+            # Clarifications are deterministic, contain no candidates, and do
+            # not send allergies or any other private values to the provider.
+            latest = await run_in_threadpool(
+                storage_call, "meal_context_read", storage.read_meal_candidate_context, user_id,
+                unavailable_message="Meal context is temporarily unavailable; retry the request")
+            if (latest.pantry.revision != pantry_revision
+                    or latest.preferences.revision != preferences_revision
+                    or latest.recipes.revision != recipe_revision):
+                raise APIError(409, "meal_context_changed",
+                               "Saved meal context changed. Reload before trying again")
+            return {"type": "clarification",
+                    "question": _meal_candidate_question(eligible.question),
+                    "candidates": [], **revisions}
+
+        try:
+            candidate_ids = await ranker.rank(tuple(eligible.candidates))
+        except Exception:
+            # Provider failures are intentionally not reflected to the client
+            # in this route.
+            raise APIError(503, "ai_unavailable",
+                           "AI meal recommendations are temporarily unavailable") from None
+
+        latest = await run_in_threadpool(
+            storage_call, "meal_context_read", storage.read_meal_candidate_context, user_id,
+            unavailable_message="Meal context is temporarily unavailable; retry the request")
+        if (latest.pantry.revision != pantry_revision
+                or latest.preferences.revision != preferences_revision
+                or latest.recipes.revision != recipe_revision):
+            raise APIError(409, "meal_context_changed",
+                           "Saved meal context changed. Reload before trying again")
+
+        try:
+            ordered_candidates = validate_meal_candidate_order(eligible.candidates, candidate_ids)
+        except (InvalidMealRecommendation, TypeError, ValueError, OverflowError):
+            raise APIError(503, "ai_unavailable",
+                           "AI meal recommendations are temporarily unavailable") from None
+
+        candidates = [{
+            "id": candidate.id,
+            "recipe_revision": candidate.recipe_revision,
+            "name": candidate.name,
+            "ingredients": [{"id": item.id, "name": item.name}
+                            for item in candidate.ingredients],
+            "cuisine": candidate.cuisine,
+            "dietary_tags": list(candidate.dietary_tags),
+        } for candidate in ordered_candidates]
+        return {"type": "ranking", **revisions, "candidates": candidates,
+                "provenance": (
+                    "AI reordered the current pantry-matched candidates from your saved account recipe notes. "
+                    "Recipe names, ingredients, cuisine, and dietary tags are user-entered and unverified; "
+                    "this ranking does not verify recipe completeness or establish allergy safety. "
+                    "Nothing was saved or added to a plan.")}
 
     @app.post("/v1/plans/{plan_id}/chat-intents", response_model=ChatIntentResponse,
               responses={503: {"model": ErrorResponse}},

@@ -19,6 +19,8 @@ class AiActivationPreflightTests(unittest.TestCase):
         self.assertEqual(report["chat"]["short_window_seconds"], "positive")
         self.assertEqual(report["chat"]["first_route_config_blocker_after_startup_auth"], "database_url_missing")
         self.assertEqual(report["outfit_ranking"]["first_route_config_blocker_after_startup_auth"], "database_url_missing")
+        self.assertEqual(report["meal_ranking"]["provider_enabled"], "false")
+        self.assertEqual(report["meal_ranking"]["first_route_config_blocker_after_startup_auth"], "database_url_missing")
 
     def test_reports_first_route_gate_without_revealing_values(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -31,6 +33,7 @@ class AiActivationPreflightTests(unittest.TestCase):
                 "AUTH_JWKS_PATH": str(jwks),
                 "AI_PROVIDER_ENABLED": "true",
                 "AI_OUTFIT_RANKING_ENABLED": "true",
+                "AI_MEAL_RANKING_ENABLED": "true",
                 "OPENAI_API_KEY": "sk-private-test-key",
                 "OPENAI_MODEL": "private-model-name",
                 "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "12",
@@ -43,6 +46,7 @@ class AiActivationPreflightTests(unittest.TestCase):
             self.assertIsNone(report["startup"]["first_startup_blocker"])
             self.assertIsNone(report["chat"]["first_route_config_blocker_after_startup_auth"])
             self.assertIsNone(report["outfit_ranking"]["first_route_config_blocker_after_startup_auth"])
+            self.assertIsNone(report["meal_ranking"]["first_route_config_blocker_after_startup_auth"])
             # A positive request cap still does not establish a dollar budget or release readiness.
             self.assertFalse(report["activation_ready"])
             # Check that the API's next default-deny gate is reported when the cap is zero.
@@ -51,6 +55,7 @@ class AiActivationPreflightTests(unittest.TestCase):
 
         self.assertEqual(zero_cap_report["chat"]["first_route_config_blocker_after_startup_auth"], "daily_request_limit_is_zero")
         self.assertEqual(zero_cap_report["outfit_ranking"]["first_route_config_blocker_after_startup_auth"], "daily_request_limit_is_zero")
+        self.assertEqual(zero_cap_report["meal_ranking"]["first_route_config_blocker_after_startup_auth"], "daily_request_limit_is_zero")
         for private_value in ("private-password", "private-tenant", "private-audience", "sk-private-test-key", "private-model-name"):
             self.assertNotIn(private_value, serialized)
             self.assertNotIn(private_value, json.dumps(zero_cap_report))
@@ -91,6 +96,7 @@ class AiActivationPreflightTests(unittest.TestCase):
             "AUTH_AUDIENCE": "configured",
             "AUTH_JWKS_PATH": "/path/that/does/not/exist",
             "AI_PROVIDER_ENABLED": "yes",
+            "AI_MEAL_RANKING_ENABLED": "broken",
             "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "9999999999999999999999999999999999999999",
         })
 
@@ -98,6 +104,25 @@ class AiActivationPreflightTests(unittest.TestCase):
         self.assertEqual(report["chat"]["provider_enabled"], "invalid")
         self.assertEqual(report["chat"]["daily_request_limit"], "invalid")
         self.assertEqual(report["chat"]["first_route_config_blocker_after_startup_auth"], "provider_flag_invalid")
+        self.assertEqual(report["meal_ranking"]["provider_enabled"], "invalid")
+        self.assertEqual(report["meal_ranking"]["first_route_config_blocker_after_startup_auth"], "provider_flag_invalid")
+
+    def test_invalid_meal_flag_is_reported_as_startup_blocker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jwks = Path(directory) / "keys.json"
+            jwks.touch()
+            report = build_report({
+                "DATABASE_URL": "configured",
+                "AUTH_ISSUER": "configured",
+                "AUTH_AUDIENCE": "configured",
+                "AUTH_JWKS_PATH": str(jwks),
+                "AI_MEAL_RANKING_ENABLED": "yes",
+            })
+
+        self.assertEqual(report["startup"]["first_startup_blocker"], "provider_flag_invalid")
+        self.assertEqual(report["meal_ranking"]["provider_enabled"], "invalid")
+        self.assertEqual(report["meal_ranking"]["first_route_config_blocker_after_startup_auth"],
+                         "provider_flag_invalid")
 
     def test_invalid_shared_quota_prevents_startup_even_when_routes_are_disabled(self):
         report = build_report({"AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "10001"})
@@ -169,6 +194,7 @@ class AiActivationPreflightTests(unittest.TestCase):
                 "AUTH_JWKS_PATH": str(jwks),
                 "AI_PROVIDER_ENABLED": "true",
                 "AI_OUTFIT_RANKING_ENABLED": "true",
+                "AI_MEAL_RANKING_ENABLED": "true",
                 "OPENAI_API_KEY": "present-only",
                 "OPENAI_MODEL": "present-only",
                 "AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT": "1",
@@ -180,6 +206,7 @@ class AiActivationPreflightTests(unittest.TestCase):
 
         self.assertIsNone(report["chat"]["first_route_config_blocker_after_startup_auth"])
         self.assertIsNone(report["outfit_ranking"]["first_route_config_blocker_after_startup_auth"])
+        self.assertIsNone(report["meal_ranking"]["first_route_config_blocker_after_startup_auth"])
         self.assertFalse(report["activation_ready"])
         self.assertGreaterEqual(len(report["manual_release_gates"]), 4)
 

@@ -570,6 +570,20 @@ class MealCandidateRequest(StrictModel):
     recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 
 
+class MealRankingRequest(StrictModel):
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    share_meal_context_with_ai: StrictBool
+
+    @field_validator("share_meal_context_with_ai")
+    @classmethod
+    def explicit_meal_consent(cls, value):
+        if value is not True:
+            raise ValueError("Explicit meal-context consent is required")
+        return value
+
+
 class MealCandidate(StrictModel):
     id: RecipeID
     recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
@@ -582,6 +596,16 @@ class MealCandidate(StrictModel):
 
 class MealCandidatesResponse(StrictModel):
     type: Literal["recommendations"]
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_source_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    candidates: Annotated[list[MealCandidate], Field(min_length=1, max_length=3)]
+    provenance: Annotated[str, Field(strict=True, min_length=1, max_length=800)]
+
+
+class MealRankingResponse(StrictModel):
+    type: Literal["ranking"]
     pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]

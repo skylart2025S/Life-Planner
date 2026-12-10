@@ -72,7 +72,8 @@ def _startup_blocker(env, jwks_exists):
     # Settings.from_env parses both provider flags and the shared cap before
     # constructing Settings, so any malformed value prevents API startup.
     if any(_flag(env, name) == "invalid" for name in (
-            "AI_PROVIDER_ENABLED", "AI_OUTFIT_RANKING_ENABLED")):
+            "AI_PROVIDER_ENABLED", "AI_OUTFIT_RANKING_ENABLED",
+            "AI_MEAL_RANKING_ENABLED")):
         return "provider_flag_invalid"
     if _quota_state(env) == "invalid":
         return "daily_request_limit_invalid"
@@ -128,6 +129,7 @@ def build_report(env=None):
     short_seconds = _short_window_seconds_state(env)
     chat_flag = _flag(env, "AI_PROVIDER_ENABLED")
     outfit_flag = _flag(env, "AI_OUTFIT_RANKING_ENABLED")
+    meal_flag = _flag(env, "AI_MEAL_RANKING_ENABLED")
 
     return {
         "tool": "ai-activation-preflight",
@@ -160,6 +162,15 @@ def build_report(env=None):
             "short_window_request_limit": short_limit,
             "short_window_seconds": short_seconds,
             "first_route_config_blocker_after_startup_auth": _provider_gate(startup_blocker, env, "AI_OUTFIT_RANKING_ENABLED"),
+        },
+        "meal_ranking": {
+            "provider_enabled": meal_flag,
+            "api_key_configured": _configured(env, "OPENAI_API_KEY"),
+            "model_configured": _configured(env, "OPENAI_MODEL"),
+            "daily_request_limit": quota,
+            "short_window_request_limit": short_limit,
+            "short_window_seconds": short_seconds,
+            "first_route_config_blocker_after_startup_auth": _provider_gate(startup_blocker, env, "AI_MEAL_RANKING_ENABLED"),
         },
         "manual_release_gates": [
             "A trusted sign-in/session host is not included in this repository; environment presence cannot prove account authentication.",
