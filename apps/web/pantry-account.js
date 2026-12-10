@@ -148,11 +148,12 @@
   }
 
   function validateCandidates(value, revisions) {
-    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
         value.pantry_revision !== revisions.pantryRevision ||
         value.preferences_revision !== revisions.preferencesRevision ||
         value.recipe_revision !== revisions.recipeRevision ||
         !Number.isSafeInteger(value.recipe_source_revision) || value.recipe_source_revision < 0 ||
+        value.recipe_source_revision !== revisions.recipeRevision ||
         !Array.isArray(value.candidates)) throw new Error('Meal candidates were not valid. Reload the account context before continuing.');
     if (value.type === 'clarification') {
       if (Object.keys(value).sort().join('|') !== 'candidates|pantry_revision|preferences_revision|question|recipe_revision|recipe_source_revision|type' ||
@@ -161,7 +162,8 @@
       }
       return { ...value, candidates: [] };
     }
-    if (value.type !== 'recommendations' ||
+    const ranking = value.type === 'ranking';
+    if ((!ranking && value.type !== 'recommendations') ||
         Object.keys(value).sort().join('|') !== 'candidates|pantry_revision|preferences_revision|provenance|recipe_revision|recipe_source_revision|type' ||
         value.candidates.length < 1 || value.candidates.length > 3 || !validText(value.provenance, 800)) {
       throw new Error('Meal candidates were not valid. Reload the account context before continuing.');
@@ -186,6 +188,15 @@
     return { ...value, candidates };
   }
 
+  function sameMealCandidate(left, right) {
+    return left.id === right.id && left.recipe_revision === right.recipe_revision && left.name === right.name &&
+      left.cuisine === right.cuisine && left.dietary_tags.length === right.dietary_tags.length &&
+      left.dietary_tags.every((tag, index) => tag === right.dietary_tags[index]) &&
+      left.ingredients.length === right.ingredients.length &&
+      left.ingredients.every((ingredient, index) => ingredient.id === right.ingredients[index].id &&
+        ingredient.name === right.ingredients[index].name);
+  }
+
   function makeId() {
     if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
     const bytes = new Uint8Array(16);
@@ -197,6 +208,7 @@
     let dead = false;
     let generation = 0;
     let activeAbort = null;
+    let activeMealRankingOperation = null;
     let state = {
       connected: !!apiClient && typeof getAccessToken === 'function',
       busy: false,
@@ -211,6 +223,7 @@
       recipePreview: null,
       editingRecipeId: null,
       candidates: null,
+      mealRanking: null,
       mealClarification: null,
       mealError: null,
       error: null,
@@ -238,7 +251,7 @@
     function clearPrivate({ connected = state.connected, notice, error = null } = {}) {
       publish({ connected, busy: false, snapshot: null, draft: [], preview: null, stale: false,
         mealContext: null, mealContextStale: false, recipesSnapshot: null, recipeDraft: [], recipePreview: null,
-        editingRecipeId: null, candidates: null, mealClarification: null, mealError: null, error,
+        editingRecipeId: null, candidates: null, mealRanking: null, mealClarification: null, mealError: null, error,
         notice: notice || 'Account pantry data was cleared from this page.' });
     }
 
@@ -268,20 +281,26 @@
         return false;
       }
       if (error?.status === 409 || ['recipe_conflict', 'recipes_conflict', 'meal_context_changed'].includes(error?.code)) {
-        publish({ ...state, busy: false, mealContextStale: true, candidates: null, mealClarification: null,
+        publish({ ...state, busy: false, mealContextStale: true, candidates: null, mealRanking: null, mealClarification: null,
           recipePreview: null, mealError: null,
           notice: 'Saved meal context changed elsewhere. Reload the pantry, preferences, and recipes before reviewing candidates.' });
         return false;
       }
       if (error instanceof Error && /response is not valid|candidates were not valid/.test(error.message)) {
-        if (action === 'meal-context' || action === 'recipe-save' || action === 'candidates') {
-          publish({ ...state, busy: false, mealContextStale: true, candidates: null, mealClarification: null,
+        if (action === 'meal-context' || action === 'recipe-save' || action === 'candidates' || action === 'meal-ranking') {
+          publish({ ...state, busy: false, mealContextStale: true, candidates: null, mealRanking: null, mealClarification: null,
             recipePreview: null, mealError: 'The account meal response was invalid. Reload the meal context before continuing.',
             notice: 'Saving and matching are paused until the account meal context is reloaded.' });
           return false;
         }
         publish({ ...state, busy: false, stale: true, preview: null, error: 'The account pantry response was invalid. Reload it before continuing.',
           notice: 'Saving is paused until a fresh account pantry is loaded.' });
+        return false;
+      }
+      if (action === 'meal-ranking') {
+        publish({ ...state, busy: false, mealRanking: null,
+          mealError: 'AI ranking could not be completed. Your deterministic meal candidates remain available; try again later.',
+          notice: null });
         return false;
       }
       const message = action === 'load'
@@ -293,9 +312,9 @@
             : action === 'recipe-save'
               ? 'The recipe library could not be saved. Your confirmed preview remains available to retry or cancel.'
               : 'Meal candidates could not be loaded. Reload the account context and try again.';
-      if (action === 'meal-context' || action === 'recipe-save' || action === 'candidates') {
+      if (action === 'meal-context' || action === 'recipe-save' || action === 'candidates' || action === 'meal-ranking') {
         publish({ ...state, busy: false, mealError: message, mealClarification: null,
-          candidates: null, notice: null });
+          candidates: null, mealRanking: null, notice: null });
         return false;
       }
       publish({ ...state, busy: false, error: message, notice: null });
@@ -313,7 +332,7 @@
         const snapshot = validateSnapshot(response);
         publish({ ...state, busy: false, snapshot, draft: copyIngredients(snapshot.ingredients), preview: null,
           stale: false, error: null, mealContextStale: !!state.mealContext,
-          candidates: null, mealClarification: null, mealError: null,
+          candidates: null, mealRanking: null, mealClarification: null, mealError: null,
           notice: `Account pantry loaded · revision ${snapshot.revision}.` });
         return true;
       } catch (error) {
@@ -326,7 +345,7 @@
       try {
         const draft = copyIngredients(ingredients);
         const sameAsSaved = JSON.stringify(draft) === JSON.stringify(state.snapshot.ingredients);
-        publish({ ...state, draft, preview: null, error: null, candidates: null, mealClarification: null,
+      publish({ ...state, draft, preview: null, error: null, candidates: null, mealRanking: null, mealClarification: null,
           mealError: sameAsSaved ? null : 'Save pantry draft edits or reload to cancel them before requesting meal candidates.',
           notice: 'Draft updated. Review it before saving.' });
         return true;
@@ -385,7 +404,7 @@
         }
         publish({ ...state, busy: false, snapshot: saved, draft: copyIngredients(saved.ingredients), preview: null,
           stale: false, error: null, mealContextStale: !!state.mealContext,
-          candidates: null, mealClarification: null, mealError: null,
+          candidates: null, mealRanking: null, mealClarification: null, mealError: null,
           notice: `Account pantry saved · revision ${saved.revision}.` });
         return true;
       } catch (error) {
@@ -397,7 +416,7 @@
       if (dead || !state.connected || !apiClient || state.busy || typeof apiClient.getPreferences !== 'function' ||
           typeof apiClient.getRecipes !== 'function') return false;
       const operation = begin();
-      publish({ ...state, busy: true, mealError: null, candidates: null, mealClarification: null,
+      publish({ ...state, busy: true, mealError: null, candidates: null, mealRanking: null, mealClarification: null,
         notice: 'Loading account pantry, meal preferences, and recipes…' });
       try {
         if (!await freshSession(operation)) return false;
@@ -413,7 +432,7 @@
         publish({ ...state, busy: false, snapshot, draft: copyIngredients(snapshot.ingredients), preview: null,
           stale: false, mealContext: { pantryRevision: snapshot.revision, preferences: mealPreferences },
           mealContextStale: false, recipesSnapshot, recipeDraft: copyRecipes(recipesSnapshot.recipes),
-          recipePreview: null, editingRecipeId: null, candidates: null, mealClarification: null, mealError: null,
+          recipePreview: null, editingRecipeId: null, candidates: null, mealRanking: null, mealClarification: null, mealError: null,
           error: null, notice: `Account meal context loaded · pantry ${snapshot.revision}, preferences ${mealPreferences.revision}, recipes ${recipesSnapshot.revision}.` });
         return true;
       } catch (error) {
@@ -425,12 +444,12 @@
       if (dead || !state.connected || !state.recipesSnapshot || state.busy || state.mealContextStale) return false;
       try {
         const recipeDraft = copyRecipes(recipes);
-        publish({ ...state, recipeDraft, recipePreview: null, candidates: null, mealClarification: null,
+        publish({ ...state, recipeDraft, recipePreview: null, candidates: null, mealRanking: null, mealClarification: null,
           mealError: null, notice: 'Recipe draft updated. Review it before saving.' });
         return true;
       } catch (error) {
         publish({ ...state, mealError: error.message || 'Check the recipe details and try again.', recipePreview: null,
-          candidates: null, notice: null });
+          candidates: null, mealRanking: null, notice: null });
         return false;
       }
     }
@@ -489,7 +508,7 @@
           ingredients: Object.freeze(recipe.ingredients.map(item => Object.freeze({ ...item }))),
           dietary_tags: Object.freeze([...recipe.dietary_tags]) }));
         const preview = Object.freeze({ expectedRevision: state.recipesSnapshot.revision, recipes: Object.freeze(recipes) });
-        publish({ ...state, recipePreview: preview, candidates: null, mealClarification: null, mealError: null,
+        publish({ ...state, recipePreview: preview, candidates: null, mealRanking: null, mealClarification: null, mealError: null,
           notice: 'Review each user-entered recipe and ingredient before confirming the save.' });
         return true;
       } catch (error) {
@@ -525,7 +544,7 @@
         publish({ ...state, busy: false, recipesSnapshot: saved, recipeDraft: copyRecipes(saved.recipes),
           recipePreview: null, editingRecipeId: null, mealContext: state.mealContext && pantryRevision !== undefined
             ? { pantryRevision, preferences: state.mealContext.preferences } : state.mealContext,
-          candidates: null, mealClarification: null, mealError: null,
+          candidates: null, mealRanking: null, mealClarification: null, mealError: null,
           notice: `Recipe library saved · revision ${saved.revision}${preferenceRevision !== undefined ? ` · preferences ${preferenceRevision}` : ''}.` });
         return true;
       } catch (error) { return fail(operation, error, 'recipe-save'); }
@@ -537,26 +556,26 @@
       const pantrySnapshot = state.snapshot;
       if (dead || !state.connected || !mealContext || !recipesSnapshot || !pantrySnapshot || state.busy || state.mealContextStale) return false;
       if (state.preview || !pantryDraftMatchesSnapshot(state)) {
-        publish({ ...state, candidates: null, mealClarification: null,
+        publish({ ...state, candidates: null, mealRanking: null, mealClarification: null,
           mealError: 'Save pantry draft edits or reload to cancel them before requesting meal candidates.', notice: null });
         return false;
       }
       if (state.recipePreview || !recipesEqual(state.recipeDraft, recipesSnapshot.recipes)) {
-        publish({ ...state, candidates: null, mealClarification: null, mealError: 'Save or cancel recipe draft changes before requesting candidates.', notice: null });
+        publish({ ...state, candidates: null, mealRanking: null, mealClarification: null, mealError: 'Save or cancel recipe draft changes before requesting candidates.', notice: null });
         return false;
       }
       if (!pantrySnapshot.ingredients.length) {
-        publish({ ...state, candidates: null, mealClarification: 'What ingredients are available for this meal? No pantry is assumed.', mealError: null,
+        publish({ ...state, candidates: null, mealRanking: null, mealClarification: 'What ingredients are available for this meal? No pantry is assumed.', mealError: null,
           notice: 'Clarification needed · no meal candidates were returned.' });
         return true;
       }
       if (!recipesSnapshot.recipes.length) {
-        publish({ ...state, candidates: null, mealClarification: 'No user-entered recipe notes are saved. Add recipes to review possible matches.', mealError: null,
+        publish({ ...state, candidates: null, mealRanking: null, mealClarification: 'No user-entered recipe notes are saved. Add recipes to review possible matches.', mealError: null,
           notice: 'Clarification needed · no meal candidates were returned.' });
         return true;
       }
       const operation = begin();
-      publish({ ...state, busy: true, candidates: null, mealClarification: null, mealError: null,
+      publish({ ...state, busy: true, candidates: null, mealRanking: null, mealClarification: null, mealError: null,
         notice: 'Checking saved recipe notes against the loaded account revisions…' });
       try {
         if (!await freshSession(operation)) return false;
@@ -567,14 +586,89 @@
         const result = validateCandidates(response, { pantryRevision: mealContext.pantryRevision,
           preferencesRevision: mealContext.preferences.revision, recipeRevision: recipesSnapshot.revision });
         if (result.type === 'clarification') {
-          publish({ ...state, busy: false, candidates: null, mealClarification: result.question, mealError: null,
+          publish({ ...state, busy: false, candidates: null, mealRanking: null, mealClarification: result.question, mealError: null,
             notice: 'Clarification needed · no meal candidates were returned.' });
         } else {
-          publish({ ...state, busy: false, candidates: result, mealClarification: null, mealError: null,
+          publish({ ...state, busy: false, candidates: result, mealRanking: null, mealClarification: null, mealError: null,
             notice: `Read-only meal candidates loaded · pantry ${result.pantry_revision}, preferences ${result.preferences_revision}, recipes ${result.recipe_revision}.` });
         }
         return true;
       } catch (error) { return fail(operation, error, 'candidates'); }
+    }
+
+    async function requestMealRanking({ shareMealContextWithAI } = {}) {
+      const mealContext = state.mealContext;
+      const recipesSnapshot = state.recipesSnapshot;
+      const pantrySnapshot = state.snapshot;
+      const currentCandidates = state.candidates;
+      if (dead || !state.connected || !mealContext || !recipesSnapshot || !pantrySnapshot || state.busy || state.mealContextStale) return false;
+      if (shareMealContextWithAI !== true) {
+        publish({ ...state, mealError: 'Review the sharing details and check the optional box before asking AI to rank candidates.', notice: null });
+        return false;
+      }
+      if (!currentCandidates || currentCandidates.type !== 'recommendations' || currentCandidates.candidates.length === 0) {
+        publish({ ...state, mealRanking: null, mealClarification: 'Find current deterministic meal candidates first. AI ranking is unavailable when clarification is needed.', mealError: null,
+          notice: 'Clarification needed · no AI request was made.' });
+        return true;
+      }
+      if (mealContext.preferences.meal.allergies.length > 0) {
+        publish({ ...state, mealRanking: null, mealClarification: 'Saved allergy notes require careful label and cross-contact review. No AI ranking request was made, and recipe notes are not an allergy safety check.', mealError: null,
+          notice: 'Clarification needed · no AI request was made.' });
+        return true;
+      }
+      if (state.preview || !pantryDraftMatchesSnapshot(state) || state.recipePreview ||
+          !recipesEqual(state.recipeDraft, recipesSnapshot.recipes)) {
+        publish({ ...state, candidates: null, mealRanking: null, mealClarification: null,
+          mealError: 'Save or cancel pantry and recipe draft changes before asking AI to rank candidates.', notice: null });
+        return false;
+      }
+      const operation = begin();
+      activeMealRankingOperation = operation;
+      publish({ ...state, busy: true, mealRanking: null, mealClarification: null, mealError: null,
+        notice: 'Sending only the current eligible recipe details for an AI ranking…' });
+      try {
+        if (!await freshSession(operation)) return false;
+        const revisions = { pantryRevision: mealContext.pantryRevision,
+          preferencesRevision: mealContext.preferences.revision, recipeRevision: recipesSnapshot.revision };
+        const response = await apiClient.rankMealCandidates({ ...revisions,
+          sourceCandidates: currentCandidates.candidates.map(candidate => ({ ...candidate,
+            ingredients: candidate.ingredients.map(ingredient => ({ ...ingredient })),
+            dietary_tags: [...candidate.dietary_tags] })),
+          shareMealContextWithAI: true, signal: operation.signal });
+        if (!current(operation)) return false;
+        const result = validateCandidates(response, revisions);
+        if (result.type === 'clarification') {
+          publish({ ...state, busy: false, candidates: null, mealRanking: null, mealClarification: result.question,
+            mealError: null, notice: 'Clarification needed · no ranked candidates were returned.' });
+          return true;
+        }
+        const originals = new Map(currentCandidates.candidates.map(candidate => [candidate.id, candidate]));
+        if (result.type !== 'ranking' || result.candidates.length !== originals.size ||
+            result.candidates.some(candidate => !originals.has(candidate.id) ||
+              !sameMealCandidate(candidate, originals.get(candidate.id)))) {
+          throw new Error('Meal candidates were not valid. Reload the account context before continuing.');
+        }
+        publish({ ...state, busy: false, mealRanking: result, mealClarification: null, mealError: null,
+          notice: 'AI reordered only the current eligible candidates. It did not add recipe facts or assess allergy safety.' });
+        return true;
+      } catch (error) { return fail(operation, error, 'meal-ranking'); }
+      finally { if (activeMealRankingOperation === operation) activeMealRankingOperation = null; }
+    }
+
+    function clearMealResults() {
+      if (dead) return false;
+      let cancelledRanking = false;
+      if (activeMealRankingOperation) {
+        cancelledRanking = true;
+        activeMealRankingOperation = null;
+        generation++;
+        activeAbort?.abort();
+        activeAbort = null;
+      }
+      if (!cancelledRanking && !state.candidates && !state.mealRanking && !state.mealClarification) return true;
+      publish({ ...state, busy: false, candidates: null, mealRanking: null, mealClarification: null, mealError: null,
+        notice: 'Meal results cleared because the recipe or pantry details are being edited.' });
+      return true;
     }
 
     function destroy() {
@@ -582,16 +676,17 @@
       dead = true;
       generation++;
       activeAbort?.abort();
+      activeMealRankingOperation = null;
       state = { connected: false, busy: false, snapshot: null, draft: [], preview: null, stale: false,
         mealContext: null, mealContextStale: false, recipesSnapshot: null, recipeDraft: [], recipePreview: null,
-        editingRecipeId: null, candidates: null, mealClarification: null, mealError: null,
+        editingRecipeId: null, candidates: null, mealRanking: null, mealClarification: null, mealError: null,
         error: null, notice: 'Sign-in is unavailable. Account pantry data was cleared from this page.' };
       onState(state);
     }
 
     return Object.freeze({ getState: () => state, load, setDraft, addIngredient, preview, cancelPreview, confirmSave,
       loadMealContext, setRecipeDraft, upsertRecipe, removeRecipe, editRecipe, cancelRecipeEdit, previewRecipes,
-      cancelRecipePreview, confirmRecipeSave, requestMealCandidates, destroy });
+      cancelRecipePreview, confirmRecipeSave, requestMealCandidates, requestMealRanking, clearMealResults, destroy });
   }
 
   function initialize() {
@@ -621,6 +716,8 @@
     let renderedSnapshot = null;
     let renderedRecipeRevision = null;
     let renderedEditingRecipeId = null;
+    let renderedCandidates = null;
+    let renderedMealRanking = null;
 
     function clearForm() {
       $('ingredient-name').value = '';
@@ -638,12 +735,15 @@
         $('candidate-provenance').textContent = '';
         $('clarification').textContent = '';
         $('candidate-results').hidden = true;
+        $('share-meal-context-with-ai').checked = false;
         if (recipeDialog.open) recipeDialog.close();
       }
       if (dialog.open) dialog.close();
       renderedSnapshot = null;
       renderedRecipeRevision = null;
       renderedEditingRecipeId = null;
+      renderedCandidates = null;
+      renderedMealRanking = null;
     }
 
     function clearRecipeForm() {
@@ -775,11 +875,17 @@
 
       const candidateList = $('candidate-list');
       candidateList.replaceChildren();
+      if (state.candidates !== renderedCandidates || state.mealRanking !== renderedMealRanking) {
+        $('share-meal-context-with-ai').checked = false;
+        renderedCandidates = state.candidates;
+        renderedMealRanking = state.mealRanking;
+      }
       const clarification = $('clarification');
       clarification.hidden = !state.mealClarification;
       clarification.textContent = state.mealClarification || '';
-      if (state.candidates?.type === 'recommendations') {
-        for (const candidate of state.candidates.candidates) {
+      const displayedCandidates = state.mealRanking?.type === 'ranking' ? state.mealRanking : state.candidates;
+      if (displayedCandidates?.type === 'recommendations' || displayedCandidates?.type === 'ranking') {
+        for (const candidate of displayedCandidates.candidates) {
           const row = document.createElement('li');
           const heading = document.createElement('strong');
           const ingredients = document.createElement('p');
@@ -790,9 +896,17 @@
           row.append(heading, ingredients, notes);
           candidateList.append(row);
         }
-        $('candidate-provenance').textContent = `Source notes: ${state.candidates.provenance}`;
+        $('candidate-provenance').textContent = state.mealRanking
+          ? 'AI reordered this exact set of current candidates. Names, ingredients, cuisine, and unverified tags are unchanged; no AI explanation or new recipe fact is shown.'
+          : `Source notes: ${state.candidates.provenance}`;
       } else $('candidate-provenance').textContent = '';
       $('candidate-results').hidden = !state.mealClarification && !state.candidates;
+      const hasRankableCandidates = state.candidates?.type === 'recommendations' &&
+        state.candidates.candidates.length > 0 && state.mealContext?.preferences?.meal?.allergies?.length === 0;
+      $('meal-ranking-controls').hidden = !hasRankableCandidates;
+      $('share-meal-context-with-ai').disabled = state.busy || state.mealContextStale || !hasRankableCandidates;
+      $('rank-meals').disabled = state.busy || state.mealContextStale || !hasRankableCandidates ||
+        !$('share-meal-context-with-ai').checked;
     }
 
     function render(state) {
@@ -813,6 +927,7 @@
         $('candidate-provenance').textContent = '';
         $('clarification').textContent = '';
         $('candidate-results').hidden = true;
+        $('share-meal-context-with-ai').checked = false;
         if (recipeDialog.open) recipeDialog.close();
         renderedRecipeRevision = null;
         renderedEditingRecipeId = null;
@@ -955,6 +1070,18 @@
       if (ok && recipeDialog.open) recipeDialog.close();
     });
     $('find-meals').addEventListener('click', () => controller?.requestMealCandidates().catch(() => {}));
+    $('share-meal-context-with-ai').addEventListener('change', () => {
+      if (controller) render(controller.getState());
+    });
+    editor.addEventListener('input', () => controller?.clearMealResults());
+    recipeEditor.addEventListener('input', () => controller?.clearMealResults());
+    $('rank-meals').addEventListener('click', () => {
+      if (!controller) return;
+      const consent = $('share-meal-context-with-ai').checked;
+      $('share-meal-context-with-ai').checked = false;
+      render(controller.getState());
+      controller.requestMealRanking({ shareMealContextWithAI: consent }).catch(() => {});
+    });
     }
     window.addEventListener('lifeplanner:session-changed', connect);
     connect();

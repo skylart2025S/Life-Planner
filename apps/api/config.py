@@ -14,6 +14,7 @@ class Settings:
     jwks_path: str
     ai_provider_enabled: bool = False
     ai_outfit_ranking_enabled: bool = False
+    ai_meal_ranking_enabled: bool = False
     ai_daily_request_limit_per_account: int = 0
     ai_short_window_request_limit_per_account: int = 0
     ai_short_window_seconds: int = 60
@@ -31,7 +32,8 @@ class Settings:
         except Exception:
             raise ValueError("Invalid database configuration") from None
         if (type(self.ai_provider_enabled) is not bool
-                or type(self.ai_outfit_ranking_enabled) is not bool):
+                or type(self.ai_outfit_ranking_enabled) is not bool
+                or type(self.ai_meal_ranking_enabled) is not bool):
             raise ValueError("Invalid AI provider configuration")
         if (type(self.ai_daily_request_limit_per_account) is not int
                 or not 0 <= self.ai_daily_request_limit_per_account <= 10000):
@@ -43,7 +45,8 @@ class Settings:
             raise ValueError("Invalid AI burst limit configuration")
         if type(self.openai_api_key) is not str or type(self.openai_model) is not str:
             raise ValueError("Invalid AI provider configuration")
-        if ((self.ai_provider_enabled or self.ai_outfit_ranking_enabled)
+        if ((self.ai_provider_enabled or self.ai_outfit_ranking_enabled
+             or self.ai_meal_ranking_enabled)
                 and (not self.openai_api_key.strip() or not self.openai_model.strip())):
             raise ValueError("Invalid AI provider configuration")
 
@@ -53,6 +56,7 @@ class Settings:
                 "audience=<configured>, jwks_path=<configured>, "
                 f"ai_provider_enabled={self.ai_provider_enabled!r}, "
                 f"ai_outfit_ranking_enabled={self.ai_outfit_ranking_enabled!r}, "
+                f"ai_meal_ranking_enabled={self.ai_meal_ranking_enabled!r}, "
                 f"ai_daily_request_limit_per_account={self.ai_daily_request_limit_per_account!r}, "
                 f"ai_short_window_request_limit_per_account={self.ai_short_window_request_limit_per_account!r}, "
                 f"ai_short_window_seconds={self.ai_short_window_seconds!r}, "
@@ -71,6 +75,9 @@ class Settings:
             raise ValueError("Invalid AI provider configuration")
         outfit_enabled = os.environ.get("AI_OUTFIT_RANKING_ENABLED", "false").strip().lower()
         if outfit_enabled not in ("true", "false"):
+            raise ValueError("Invalid AI provider configuration")
+        meal_enabled = os.environ.get("AI_MEAL_RANKING_ENABLED", "false").strip().lower()
+        if meal_enabled not in ("true", "false"):
             raise ValueError("Invalid AI provider configuration")
         raw_limit = os.environ.get("AI_DAILY_REQUEST_LIMIT_PER_ACCOUNT", "0")
         # Bound conversion even when an operator supplies many leading zeroes.
@@ -96,6 +103,7 @@ class Settings:
                    jwks_path=os.environ.get("AUTH_JWKS_PATH", ""),
                    ai_provider_enabled=(enabled == "true"),
                    ai_outfit_ranking_enabled=(outfit_enabled == "true"),
+                   ai_meal_ranking_enabled=(meal_enabled == "true"),
                    ai_daily_request_limit_per_account=daily_limit,
                    ai_short_window_request_limit_per_account=int(raw_short_limit),
                    ai_short_window_seconds=int(raw_short_seconds),

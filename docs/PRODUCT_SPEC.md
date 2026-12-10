@@ -52,7 +52,7 @@ The user requested the warm neutral palette above, then a simpler interface insp
 
 ## Professional product completion
 
-The user reaffirmed on 2026-11-20 that the full goal includes real AI, outfits and scalability. The [delivery plan](DELIVERY_PLAN.md) defines the completion gates: owned saved data, live evaluated AI, grounded outfit/meal recommendations, routine/recovery/integration, and measured release readiness. Some account-plan chat and model-ranked outfit slices are implemented behind host/session and default-deny provider gates; these do not provide a production sign-in host or evidence of live model quality. The product is not release-ready. Manual garment capture and device-only persistence are interim modes, never substitutes for authenticated, account-backed saving.
+The user reaffirmed on 2026-11-20 that the full goal includes real AI, outfits and scalability. The [delivery plan](DELIVERY_PLAN.md) defines the completion gates: owned saved data, live evaluated AI, grounded outfit/meal recommendations, routine/recovery/integration, and measured release readiness. Account-plan chat, model-ranked outfit slices, and the bounded LP-107C8 meal-candidate ranking slice are wired behind host/session and default-deny provider gates; these do not provide a production sign-in host or evidence of live model quality. The meal ranker can only reorder deterministic candidates, refuses all candidates when allergies or other clarifications apply, and does not provide allergy safety. The product is not release-ready. Manual garment capture and device-only persistence are interim modes, never substitutes for authenticated, account-backed saving.
 
 ## Personal calendar interim delivery (LP-103A)
 

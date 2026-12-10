@@ -83,6 +83,9 @@ legend { padding: 0 .4rem; color: #315648; font-weight: 700; }
 #recipe-ingredients input { width: 1.15rem; min-height: 1.15rem; }
 #meal-error, #recipe-review-error { color: #9a3d34; }
 #candidate-results { margin-top: 1.25rem; padding: 1rem; border-radius: .8rem; background: #f2f6f2; }
+#meal-ranking-controls { margin-top: 1rem; background: #fff; }
+#meal-ranking-controls .consent-label { display: flex; align-items: flex-start; gap: .7rem; margin: .75rem 0; color: #315648; line-height: 1.5; }
+#meal-ranking-controls input[type="checkbox"] { flex: 0 0 1.25rem; width: 1.25rem; min-height: 1.25rem; margin-top: .2rem; padding: 0; }
 #clarification { padding: .85rem; border-left: 4px solid #b58d39; background: #fff9e9; line-height: 1.55; }
 #candidate-provenance { margin-top: 1rem; }
 #recipe-review-list li { margin: .65rem 0; overflow-wrap: anywhere; }
