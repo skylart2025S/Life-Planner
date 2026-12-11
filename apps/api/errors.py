@@ -55,6 +55,7 @@ def storage_call(operation, function, *args,
         conflict = message in (
             "Move the root item to keep its preparations aligned", "A fixed item cannot be moved",
             "Stale proposal; generate a fresh proposal",
+            "Stale undo; reload before confirming",
             "Idempotency key is already bound to another proposal",
         ) or message.startswith("Schedule conflict between ")
         if operation in ("propose", "apply") and conflict:
