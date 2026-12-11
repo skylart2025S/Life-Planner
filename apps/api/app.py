@@ -18,7 +18,7 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              AttachOutfitRequest, OutfitAttachmentResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
-                             MoveRequest, PlanListResponse, PlanResponse, PreferencesPutRequest,
+                             MoveRequest, PlanHistoryResponse, PlanListResponse, PlanResponse, PreferencesPutRequest,
                              PreferencesResponse, ProposalResponse,
                              OutfitRecommendationRequest, OutfitRecommendationResponse,
                              OutfitRecommendationClarificationResponse,
@@ -42,7 +42,8 @@ from life_planner.ports import Clarification
 from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
                                   StalePantryError, StalePreferencesError,
-                                  StaleWardrobeError, StaleRecipesError)
+                                  StaleWardrobeError, StaleRecipesError,
+                                  UndoConflictError)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -214,6 +215,57 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
                 "items": [_item_response(item) for item in snapshot.items
                           if utc(item.start) < ending and utc(item.end) > beginning]}
 
+    @app.get("/v1/plans/{plan_id}/history", response_model=PlanHistoryResponse,
+             description="Read compact, bounded metadata for the authenticated owner's immutable "
+                         "applied-change history. Full snapshots are returned only by an undo preview; "
+                         "this response contains no owner identifiers.")
+    def read_history(plan_id: ResourceID, request: Request,
+                     limit: Annotated[str, Query(pattern=r"^(?:[1-9]|1[0-9]|20)$")] = "10",
+                     before: Annotated[str | None, Query(min_length=1, max_length=19,
+                         pattern=r"^[1-9][0-9]{0,18}$")] = None,
+                     user_id: str = Depends(owner)):
+        if (set(request.query_params.keys()) - {"limit", "before"}
+                or any(len(request.query_params.getlist(name)) != 1
+                       for name in request.query_params.keys())):
+            raise APIError(400, "invalid_request", "Provide one limit and at most one before cursor")
+        try:
+            before_revision = int(before) if before is not None else None
+            if before_revision is not None and before_revision > 2**63 - 1:
+                raise ValueError("History cursor is outside the supported range")
+        except ValueError:
+            raise APIError(400, "invalid_request", "Invalid history cursor") from None
+        page = storage_call("history", storage.read_history, user_id, plan_id,
+                            limit=int(limit), before=before_revision)
+        return {"plan_id": plan_id, "revision": page.revision,
+                "entries": [{
+                    "proposal_id": entry.proposal_id,
+                    "applied_revision": entry.applied_revision,
+                    "created_at": entry.created_at,
+                    "proposal_type": entry.proposal_type,
+                    "change_count": entry.change_count,
+                    "undoable": entry.undoable,
+                } for entry in page.entries],
+                "next_before": page.next_before}
+
+    @app.post("/v1/plans/{plan_id}/undo", status_code=201, response_model=ProposalResponse,
+              description="Preview an undo of the latest confirmed change. The server derives the inverse "
+                          "from immutable owner-scoped history; no client-supplied changes are accepted.")
+    async def propose_undo(plan_id: ResourceID, request: Request,
+                           user_id: str = Depends(owner)):
+        if request.query_params or await request.body():
+            raise APIError(400, "invalid_request", "Undo preview accepts no query parameters or request body")
+        try:
+            proposal = storage_call("undo_preview", storage.propose_undo, user_id, plan_id)
+        except UndoConflictError:
+            raise APIError(409, "plan_conflict",
+                           "No current change can be safely undone") from None
+        return {"plan_id": plan_id, "proposal_id": proposal.id,
+                "base_revision": proposal.base_revision,
+                "changes": [{"before": _item_response(change.before),
+                             "after": _item_response(change.after)}
+                            for change in proposal.changes],
+                "explanation": proposal.explanation}
+
     @app.post("/v1/plans/{plan_id}/proposals", status_code=201, response_model=ProposalResponse)
     def propose_move(plan_id: ResourceID, body: MoveRequest, user_id: str = Depends(owner)):
         proposal = storage_call("propose", storage.propose_move, user_id, plan_id,
@@ -225,8 +277,12 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
     @app.post("/v1/plans/{plan_id}/proposals/{proposal_id}/apply", response_model=ApplyResponse)
     def apply(plan_id: ResourceID, proposal_id: ResourceID, body: ApplyRequest,
               user_id: str = Depends(owner), idempotency_key: str = Depends(key)):
-        revision = storage_call("apply", storage.apply, user_id, plan_id, proposal_id,
-                                idempotency_key=idempotency_key, confirmed=body.confirmed)
+        try:
+            revision = storage_call("apply", storage.apply, user_id, plan_id, proposal_id,
+                                    idempotency_key=idempotency_key, confirmed=body.confirmed)
+        except UndoConflictError:
+            raise APIError(409, "plan_conflict",
+                           "This undo is stale or has already been applied") from None
         return {"plan_id": plan_id, "proposal_id": proposal_id, "applied_revision": revision}
 
     @app.put("/v1/plans/{plan_id}/items/{item_id}/outfit",

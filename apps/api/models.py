@@ -196,6 +196,22 @@ class ChangeResponse(StrictModel):
     after: ItemResponse
 
 
+class PlanHistoryEntryResponse(StrictModel):
+    proposal_id: Identifier
+    applied_revision: Annotated[int, Field(strict=True, ge=1)]
+    created_at: datetime
+    proposal_type: Literal["move", "outfit_attachment", "undo"]
+    change_count: Annotated[int, Field(strict=True, ge=1, le=500)]
+    undoable: StrictBool
+
+
+class PlanHistoryResponse(StrictModel):
+    plan_id: Identifier
+    revision: Annotated[int, Field(strict=True, ge=0)]
+    entries: Annotated[list[PlanHistoryEntryResponse], Field(max_length=20)]
+    next_before: Annotated[int, Field(strict=True, ge=1)] | None
+
+
 class ProposalResponse(StrictModel):
     plan_id: str
     proposal_id: str

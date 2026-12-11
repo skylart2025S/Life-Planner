@@ -27,6 +27,10 @@ class StaleProposalError(ValueError):
     """The caller's view of a plan is older than its current revision."""
 
 
+class UndoConflictError(ValueError):
+    """The current plan state has no single safe, latest change to undo."""
+
+
 _EXPECTED_REVISION_OMITTED = object()
 
 
@@ -46,6 +50,23 @@ class PlanSummary:
 class PlanPage:
     plans: tuple[PlanSummary, ...]
     next_after: str | None
+
+
+@dataclass(frozen=True)
+class PlanHistoryEntry:
+    proposal_id: str
+    applied_revision: int
+    created_at: datetime
+    proposal_type: str
+    change_count: int
+    undoable: bool
+
+
+@dataclass(frozen=True)
+class PlanHistoryPage:
+    revision: int
+    entries: tuple[PlanHistoryEntry, ...]
+    next_before: int | None
 
 
 @dataclass(frozen=True)
@@ -375,10 +396,38 @@ def _decode_item(value: dict) -> PlanItem:
                            value.get("outfit_snapshot"))})
 
 
+def _decode_changes(value, *, owner: str | None = None) -> tuple[Change, ...]:
+    try:
+        if type(value) is not list or not 1 <= len(value) <= 500:
+            raise ValueError("Invalid persisted changes")
+        changes = tuple(Change(_decode_item(entry["before"]), _decode_item(entry["after"]))
+                        for entry in value
+                        if type(entry) is dict and set(entry) == {"before", "after"})
+        if len(changes) != len(value):
+            raise ValueError("Invalid persisted changes")
+        item_ids = set()
+        for change in changes:
+            if (change.before.id != change.after.id
+                    or change.before.id in item_ids
+                    or any(type(value) is not str or not value
+                           for item in (change.before, change.after)
+                           for value in (item.id, item.user_id, item.title, item.kind))
+                    or any(item.linked_to is not None and type(item.linked_to) is not str
+                           for item in (change.before, change.after))
+                    or any(type(item.fixed) is not bool
+                           for item in (change.before, change.after))
+                    or (owner is not None and
+                        (change.before.user_id != owner or change.after.user_id != owner))):
+                raise ValueError("Invalid persisted changes")
+            item_ids.add(change.before.id)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError("Invalid persisted changes") from error
+    return changes
+
+
 def _decode_proposal(row: dict) -> Proposal:
     try:
-        changes = tuple(Change(_decode_item(value["before"]), _decode_item(value["after"]))
-                        for value in row["changes"])
+        changes = _decode_changes(row["changes"], owner=row["user_id"])
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid persisted proposal") from error
     return Proposal(row["proposal_id"], row["user_id"], row["base_revision"], changes,
@@ -811,6 +860,53 @@ class PostgresPlanner:
             revision = self._lock(connection, scope)
             return PlanSnapshot(revision, self._items(connection, scope))
 
+    def read_history(self, user_id: str, plan_id: str, *, limit: int = 10,
+                     before: int | None = None) -> PlanHistoryPage:
+        """Read compact metadata for a bounded page of one owner's history, without writes."""
+        scope = self._scope(user_id, plan_id)
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("History limit must be an integer from 1 to 20")
+        if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
+            raise ValueError("History cursor must be a positive revision")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            plan = connection.execute("""SELECT revision FROM lp_plans
+                WHERE user_id = %s AND plan_id = %s""", scope).fetchone()
+            if plan is None:
+                raise KeyError("Plan not found")
+            rows = connection.execute("""SELECT c.proposal_id, c.applied_revision,
+                    c.created_at, c.changes, p.proposal_type,
+                    EXISTS (SELECT 1 FROM lp_undo_links AS undo
+                            WHERE undo.user_id = c.user_id AND undo.plan_id = c.plan_id
+                              AND undo.source_proposal_id = c.proposal_id) AS was_undone
+                FROM lp_changes AS c
+                JOIN lp_proposals AS p
+                  ON p.user_id = c.user_id AND p.plan_id = c.plan_id
+                 AND p.proposal_id = c.proposal_id
+                WHERE c.user_id = %s AND c.plan_id = %s
+                  AND (%s IS NULL OR c.applied_revision < %s)
+                ORDER BY c.applied_revision DESC
+                LIMIT %s""", (*scope, before, before, limit + 1)).fetchall()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            entries = []
+            for row in rows:
+                # Validate persisted history before exposing even metadata; do not
+                # return potentially large before/after snapshots from this route.
+                changes = _decode_changes(row["changes"], owner=user_id)
+                entries.append(PlanHistoryEntry(
+                    proposal_id=row["proposal_id"],
+                    applied_revision=row["applied_revision"],
+                    created_at=row["created_at"],
+                    proposal_type=row["proposal_type"],
+                    change_count=len(changes),
+                    undoable=(row["applied_revision"] == plan["revision"]
+                              and row["proposal_type"] != "undo" and not row["was_undone"]),
+                ))
+            entries = tuple(entries)
+            next_before = entries[-1].applied_revision if has_more and entries else None
+            return PlanHistoryPage(plan["revision"], entries, next_before)
+
     def attach_outfit(self, user_id: str, plan_id: str, item_id: str, outfit_id: str,
                       occasion: str, *, expected_plan_revision: int,
                       expected_wardrobe_revision: int, idempotency_key: str,
@@ -945,6 +1041,71 @@ class PostgresPlanner:
                  proposal.explanation))
             return proposal
 
+    @staticmethod
+    def _latest_change(connection, scope: tuple[str, str]):
+        return connection.execute("""SELECT c.proposal_id, c.applied_revision, c.changes,
+                    p.proposal_type
+                FROM lp_changes AS c
+                JOIN lp_proposals AS p
+                  ON p.user_id = c.user_id AND p.plan_id = c.plan_id
+                 AND p.proposal_id = c.proposal_id
+                WHERE c.user_id = %s AND c.plan_id = %s
+                ORDER BY c.applied_revision DESC
+                LIMIT 1""", scope).fetchone()
+
+    def _undo_changes(self, connection, scope: tuple[str, str], revision: int,
+                      latest=None) -> tuple[str, tuple[Change, ...]]:
+        """Build an inverse only when immutable history exactly matches current items."""
+        latest = latest if latest is not None else self._latest_change(connection, scope)
+        if latest is None:
+            raise UndoConflictError("There is no applied change to undo")
+        if latest["applied_revision"] != revision:
+            raise ValueError("Persisted undo history does not match the plan revision")
+        if latest["proposal_type"] == "undo":
+            raise UndoConflictError("Undoing an undo is not supported")
+        if latest["proposal_type"] not in ("move", "outfit_attachment"):
+            raise ValueError("Invalid persisted change type")
+        linked = connection.execute("""SELECT 1 FROM lp_undo_links
+            WHERE user_id = %s AND plan_id = %s AND source_proposal_id = %s""",
+            (*scope, latest["proposal_id"])).fetchone()
+        if linked is not None:
+            raise UndoConflictError("The latest change has already been undone")
+
+        source = _decode_changes(latest["changes"], owner=scope[0])
+        current_items = self._items(connection, scope)
+        current_by_id = {item.id: item for item in current_items}
+        inverse = []
+        for change in source:
+            current = current_by_id.get(change.before.id)
+            if current is None or current != change.after:
+                raise ValueError("Persisted change does not match the current plan")
+            inverse.append(Change(current, change.before))
+        inverse = tuple(inverse)
+        # Validate the reconstructed result against the trusted current plan. Persisted
+        # history and preview JSON never become an alternate scheduling authority.
+        planner = Planner(scope[0], list(current_items))
+        planner._validate_changes(inverse)
+        restored = {item.id: item for item in current_items}
+        restored.update({change.after.id: change.after for change in inverse})
+        Planner(scope[0], list(restored.values()))
+        return latest["proposal_id"], inverse
+
+    def propose_undo(self, user_id: str, plan_id: str) -> Proposal:
+        """Persist an inert owner-scoped preview of the latest committed change's inverse."""
+        scope = self._scope(user_id, plan_id)
+        with self._connect() as connection:
+            revision = self._lock(connection, scope)
+            _, changes = self._undo_changes(connection, scope, revision)
+            proposal = Proposal(
+                str(uuid4()), user_id, revision, changes,
+                "Restore the exact snapshots from the latest confirmed plan change.")
+            connection.execute("""INSERT INTO lp_proposals
+                (user_id, plan_id, proposal_id, base_revision, changes, explanation, proposal_type)
+                VALUES (%s, %s, %s, %s, %s, %s, 'undo')""",
+                (*scope, proposal.id, revision, _jsonb(_encode_changes(changes)),
+                 proposal.explanation))
+            return proposal
+
     def apply(self, user_id: str, plan_id: str, proposal_id: str, *,
               idempotency_key: str, confirmed: bool = False) -> int:
         scope = self._scope(user_id, plan_id)
@@ -958,7 +1119,10 @@ class PostgresPlanner:
                 (*scope, proposal_id)).fetchone()
             if row is None:
                 raise KeyError("Proposal not found")
-            if row.get("proposal_type", "move") != "move":
+            proposal_type = row.get("proposal_type", "move")
+            if proposal_type not in ("move", "undo", "outfit_attachment"):
+                raise ValueError("Invalid persisted proposal type")
+            if proposal_type == "outfit_attachment":
                 raise ValueError("Proposal is not a scheduling move")
             receipt = connection.execute("""SELECT proposal_id, applied_revision FROM lp_receipts
                 WHERE user_id = %s AND plan_id = %s AND idempotency_key = %s""",
@@ -967,6 +1131,9 @@ class PostgresPlanner:
                 if receipt["proposal_id"] != proposal_id:
                     raise ValueError("Idempotency key is already bound to another proposal")
                 return receipt["applied_revision"]
+            if proposal_type == "undo":
+                return self._apply_undo(connection, scope, revision, row,
+                                         idempotency_key=idempotency_key)
             applied = connection.execute("""SELECT applied_revision FROM lp_changes
                 WHERE user_id = %s AND plan_id = %s AND proposal_id = %s""",
                 (*scope, proposal_id)).fetchone()
@@ -1011,6 +1178,57 @@ class PostgresPlanner:
                 (*scope, proposal_id, str(uuid4()), "plan.changed",
                  _jsonb({"proposal_id": proposal_id, "revision": applied_revision})))
             return applied_revision
+
+    def _apply_undo(self, connection, scope: tuple[str, str], revision: int,
+                    row: dict, *, idempotency_key: str) -> int:
+        """Rebuild and atomically apply one undo while holding the plan row lock."""
+        proposal_id = row["proposal_id"]
+        already_applied = connection.execute("""SELECT 1 FROM lp_changes
+            WHERE user_id = %s AND plan_id = %s AND proposal_id = %s""",
+            (*scope, proposal_id)).fetchone()
+        if already_applied is not None:
+            raise UndoConflictError("Undo was already applied; retry with its original key")
+        if row["base_revision"] != revision:
+            raise StaleProposalError("Stale undo; reload before confirming")
+
+        source_proposal_id, changes = self._undo_changes(connection, scope, revision)
+        proposal = _decode_proposal(row)
+        if proposal.changes != changes:
+            raise ValueError("Persisted undo preview does not match current history")
+
+        for change in changes:
+            connection.execute("""UPDATE lp_items SET title = %s, kind = %s,
+                    start_at = %s, end_at = %s, linked_to = %s, fixed = %s,
+                    outfit_snapshot = %s
+                WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
+                (change.after.title, change.after.kind, utc(change.after.start),
+                 utc(change.after.end), change.after.linked_to, change.after.fixed,
+                 _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
+                 if change.after.outfit_snapshot is not None else None,
+                 *scope, change.after.id))
+
+        applied_revision = revision + 1
+        connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
+                           (applied_revision, *scope))
+        connection.execute("""INSERT INTO lp_changes
+            (user_id, plan_id, proposal_id, applied_revision, changes, idempotency_key)
+            VALUES (%s, %s, %s, %s, %s, %s)""",
+            (*scope, proposal_id, applied_revision, _jsonb(_encode_changes(changes)),
+             idempotency_key))
+        self._record_receipt(connection, scope, idempotency_key, proposal_id,
+                             applied_revision)
+        connection.execute("""INSERT INTO lp_outbox
+            (user_id, plan_id, proposal_id, event_id, event_type, payload)
+            VALUES (%s, %s, %s, %s, %s, %s)""",
+            (*scope, proposal_id, str(uuid4()), "plan.changed",
+             _jsonb({"proposal_id": proposal_id, "revision": applied_revision,
+                     "change_type": "undo", "undoes_proposal_id": source_proposal_id})))
+        connection.execute("""INSERT INTO lp_undo_links
+            (user_id, plan_id, source_proposal_id, source_revision,
+             undo_proposal_id, undo_revision)
+            VALUES (%s, %s, %s, %s, %s, %s)""",
+            (*scope, source_proposal_id, revision, proposal_id, applied_revision))
+        return applied_revision
 
     @staticmethod
     def _record_receipt(connection, scope, key, proposal_id, revision):
