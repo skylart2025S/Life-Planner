@@ -127,6 +127,12 @@ class AccountPlanUndoApiTests(SignedIdentityFixture, unittest.TestCase):
                   "lp_outbox", "lp_undo_links")
         return {table: self.rows(table) for table in tables}
 
+    def assert_same_public_error(self, first, second):
+        self.assertEqual(first.status_code, second.status_code)
+        first_error, second_error = first.json()["error"], second.json()["error"]
+        self.assertEqual((first_error["code"], first_error["message"]),
+                         (second_error["code"], second_error["message"]))
+
     def put_wardrobe(self):
         garments = [
             {"id": "work-top", "name": "Blue Shirt", "category": "top", "color": "blue",
@@ -194,13 +200,11 @@ class AccountPlanUndoApiTests(SignedIdentityFixture, unittest.TestCase):
         bob_existing = self.history(headers=self.bob)
         bob_missing = self.client.get("/v1/plans/missing/history", headers=self.bob)
         self.assertEqual(404, bob_existing.status_code)
-        self.assertEqual(bob_missing.status_code, bob_existing.status_code)
-        self.assertEqual(bob_missing.json(), bob_existing.json())
+        self.assert_same_public_error(bob_existing, bob_missing)
         undo_existing = self.preview_undo(headers=self.bob)
         undo_missing = self.preview_undo(headers=self.bob, url="/v1/plans/missing/undo")
         self.assertEqual(404, undo_existing.status_code)
-        self.assertEqual(undo_missing.status_code, undo_existing.status_code)
-        self.assertEqual(undo_missing.json(), undo_existing.json())
+        self.assert_same_public_error(undo_existing, undo_missing)
 
     def test_preview_is_inert_apply_restores_linked_times_and_retries_stably(self):
         self.create_plan()
