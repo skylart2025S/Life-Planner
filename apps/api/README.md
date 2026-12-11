@@ -59,7 +59,7 @@ one `Authorization: Bearer <access token>` header.
 | `POST /v1/plans/{plan_id}` | `{items:[{id,title,kind,start,end,linked_to?,fixed?}]}` | 201 initial revision/items and Location |
 | `GET /v1/plans/{plan_id}?from=...&to=...` | Required aware interval, maximum 31 days | 200 revision plus overlapping items |
 | `GET /v1/plans/{plan_id}/history?limit=10&before=...` | Optional bounded page size (1–20) and exclusive applied-revision cursor | 200 compact immutable-history metadata and `next_before`; no owner IDs or item snapshots |
-| `POST /v1/plans/{plan_id}/undo` | Empty request; server derives an inverse from the latest eligible immutable change | 201 inert undo proposal; still requires the ordinary separately confirmed, idempotent proposal-apply request |
+| `POST /v1/plans/{plan_id}/undo` | Strict empty JSON object `{}`; query parameters and mutation fields are rejected | 201 inert undo proposal; still requires the ordinary separately confirmed, idempotent proposal-apply request |
 | `POST /v1/plans/{plan_id}/proposals` | `{type:"move_item",item_id,new_start}` | 201 proposal ID, base revision, before/after changes and explanation |
 | `POST /v1/plans/{plan_id}/proposals/{proposal_id}/apply` | `{confirmed:true}` and one `Idempotency-Key` header | 200 original applied revision |
 | `POST /v1/plans/{plan_id}/chat-intents` | `{message,timezone,share_plan_with_ai:true}` | 200 typed clarification, unsupported result, or revision-bound preview proposal |
