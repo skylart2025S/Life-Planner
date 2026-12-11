@@ -16,12 +16,19 @@
 
 ## Ownership and evidence
 
-- Implementation owner: account undo migration/storage/API/models/tests; final implementation commits `dbb8ad0` and `a915fb9`.
+- Implementation owner: account undo migration/storage/API/models/tests; implementation and follow-up commits are listed in the delivery report.
 - Independent reviewer: review-only scope, with ownership of [the hash-bound review report](2026-12-11-LP-109A1-review.md). The reviewer initially found a missing stale-error-to-409 mapping, then verified the one-line fix on final source head `a915fb9ed63b49c03bc8556c356b2ce2a32a2b9` and found no remaining source-level P1/P2 issues.
 - Coordinator: this review, delivery/status/backlog documentation, and integration evidence.
 - Local verification: account-undo suite discovered eight tests; one pure decoder test passed and seven database/API tests skipped because `PLAN_TEST_DATABASE_URL` is unset and local dependencies are unavailable. Python syntax and whitespace checks passed. The reviewer could not run FastAPI/PostgreSQL behavior.
-- Remote CI: pending for the PR's exact final head; it must execute the migration/API tests before merge.
+- At initial review, remote CI was pending for the PR final head. Final CI and merge evidence is below.
 
 ## Integration boundary
 
-This is backend capability, not an account undo browser flow or a live signed-in product. Production identity/session configuration, provider choice/credentials, deployment, purchases, and spend are unchanged and unauthorized by this task. No claim of cross-device runtime verification is made until PostgreSQL-backed CI and merged-main checks pass.
+This is backend capability, not an account undo browser flow or a live signed-in product. Production identity/session configuration, provider choice/credentials, deployment, purchases, and spend are unchanged and unauthorized by this task.
+
+## Final integration evidence
+
+- Final PR head `636f3a9c50daae63ef5b81fdbd0613206e036a8e` was independently re-reviewed; the reviewer accepted the final test-only correction and reported no remaining actionable findings.
+- Both required Foundation checks passed on that exact PR head: [48896761351](https://github.com/skylart2025S/Life-Planner/actions/runs/48896761351) and [48896771618](https://github.com/skylart2025S/Life-Planner/actions/runs/48896771618).
+- PR [#102](https://github.com/skylart2025S/Life-Planner/pull/102) merged normally as `3bee5f65c4eeab7c70991d310265fa8b84a788b7`. Merged-main Foundation run [48897836465](https://github.com/skylart2025S/Life-Planner/actions/runs/48897836465) passed on that exact merge commit.
+- This is a backend API slice without account undo browser UI or a configured production identity host. Local PostgreSQL/API tests remain unavailable without the DSN/dependencies; passing exact-head CI is the observed database-backed verification. No AI provider setting, credential, spend, purchase, or deployment changed.
