@@ -20,6 +20,7 @@ from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationRespo
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanHistoryResponse, PlanListResponse, PlanResponse, PreferencesPutRequest,
                              PreferencesResponse, ProposalResponse,
+                             UndoPreviewRequest,
                              OutfitRecommendationRequest, OutfitRecommendationResponse,
                              OutfitRecommendationClarificationResponse,
                              PantryPutRequest, PantryResponse, WardrobePutRequest,
@@ -249,11 +250,11 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
 
     @app.post("/v1/plans/{plan_id}/undo", status_code=201, response_model=ProposalResponse,
               description="Preview an undo of the latest confirmed change. The server derives the inverse "
-                          "from immutable owner-scoped history; no client-supplied changes are accepted.")
-    async def propose_undo(plan_id: ResourceID, request: Request,
+                          "from immutable owner-scoped history and accepts only an empty JSON object.")
+    def propose_undo(plan_id: ResourceID, request: Request, body: UndoPreviewRequest,
                            user_id: str = Depends(owner)):
-        if request.query_params or await request.body():
-            raise APIError(400, "invalid_request", "Undo preview accepts no query parameters or request body")
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Undo preview accepts no query parameters")
         try:
             proposal = storage_call("undo_preview", storage.propose_undo, user_id, plan_id)
         except UndoConflictError:

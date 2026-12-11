@@ -111,8 +111,7 @@ class AccountPlanUndoApiTests(SignedIdentityFixture, unittest.TestCase):
     def preview_undo(self, *, headers=None, body=None, url=None):
         target = url or (PLAN_URL + "/undo")
         return self.client.post(target, headers=headers or self.alice,
-                                json=body) if body is not None else self.client.post(
-                                    target, headers=headers or self.alice)
+                                json={} if body is None else body)
 
     def read_plan(self, *, headers=None):
         return self.client.get(PLAN_URL, headers=headers or self.alice, params=WINDOW)

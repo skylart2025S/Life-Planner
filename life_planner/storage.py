@@ -884,7 +884,7 @@ class PostgresPlanner:
                   ON p.user_id = c.user_id AND p.plan_id = c.plan_id
                  AND p.proposal_id = c.proposal_id
                 WHERE c.user_id = %s AND c.plan_id = %s
-                  AND (%s IS NULL OR c.applied_revision < %s)
+                  AND (%s::bigint IS NULL OR c.applied_revision < %s::bigint)
                 ORDER BY c.applied_revision DESC
                 LIMIT %s""", (*scope, before, before, limit + 1)).fetchall()
             has_more = len(rows) > limit

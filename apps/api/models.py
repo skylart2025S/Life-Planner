@@ -128,6 +128,10 @@ class ChatIntentRequest(StrictModel):
         return self
 
 
+class UndoPreviewRequest(StrictModel):
+    """Undo preview accepts only an empty JSON object; changes are server-derived."""
+
+
 class ApplyRequest(StrictModel):
     confirmed: StrictBool
 
