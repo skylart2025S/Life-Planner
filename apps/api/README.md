@@ -58,6 +58,8 @@ one `Authorization: Bearer <access token>` header.
 | `GET /v1/plans?limit=20&after=...` | Optional page size and exclusive plan-ID cursor | 200 `{plans:[{plan_id,revision}],next_after}` |
 | `POST /v1/plans/{plan_id}` | `{items:[{id,title,kind,start,end,linked_to?,fixed?}]}` | 201 initial revision/items and Location |
 | `GET /v1/plans/{plan_id}?from=...&to=...` | Required aware interval, maximum 31 days | 200 revision plus overlapping items |
+| `GET /v1/plans/{plan_id}/history?limit=10&before=...` | Optional bounded page size (1–20) and exclusive applied-revision cursor | 200 compact immutable-history metadata and `next_before`; no owner IDs or item snapshots |
+| `POST /v1/plans/{plan_id}/undo` | Empty request; server derives an inverse from the latest eligible immutable change | 201 inert undo proposal; still requires the ordinary separately confirmed, idempotent proposal-apply request |
 | `POST /v1/plans/{plan_id}/proposals` | `{type:"move_item",item_id,new_start}` | 201 proposal ID, base revision, before/after changes and explanation |
 | `POST /v1/plans/{plan_id}/proposals/{proposal_id}/apply` | `{confirmed:true}` and one `Idempotency-Key` header | 200 original applied revision |
 | `POST /v1/plans/{plan_id}/chat-intents` | `{message,timezone,share_plan_with_ai:true}` | 200 typed clarification, unsupported result, or revision-bound preview proposal |
@@ -146,10 +148,17 @@ user conflicts. OpenAPI describes the same 400 validation contract.
 
 ## Deliberate limitations
 
+Undo/history supports reverting only the latest eligible confirmed move or outfit
+attachment. Plan creation/deletion, undo-of-undo, and redo are not supported. History
+returns compact metadata (maximum 20 entries); snapshots are included only in the
+single inert undo preview and are always derived from this owner's immutable records.
+Stale undo confirmation returns a sanitized 409 conflict and does not mutate the plan.
+There is no account-undo browser interface in this slice.
+
 Window filtering loads a full storage snapshot first; it is not database pagination.
 API-created plans are capped; preexisting/imported oversized plans are outside this
 slice's supported contract. The concurrency limit is not a distributed/per-user
 rate limit. Connection pooling, remote JWKS rotation, RLS, deployment controls,
-model interpretation, chat/undo endpoints and calendar synchronization remain
-future work. Outbox creation does not mean delivery. This local implementation and
+model interpretation, and external calendar synchronization remain future work.
+Outbox creation does not mean delivery. This local implementation and
 generated-key tests are not evidence that production identity policy is configured.
