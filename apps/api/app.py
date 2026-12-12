@@ -16,6 +16,7 @@ from apps.api.errors import APIError, error_response, storage_call
 from apps.api.middleware import RequestBoundsMiddleware
 from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationResponse,
                              AttachOutfitRequest, OutfitAttachmentResponse,
+                             AttachMealRequest, MealAttachmentResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
                              ChatUnsupportedResponse, CreatePlan, ErrorResponse, ID_PATTERN,
                              MoveRequest, PlanHistoryResponse, PlanListResponse, PlanResponse, PreferencesPutRequest,
@@ -54,7 +55,8 @@ def _item_response(item):
     return {"id": item.id, "title": item.title, "kind": item.kind,
             "start": utc(item.start), "end": utc(item.end), "linked_to": item.linked_to,
             "fixed": item.fixed,
-            "outfit_snapshot": _outfit_snapshot_response(item.outfit_snapshot)}
+            "outfit_snapshot": _outfit_snapshot_response(item.outfit_snapshot),
+            "meal_snapshot": _meal_snapshot_response(item.meal_snapshot)}
 
 
 def _meal_candidate_question(question):
@@ -91,6 +93,19 @@ def _outfit_snapshot_response(snapshot):
             "items": [{"slot": piece.slot, "garment_id": piece.garment_id,
                        "name": piece.name, "category": piece.category,
                        "color": piece.color} for piece in snapshot.items]}
+
+
+def _meal_snapshot_response(snapshot):
+    if snapshot is None:
+        return None
+    return {"recipe_id": snapshot.recipe_id,
+            "recipe_revision": snapshot.recipe_revision,
+            "recipe_source_revision": snapshot.recipe_source_revision,
+            "name": snapshot.name,
+            "ingredients": [{"id": ingredient.id, "name": ingredient.name}
+                            for ingredient in snapshot.ingredients],
+            "cuisine": snapshot.cuisine,
+            "dietary_tags": list(snapshot.dietary_tags)}
 
 
 def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
@@ -317,6 +332,48 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
         return {"plan_id": plan_id, "item_id": item_id,
                 "applied_revision": result.applied_revision,
                 "snapshot": _outfit_snapshot_response(result.snapshot)}
+
+    @app.put("/v1/plans/{plan_id}/items/{item_id}/meal",
+             response_model=MealAttachmentResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Attach an immutable copy of one exact recipe currently eligible from the "
+                         "authenticated owner's saved pantry, preferences, and unverified recipe notes. "
+                         "All four revisions, a required idempotency key, and explicit confirmation are "
+                         "required. Recipe notes are not independently verified or allergy-safe.")
+    def attach_meal(plan_id: ResourceID, item_id: ResourceID,
+                    body: AttachMealRequest, request: Request,
+                    user_id: str = Depends(owner), idempotency_key: str = Depends(key)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Meal attachment does not accept query parameters")
+        try:
+            result = storage_call(
+                "meal_attach", storage.attach_meal, user_id, plan_id, item_id,
+                body.recipe_id,
+                expected_plan_revision=body.expected_plan_revision,
+                pantry_revision=body.pantry_revision,
+                preferences_revision=body.preferences_revision,
+                recipe_revision=body.recipe_revision,
+                idempotency_key=idempotency_key, confirmed=body.confirmed)
+        except StaleProposalError:
+            raise APIError(409, "plan_conflict",
+                           "The plan changed. Reload before attaching a meal") from None
+        except StalePantryError:
+            raise APIError(409, "meal_context_changed",
+                           "The pantry changed. Reload meal candidates before saving") from None
+        except StalePreferencesError:
+            raise APIError(409, "meal_context_changed",
+                           "Meal preferences changed. Reload meal candidates before saving") from None
+        except StaleRecipesError:
+            raise APIError(409, "meal_context_changed",
+                           "Saved recipes changed. Reload meal candidates before saving") from None
+        except ValueError as error:
+            if str(error) == "Idempotency key is already bound to another operation":
+                raise APIError(409, "plan_conflict",
+                               "The request key was already used for another operation") from None
+            raise APIError(400, "invalid_request", "Invalid meal attachment") from None
+        return {"plan_id": plan_id, "item_id": item_id,
+                "applied_revision": result.applied_revision,
+                "snapshot": _meal_snapshot_response(result.snapshot)}
 
     @app.get("/v1/wardrobe", response_model=WardrobeResponse,
              description="Read only the authenticated owner's saved wardrobe.")

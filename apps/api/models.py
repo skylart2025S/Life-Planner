@@ -1,5 +1,7 @@
 """Strict transport schemas. Scheduling rules remain in life_planner."""
 
+from __future__ import annotations
+
 from datetime import datetime
 import re
 import unicodedata
@@ -177,6 +179,7 @@ class ItemResponse(StrictModel):
     linked_to: str | None
     fixed: bool
     outfit_snapshot: OutfitSnapshotResponse | None = None
+    meal_snapshot: MealSnapshotResponse | None = None
 
 
 class PlanResponse(StrictModel):
@@ -204,7 +207,7 @@ class PlanHistoryEntryResponse(StrictModel):
     proposal_id: Identifier
     applied_revision: Annotated[int, Field(strict=True, ge=1)]
     created_at: datetime
-    proposal_type: Literal["move", "outfit_attachment", "undo"]
+    proposal_type: Literal["move", "outfit_attachment", "meal_attachment", "undo"]
     change_count: Annotated[int, Field(strict=True, ge=1, le=500)]
     undoable: StrictBool
 
@@ -642,6 +645,46 @@ class MealCandidateClarificationResponse(StrictModel):
     recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     recipe_source_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
     candidates: Annotated[list[MealCandidate], Field(max_length=0)] = Field(default_factory=list)
+
+
+class MealSnapshotResponse(StrictModel):
+    """Copied owner-entered facts; explicitly not verified for allergy safety."""
+
+    recipe_id: RecipeID
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_source_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    name: RecipeText
+    ingredients: Annotated[list[RecipeIngredientRecord], Field(min_length=1, max_length=50)]
+    cuisine: Annotated[str, Field(strict=True, min_length=1, max_length=80)] | None
+    dietary_tags: Annotated[list[Annotated[str, Field(strict=True, min_length=1, max_length=100)]],
+                            Field(max_length=50)]
+
+
+class AttachMealRequest(StrictModel):
+    recipe_id: RecipeID
+    expected_plan_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    pantry_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    preferences_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    recipe_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    confirmed: StrictBool
+
+    @field_validator("confirmed")
+    @classmethod
+    def explicitly_confirmed(cls, value):
+        if value is not True:
+            raise ValueError("Explicit confirmation is required")
+        return value
+
+
+class MealAttachmentResponse(StrictModel):
+    plan_id: Identifier
+    item_id: Identifier
+    applied_revision: Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+    snapshot: MealSnapshotResponse
+
+
+# Resolve the forward reference on plan items after recipe schemas are defined.
+ItemResponse.model_rebuild()
 
 
 class ErrorDetail(StrictModel):

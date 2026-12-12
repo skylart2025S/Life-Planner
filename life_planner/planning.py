@@ -7,6 +7,25 @@ from uuid import uuid4
 from life_planner.outfit_snapshot import OutfitSnapshot
 
 
+@dataclass(frozen=True)
+class MealSnapshotIngredient:
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class MealSnapshot:
+    """Immutable-value copy of explicitly entered, unverified recipe facts."""
+
+    recipe_id: str
+    recipe_revision: int
+    recipe_source_revision: int
+    name: str
+    ingredients: tuple[MealSnapshotIngredient, ...]
+    cuisine: str | None
+    dietary_tags: tuple[str, ...]
+
+
 def utc(value: datetime) -> datetime:
     if not isinstance(value, datetime):
         raise TypeError("A datetime is required")
@@ -29,6 +48,7 @@ class PlanItem:
     linked_to: str | None = None
     fixed: bool = False
     outfit_snapshot: OutfitSnapshot | None = None
+    meal_snapshot: MealSnapshot | None = None
 
     def __post_init__(self):
         if not self.id or not self.user_id:
