@@ -86,6 +86,71 @@ test('uses the exact owned plan routes, query parameters, encoded identifiers, a
   assert.equal(tokenCount, 7, 'fetches a fresh ephemeral access token for each request');
 });
 
+test('reads bounded typed account history and requests a server-derived undo preview with an exact empty JSON body', async () => {
+  const history = { plan_id: 'plan-a', revision: 7, entries: [
+    { proposal_id: 'change-7', applied_revision: 7, created_at: '2026-12-11T13:00:00Z',
+      proposal_type: 'outfit_attachment', change_count: 2, undoable: true },
+    { proposal_id: 'change-6', applied_revision: 6, created_at: '2026-12-10T13:00:00Z',
+      proposal_type: 'move', change_count: 1, undoable: false },
+  ], next_before: 6 };
+  const proposal = { plan_id: 'plan-a', proposal_id: 'undo-preview', base_revision: 7,
+    changes: [{ before: { id: 'evt', title: 'Meeting', kind: 'personal', start: '2026-12-11T10:00:00Z',
+      end: '2026-12-11T11:00:00Z', linked_to: null, fixed: false }, after: {
+      id: 'evt', title: 'Meeting', kind: 'personal', start: '2026-12-11T10:00:00Z',
+      end: '2026-12-11T11:00:00Z', linked_to: null, fixed: false,
+      outfit_snapshot: { wardrobe_revision: 2, occasion: 'work', outfit_id: 'look', name: 'Work look', items: [
+        { slot: 'top', garment_id: 'shirt', name: 'Shirt', category: 'top', color: 'Cream' },
+        { slot: 'bottom', garment_id: 'pants', name: 'Pants', category: 'bottom', color: 'Navy' },
+        { slot: 'shoes', garment_id: 'shoes', name: 'Shoes', category: 'shoes', color: 'Brown' },
+      ] },
+    } }], explanation: 'Restore the previous account-plan snapshot.' };
+  const calls = [];
+  const client = createApiClient({ getAccessToken: () => 'ephemeral-token',
+    fetchImpl: async (url, init) => { calls.push({ url, init }); return response(calls.length === 1 ? history : proposal); } });
+  assert.deepEqual(await client.readHistory('plan-a', { limit: 2, before: 8 }), history);
+  assert.deepEqual(await client.previewUndo('plan-a'), proposal);
+  assert.equal(calls[0].url, '/v1/plans/plan-a/history?limit=2&before=8');
+  assert.equal(calls[0].init.method, 'GET');
+  assert.equal(calls[1].url, '/v1/plans/plan-a/undo');
+  assert.equal(calls[1].init.method, 'POST');
+  assert.equal(calls[1].init.body, '{}');
+  assert.equal(calls[1].init.headers['Content-Type'], 'application/json');
+  assert.equal(new URL(calls[1].url, 'https://example.invalid').search, '');
+  assert.equal(calls[1].init.headers.Authorization, 'Bearer ephemeral-token');
+});
+
+test('history client rejects unbounded, malformed, and foreign-shaped response data before exposing it', async () => {
+  let tokenCalls = 0, fetchCalls = 0;
+  const client = createApiClient({ getAccessToken: () => { tokenCalls++; return 'token'; },
+    fetchImpl: async () => { fetchCalls++; return response({ plan_id: 'plan-a', revision: 1,
+      entries: [{ proposal_id: 'change', applied_revision: 1, created_at: '2026-12-11T13:00:00Z',
+        proposal_type: 'move', change_count: 1, undoable: true, user_id: 'should-not-be-here' }], next_before: null }); } });
+  for (const options of [{ limit: 0 }, { limit: 21 }, { limit: 1.5 }, { before: 0 }, { before: '1' }, { extra: true }]) {
+    assert.throws(() => client.readHistory('plan-a', options), error => error instanceof ApiClientError && error.kind === 'request');
+  }
+  await assert.rejects(client.readHistory('plan-a'), error => error instanceof ApiClientError && error.kind === 'response');
+  assert.equal(tokenCalls, 1);
+  assert.equal(fetchCalls, 1);
+});
+
+test('account-plan creation has a valid empty history page and undo preview accepts no client-selected inverse', async () => {
+  const calls = [];
+  const client = createApiClient({ getAccessToken: () => 'token', fetchImpl: async (url, init) => {
+    calls.push({ url, init });
+    return response(calls.length === 1
+      ? { plan_id: 'new-plan', revision: 0, entries: [], next_before: null }
+      : { plan_id: 'new-plan', proposal_id: 'nothing-to-undo', base_revision: 0, changes: [], explanation: '' });
+  } });
+  assert.deepEqual(await client.readHistory('new-plan'), { plan_id: 'new-plan', revision: 0, entries: [], next_before: null });
+  assert.equal(calls[0].url, '/v1/plans/new-plan/history?limit=10');
+  assert.throws(() => client.previewUndo('new-plan', { inverse: [{ before: {}, after: {} }] }),
+    error => error instanceof ApiClientError && error.kind === 'request');
+  assert.equal(calls.length, 1, 'caller-supplied inverse is rejected before a request');
+  await assert.rejects(client.previewUndo('new-plan'), error => error instanceof ApiClientError && error.kind === 'response');
+  assert.equal(calls[1].url, '/v1/plans/new-plan/undo');
+  assert.equal(calls[1].init.body, '{}');
+});
+
 test('rejects unbound continuation context before fetching', () => {
   let requests = 0;
   const client = createApiClient({ getAccessToken: () => 'token', fetchImpl: async () => { requests++; } });

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#fffdfb"><title>Life Planner — Calendar</title>
-  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=first-plan-1">
-  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=account-outfits-1" defer></script><script src="owned-plan-browser.js?v=first-plan-1" defer></script><script src="owned-plans-ui.js?v=first-plan-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
+  <link rel="stylesheet" href="styles.css?v=month-1"><link rel="stylesheet" href="calendar.css?v=routine-outfit-2"><link rel="stylesheet" href="owned-plans.css?v=account-undo-1">
+  <script src="calendar-domain.js?v=calendar-undo-1" defer></script><script src="wardrobe-domain.js?v=outfit-link-1" defer></script><script src="recurrence-domain.js?v=weekly-exceptions-1" defer></script><script src="recurrence-ui.js?v=routine-outfit-1" defer></script><script src="api-client.js?v=account-undo-1" defer></script><script src="owned-plan-browser.js?v=account-undo-1" defer></script><script src="owned-plans-ui.js?v=account-undo-1" defer></script><script src="ai-chat.js?v=ai-chat-1" defer></script><script src="app.js?v=routine-outfit-1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#week">Skip to calendar</a>
@@ -134,6 +134,14 @@
               <input id="owned-plan-week" type="date" min="2000-01-01" max="2100-12-31">
               <p class="calendar-caption">Shows the following seven days. Times are displayed in this browser’s timezone. Opening a plan is read-only.</p>
               <div id="owned-plan-detail" aria-live="polite"></div>
+              <section class="owned-plan-history" aria-labelledby="owned-plan-history-title">
+                <h3 id="owned-plan-history-title">Recent account-plan changes</h3>
+                <p class="calendar-caption">This read-only history shows the latest 100 account changes. Only the latest eligible change can be previewed for undo.</p>
+                <p id="owned-plan-history-status" class="calendar-caption" role="status" aria-live="polite"></p>
+                <ol id="owned-plan-history-list" class="owned-plan-history-list" aria-label="Recent account-plan changes"></ol>
+                <button id="owned-plan-history-more" class="secondary-button" type="button" hidden>Load older changes</button>
+                <div id="owned-plan-undo-preview" aria-live="polite"></div>
+              </section>
             </div>
           </div>
         </section>

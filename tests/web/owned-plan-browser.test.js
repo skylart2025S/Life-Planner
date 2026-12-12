@@ -34,6 +34,111 @@ function proposalFor(plan, newStart, proposalId = 'proposal-1') {
   };
 }
 
+function historyEntry({ id = 'change-2', revision = 2, type = 'move', undoable = true, count = 1 } = {}) {
+  return { proposal_id: id, applied_revision: revision, created_at: '2026-12-11T10:00:00Z',
+    proposal_type: type, change_count: count, undoable };
+}
+
+function historyPage(planId, revision, entries = [historyEntry({ revision })], nextBefore = null) {
+  return { plan_id: planId, revision, entries, next_before: nextBefore };
+}
+
+function uiTestDocument() {
+  class Element {
+    constructor(tag, ownerDocument) {
+      this.tagName = tag.toUpperCase();
+      this.ownerDocument = ownerDocument;
+      this.children = [];
+      this.attributes = new Map();
+      this.listeners = new Map();
+      this.parentNode = null;
+      this._text = '';
+      this.value = '';
+      this.checked = false;
+      this.disabled = false;
+      this.hidden = false;
+    }
+    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+    set textContent(value) { this._text = String(value); this.replaceChildren(); }
+    get lastChild() { return this.children[this.children.length - 1] || null; }
+    append(...nodes) {
+      for (const node of nodes) {
+        node.parentNode = this;
+        this.children.push(node);
+      }
+    }
+    replaceChildren(...nodes) {
+      for (const child of this.children) child.parentNode = null;
+      this.children = [];
+      this.append(...nodes);
+    }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    addEventListener(type, listener) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(listener);
+    }
+    focus() { this.ownerDocument.activeElement = this; }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+    querySelectorAll(selector) {
+      const matches = node => selector.startsWith('#')
+        ? node.id === selector.slice(1)
+        : selector.startsWith('[') && selector.endsWith(']')
+          ? node.attributes.has(selector.slice(1, -1))
+          : node.tagName.toLowerCase() === selector.toLowerCase();
+      const found = [];
+      const visit = node => {
+        for (const child of node.children) {
+          if (matches(child)) found.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return found;
+    }
+    dispatchEvent(type, event = {}) {
+      event.target ||= this;
+      event.defaultPrevented ||= false;
+      event.preventDefault ||= function () { this.defaultPrevented = true; };
+      event.stopPropagation ||= function () { this.cancelBubble = true; };
+      let node = this;
+      while (node) {
+        event.currentTarget = node;
+        for (const listener of node.listeners.get(type) || []) listener.call(node, event);
+        if (event.cancelBubble) break;
+        node = node.parentNode;
+      }
+      return !event.defaultPrevented;
+    }
+  }
+  const ids = [
+    'owned-plans', 'owned-plans-availability', 'owned-plans-controls', 'owned-plans-load',
+    'owned-plans-load-wardrobe', 'owned-plans-more', 'owned-plans-status', 'owned-plans-list',
+    'owned-plan-week', 'owned-plan-detail', 'owned-plan-history-status', 'owned-plan-history-list',
+    'owned-plan-history-more', 'owned-plan-undo-preview', 'owned-plan-create', 'owned-plan-create-form',
+    'owned-plan-create-name', 'owned-plan-create-kind', 'owned-plan-create-start', 'owned-plan-create-end',
+    'owned-plan-create-fixed', 'owned-plan-create-preview-button', 'owned-plan-create-preview',
+    'owned-plan-create-title',
+  ];
+  const document = {
+    readyState: 'complete', activeElement: null,
+    elements: new Map(ids.map(id => [id, new Element(id.endsWith('form') ? 'form' : 'div', null)])),
+    getElementById(id) { return this.elements.get(id) || null; },
+    createElement(tag) { return new Element(tag, this); },
+    addEventListener() {},
+  };
+  for (const node of document.elements.values()) node.ownerDocument = document;
+  return document;
+}
+
+function undoProposal(plan, { proposalId = 'undo-proposal', restoredStart = item.start } = {}) {
+  const before = plan.items[0];
+  return { plan_id: plan.plan_id, proposal_id: proposalId, base_revision: plan.revision,
+    changes: [{ before, after: { ...before, start: restoredStart,
+      end: new Date(Date.parse(restoredStart) + (Date.parse(before.end) - Date.parse(before.start))).toISOString() } }],
+    explanation: 'Restore the previous confirmed account-plan change.' };
+}
+
 function wardrobe(revision = 4) {
   return { version: 1, revision, garments: [
     { id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'any', available: true },
@@ -755,4 +860,312 @@ test('session loss and controller destruction clear private create draft and res
   controller.destroy();
   assert.equal(controller.getState().createPreview, null);
   assert.equal(controller.getState().createSaved, null);
+});
+
+test('account history is bounded, typed, owner-free, and only a current eligible entry can create an inert undo preview', async () => {
+  const remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  const calls = [];
+  let keys = 0;
+  const controller = createController({ createIdempotencyKey: () => `undo-key-${++keys}`, getRange: () => range,
+    apiClient: {
+      async listPlans(options) { calls.push(['list', options.limit]); return { plans: [summary('plan-a', 2)], next_after: null }; },
+      async readPlan(id) { calls.push(['plan', id]); return { ...remote, plan_id: id }; },
+      async readHistory(id, options) { calls.push(['history', id, options.limit, options.before]); return historyPage(id, 2); },
+      async previewUndo(id) { calls.push(['undo-preview', id]); return undoProposal(remote); },
+      async applyProposal() { calls.push(['apply']); throw new Error('Preview must not apply'); },
+    } });
+  await controller.refresh();
+  assert.equal(await controller.selectPlan('plan-a'), true);
+  assert.equal(controller.getState().historyRevision, 2);
+  assert.deepEqual(controller.getState().historyEntries, [Object.freeze(historyEntry())]);
+  assert.equal(Object.hasOwn(controller.getState().historyEntries[0], 'user_id'), false);
+  assert.equal(await controller.previewUndo('not-latest'), false);
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(controller.getState().undoPreview.base_revision, 2);
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  assert.equal(keys, 1);
+  assert.equal(await controller.confirmUndo({ confirmed: false }), false);
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  assert.equal(controller.cancelUndoPreview(), true);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(keys, 2, 'a newly requested preview uses a new in-memory confirmation key');
+  assert.equal(calls.filter(call => call[0] === 'apply').length, 0);
+  assert.equal(calls.find(call => call[0] === 'history')[2], 20);
+  controller.destroy();
+});
+
+test('tampered undo response is rejected and cannot authorize apply', async () => {
+  const remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  let applied = 0, keyCount = 0;
+  const malicious = undoProposal(remote);
+  malicious.changes[0].after.title = '<script>tampered</script>';
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', 2)], next_after: null }; },
+    async readPlan(id) { return { ...remote, plan_id: id }; },
+    async readHistory(id) { return historyPage(id, 2); },
+    async previewUndo() { return malicious; },
+    async applyProposal() { applied++; return { plan_id: 'plan-a', proposal_id: 'undo-proposal', applied_revision: 3 }; },
+  }, { createIdempotencyKey: () => `key-${++keyCount}` });
+  assert.equal(await controller.previewUndo('change-2'), false);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().error.kind, 'response');
+  assert.equal(keyCount, 0);
+  assert.equal(applied, 0);
+  controller.destroy();
+});
+
+test('confirmed undo retries an uncertain apply with the same key and reloads plan plus bounded history', async () => {
+  let remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  let entries = [historyEntry()];
+  const keys = [], reads = [], pages = [];
+  let attempts = 0, keyCount = 0;
+  const controller = createController({ getRange: () => range, createIdempotencyKey: () => `undo-retry-${++keyCount}`,
+    apiClient: {
+      async listPlans() { return { plans: [summary('plan-a', remote.revision)], next_after: null }; },
+      async readPlan(id) { reads.push(id); return { ...remote, plan_id: id }; },
+      async readHistory(id, options) { pages.push({ id, ...options }); return historyPage(id, remote.revision, entries); },
+      async previewUndo(id) { return undoProposal(remote); },
+      async applyProposal(id, proposalId, options) {
+        attempts++; keys.push(options.idempotencyKey);
+        assert.equal(options.confirmed, true);
+        if (attempts === 1) throw Object.assign(new Error('response lost after possible commit'), { kind: 'network' });
+        remote = movedPlan(3, item.start);
+        entries = [historyEntry({ id: 'undo-3', revision: 3, type: 'undo', undoable: false }), historyEntry({ revision: 2, undoable: false })];
+        return { plan_id: id, proposal_id: proposalId, applied_revision: 3 };
+      },
+    } });
+  await controller.refresh();
+  await controller.selectPlan('plan-a');
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(await controller.confirmUndo({ confirmed: true }), false);
+  assert.equal(controller.getState().undoOutcomeUncertain, true);
+  assert.equal(controller.cancelUndoPreview(), false, 'uncertain result keeps the same recoverable key');
+  assert.equal(await controller.confirmUndo({ confirmed: true }), true);
+  assert.deepEqual(keys, ['undo-retry-1', 'undo-retry-1']);
+  assert.equal(keyCount, 1);
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().historyRevision, 3);
+  assert.equal(controller.getState().historyEntries[0].proposal_type, 'undo');
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().undoOutcomeUncertain, false);
+  assert.equal(reads.length, 2, 'latest account plan is reloaded after confirmed undo');
+  assert.equal(pages.length, 2, 'history is refreshed after confirmed undo');
+  controller.destroy();
+});
+
+test('a saved undo is not replayed when reloading its latest plan fails', async () => {
+  const remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  const applyKeys = [];
+  let keyCount = 0;
+  let planReads = 0;
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', 2)], next_after: null }; },
+    async readPlan(id) {
+      planReads++;
+      if (planReads > 1) throw new Error('temporary read failure after save');
+      return { ...remote, plan_id: id };
+    },
+    async readHistory(id) { return historyPage(id, 2); },
+    async previewUndo() { return undoProposal(remote); },
+    async applyProposal(planId, proposalId, options) {
+      applyKeys.push({ planId, proposalId, key: options.idempotencyKey });
+      return { plan_id: planId, proposal_id: proposalId, applied_revision: 3 };
+    },
+  }, { createIdempotencyKey: () => `saved-undo-${++keyCount}` });
+
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(await controller.confirmUndo({ confirmed: true }), true, 'the server-confirmed apply remains successful');
+  assert.equal(controller.getState().status, 'error');
+  assert.equal(controller.getState().selectedPlan, null);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().undoOutcomeUncertain, false);
+  assert.equal(keyCount, 1);
+  assert.equal(applyKeys.length, 1);
+  assert.equal(await controller.confirmUndo({ confirmed: true }), false, 'there is no proposal/key to replay after a successful save');
+  assert.equal(applyKeys.length, 1);
+  assert.equal(applyKeys[0].key, 'saved-undo-1');
+  controller.destroy();
+});
+
+test('undo preview keeps keyboard focus through rerender, focuses the preview, and Escape returns to its trigger', async () => {
+  const remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  const pending = deferred();
+  let applyCalls = 0;
+  const apiClient = {
+    async listPlans() { return { plans: [summary('plan-a', 2)], next_after: null }; },
+    async readPlan(id) { return { ...remote, plan_id: id }; },
+    async readHistory(id) { return historyPage(id, 2); },
+    previewUndo() { return pending.promise; },
+    async applyProposal() { applyCalls++; throw new Error('Escape cancellation must never confirm.'); },
+  };
+  const document = uiTestDocument();
+  const window = {
+    LifePlannerSessionProvider: { getAccessToken: () => 'session' },
+    LifePlannerApiClient: { createApiClient: () => apiClient },
+    LifePlannerOwnedPlanBrowser: require('../../apps/web/owned-plan-browser.js'),
+    CalendarDomain: { isoToLocal: () => '2026-12-02T12:00', localToISO: value => value },
+    addEventListener() {},
+  };
+  const context = vm.createContext({ document, window, Date, Intl, console });
+  vm.runInContext(fs.readFileSync(require.resolve('../../apps/web/owned-plans-ui.js'), 'utf8'), context);
+  const flush = async () => { await Promise.resolve(); await Promise.resolve(); await new Promise(resolve => setImmediate(resolve)); };
+
+  document.getElementById('owned-plans-load').dispatchEvent('click');
+  await flush();
+  document.getElementById('owned-plans-list').querySelector('button').dispatchEvent('click');
+  await flush();
+  const trigger = document.getElementById('owned-plan-history-list').querySelector('[data-undo-source]');
+  assert.ok(trigger);
+  trigger.focus();
+  trigger.dispatchEvent('click');
+  assert.equal(document.activeElement, document.getElementById('owned-plan-history-status'),
+    'focus remains on a live status while the trigger is replaced during preview loading');
+
+  pending.resolve(undoProposal(remote));
+  await flush();
+  const heading = document.getElementById('owned-plan-undo-preview').querySelector('#owned-plan-undo-title');
+  assert.ok(heading);
+  assert.equal(document.activeElement, heading, 'the newly opened preview receives programmatic focus');
+  const escape = { key: 'Escape', defaultPrevented: false };
+  heading.dispatchEvent('keydown', escape);
+  assert.equal(escape.defaultPrevented, true);
+  const restoredTrigger = document.getElementById('owned-plan-history-list').querySelector('[data-undo-source]');
+  assert.ok(restoredTrigger);
+  assert.equal(document.activeElement, restoredTrigger, 'cancel returns focus to the latest history undo action');
+  assert.equal(applyCalls, 0);
+});
+
+test('valid session A to session B clears private account-plan DOM before constructing the replacement client', async () => {
+  const planA = movedPlan(2, '2026-12-02T12:00:00Z');
+  const apiA = {
+    async listPlans() { return { plans: [summary('plan-a', 2)], next_after: null }; },
+    async readPlan(id) { return { ...planA, plan_id: id }; },
+    async readHistory(id) { return historyPage(id, 2); },
+    async previewUndo() { return undoProposal(planA); },
+    async applyProposal() { throw new Error('Session switch must never apply.'); },
+  };
+  const apiB = {
+    async listPlans() { return { plans: [], next_after: null }; },
+    async readPlan() { throw new Error('No plan should be selected for session B.'); },
+  };
+  const document = uiTestDocument();
+  let activeSession = 'A';
+  let bConstructionSnapshot = null;
+  const listeners = new Map();
+  const window = {
+    LifePlannerSessionProvider: { getAccessToken: () => activeSession },
+    LifePlannerApiClient: { createApiClient: () => {
+      if (activeSession === 'B') {
+        bConstructionSnapshot = {
+          detail: document.getElementById('owned-plan-detail').textContent,
+          history: document.getElementById('owned-plan-history-list').textContent,
+          preview: document.getElementById('owned-plan-undo-preview').textContent,
+          status: document.getElementById('owned-plan-history-status').textContent,
+          controlsHidden: document.getElementById('owned-plans-controls').hidden,
+          availabilityHidden: document.getElementById('owned-plans-availability').hidden,
+        };
+        return apiB;
+      }
+      return apiA;
+    } },
+    LifePlannerOwnedPlanBrowser: require('../../apps/web/owned-plan-browser.js'),
+    CalendarDomain: { isoToLocal: () => '2026-12-02T12:00', localToISO: value => value },
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(listener);
+    },
+    dispatchEvent(event) { for (const listener of listeners.get(event.type) || []) listener.call(window, event); },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../../apps/web/owned-plans-ui.js'), 'utf8'),
+    vm.createContext({ document, window, Date, Intl, console }));
+  const flush = async () => { await Promise.resolve(); await Promise.resolve(); await new Promise(resolve => setImmediate(resolve)); };
+
+  document.getElementById('owned-plans-load').dispatchEvent('click');
+  await flush();
+  document.getElementById('owned-plans-list').querySelector('button').dispatchEvent('click');
+  await flush();
+  document.getElementById('owned-plan-history-list').querySelector('[data-undo-source]').dispatchEvent('click');
+  await flush();
+  assert.match(document.getElementById('owned-plan-detail').textContent, /plan-a/);
+  assert.match(document.getElementById('owned-plan-history-list').textContent, /revision 2/);
+  assert.match(document.getElementById('owned-plan-undo-preview').textContent, /Review account-plan undo/);
+
+  activeSession = 'B';
+  window.dispatchEvent({ type: 'lifeplanner:session-changed' });
+  assert.deepEqual(bConstructionSnapshot, {
+    detail: '', history: '', preview: '', status: '', controlsHidden: true, availabilityHidden: false,
+  }, 'session A account data is cleared synchronously before session B client construction');
+});
+
+test('stale undo conflict discards the preview and key, reloads current history, and never retries automatically', async () => {
+  let remote = movedPlan(2, '2026-12-02T12:00:00Z');
+  let revision = 2, reads = 0, historyReads = 0, applies = 0, keys = 0;
+  const controller = createController({ getRange: () => range, createIdempotencyKey: () => `stale-key-${++keys}`,
+    apiClient: {
+      async listPlans() { return { plans: [summary('plan-a', revision)], next_after: null }; },
+      async readPlan(id) { reads++; return { ...movedPlan(revision, reads > 1 ? '2026-12-02T14:00:00Z' : remote.items[0].start), plan_id: id }; },
+      async readHistory(id) { historyReads++; return historyPage(id, revision,
+        [historyEntry({ id: `change-${revision}`, revision, undoable: true })]); },
+      async previewUndo() { return undoProposal(remote); },
+      async applyProposal() { applies++; revision = 3; throw Object.assign(new Error('stale preview'), { status: 409, code: 'plan_conflict' }); },
+    } });
+  await controller.refresh();
+  await controller.selectPlan('plan-a');
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(await controller.confirmUndo({ confirmed: true }), false);
+  assert.equal(applies, 1);
+  assert.equal(keys, 1);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().undoOutcomeUncertain, false);
+  assert.equal(controller.getState().selectedPlan.revision, 3);
+  assert.equal(controller.getState().historyEntries[0].proposal_id, 'change-3');
+  assert.equal(reads, 2, 'stale response triggers a plan reload');
+  assert.equal(historyReads, 2, 'stale response also reloads history');
+  assert.match(controller.getState().error.message, /changed before/i);
+  assert.equal(await controller.confirmUndo({ confirmed: true }), false, 'a stale preview is never auto-retried');
+  assert.equal(applies, 1);
+  controller.destroy();
+});
+
+test('changing selected plan or ending the session clears account history and undo recovery state', async () => {
+  const plans = { 'plan-a': movedPlan(2, '2026-12-02T12:00:00Z'), 'plan-b': { plan_id: 'plan-b', revision: 0, items: [] } };
+  const controller = createController({ getRange: () => range,
+    apiClient: {
+      async listPlans() { return { plans: [summary('plan-a', 2), summary('plan-b', 0)], next_after: null }; },
+      async readPlan(id) { return { ...plans[id], plan_id: id }; },
+      async readHistory(id, options) { return historyPage(id, plans[id].revision, id === 'plan-a' ? [historyEntry()] : []); },
+      async previewUndo() { return undoProposal(plans['plan-a']); },
+      async applyProposal() { throw new Error('not expected'); },
+    } });
+  await controller.refresh();
+  await controller.selectPlan('plan-a');
+  assert.equal(await controller.previewUndo('change-2'), true);
+  assert.equal(controller.getState().historyEntries.length, 1);
+  assert.equal(controller.getState().undoPreview !== null, true);
+  assert.equal(await controller.selectPlan('plan-b'), true);
+  assert.equal(controller.getState().selectedPlan.plan_id, 'plan-b');
+  assert.equal(controller.getState().historyEntries.length, 0);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().undoSourceId, null);
+  await controller.selectPlan('plan-a');
+  await controller.previewUndo('change-2');
+  controller.destroy();
+  assert.equal(controller.getState().historyEntries.length, 0);
+  assert.equal(controller.getState().undoPreview, null);
+  assert.equal(controller.getState().undoOutcomeUncertain, false);
+});
+
+test('malformed history metadata fails closed without exposing owner identifiers', async () => {
+  const remote = movedPlan(2);
+  const controller = await selectedPlanController({
+    async listPlans() { return { plans: [summary('plan-a', 2)], next_after: null }; },
+    async readPlan(id) { return { ...remote, plan_id: id }; },
+    async readHistory(id) { const page = historyPage(id, 2); page.entries[0].user_id = 'private-owner'; return page; },
+    async previewUndo() { throw new Error('not expected'); },
+  });
+  assert.equal(controller.getState().historyEntries.length, 0);
+  assert.equal(controller.getState().historyError.kind, 'response');
+  assert.equal(JSON.stringify(controller.getState()).includes('private-owner'), false);
+  controller.destroy();
 });

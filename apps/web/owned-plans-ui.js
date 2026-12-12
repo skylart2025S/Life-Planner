@@ -39,6 +39,10 @@
     const list = document.getElementById('owned-plans-list');
     const dateInput = document.getElementById('owned-plan-week');
     const detail = document.getElementById('owned-plan-detail');
+    const historyStatus = document.getElementById('owned-plan-history-status');
+    const historyList = document.getElementById('owned-plan-history-list');
+    const historyMoreButton = document.getElementById('owned-plan-history-more');
+    const undoPreviewContainer = document.getElementById('owned-plan-undo-preview');
     const createSection = document.getElementById('owned-plan-create');
     const createForm = document.getElementById('owned-plan-create-form');
     const createTitle = document.getElementById('owned-plan-create-name');
@@ -53,6 +57,8 @@
     let controller = null;
     let hadConnectedSession = false;
     let focusedCreatedPlan = null;
+    let previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
+    historyStatus.tabIndex = -1;
 
     function resetCreateForm() {
       const start = new Date();
@@ -106,7 +112,7 @@
         outfitLabel.htmlFor = outfit.id;
         const submit = el('button', state.outfitPreview?.itemId === event.id ? 'Preview ready' : 'Review outfit for this event', 'secondary-button');
         submit.type = 'submit';
-        const locked = state.outfitPreview || state.attachingOutfit || state.outfitLoading || state.selecting || state.applying || state.previewProposal || state.previewing || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
+        const locked = state.outfitPreview || state.attachingOutfit || state.outfitLoading || state.selecting || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.previewProposal || state.previewing || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
         occasion.disabled = outfit.disabled = submit.disabled = !!locked || !state.wardrobe.outfits.length;
         form.append(occasionLabel, occasion, outfitLabel, outfit, submit);
         form.addEventListener('submit', submitEvent => {
@@ -256,7 +262,101 @@
       createPreview.append(section);
     }
 
+    function renderUndoPreview(state) {
+      const proposal = state.undoPreview;
+      if (!proposal) return;
+      const section = el('section', undefined, 'owned-plan-preview owned-plan-undo-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-undo-title');
+      const heading = el('h4', 'Review account-plan undo');
+      heading.id = 'owned-plan-undo-title';
+      heading.tabIndex = -1;
+      section.append(heading);
+      section.append(el('p', 'This server-derived preview restores the prior account-plan snapshot. Nothing changes until you confirm. The calendar on this device is not changed.', 'calendar-caption'));
+      section.append(el('p', `Plan revision ${proposal.base_revision}`, 'calendar-caption'));
+      const changes = el('ol', undefined, 'owned-plan-preview-changes');
+      for (const change of proposal.changes) {
+        const row = el('li');
+        row.append(el('strong', change.before.title));
+        row.append(el('span', `Current account snapshot: ${formatTime(change.before.start)}–${formatTime(change.before.end)}${change.before.outfit_snapshot ? ` · ${change.before.outfit_snapshot.name}` : ''}`));
+        row.append(el('span', `Restored snapshot: ${formatTime(change.after.start)}–${formatTime(change.after.end)}${change.after.outfit_snapshot ? ` · ${change.after.outfit_snapshot.name}` : ''}`));
+        changes.append(row);
+      }
+      section.append(changes, el('p', proposal.explanation, 'calendar-caption'));
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.undoOutcomeUncertain ? 'Retry same undo confirmation safely' : 'Confirm and save this undo', 'primary-button');
+      confirm.type = 'button';
+      confirm.disabled = state.undoApplying || state.selecting;
+      confirm.addEventListener('click', () => controller?.confirmUndo({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel undo preview', 'cancel-button');
+      cancel.type = 'button';
+      cancel.disabled = state.undoApplying || state.undoOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        if (controller?.cancelUndoPreview()) historyStatus.textContent = 'Undo preview canceled. The account plan was not changed.';
+      });
+      actions.append(confirm, cancel);
+      section.append(actions);
+      if (state.undoOutcomeUncertain) section.append(el('p', 'The save result is uncertain. Retry this same confirmation to safely check its original outcome; do not create a new undo preview.', 'calendar-caption'));
+      section.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        if (controller?.cancelUndoPreview()) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      });
+      undoPreviewContainer.replaceChildren(section);
+    }
+
+    function focusUndoTrigger(sourceId) {
+      if (typeof sourceId !== 'string') return false;
+      const trigger = Array.from(historyList.querySelectorAll('[data-undo-source]'))
+        .find(button => button.getAttribute('data-undo-source') === sourceId);
+      if (!trigger || trigger.disabled) return false;
+      trigger.focus({ preventScroll: true });
+      return true;
+    }
+
+    function renderHistory(state) {
+      historyList.replaceChildren();
+      undoPreviewContainer.replaceChildren();
+      if (!state.selectedPlan) {
+        historyStatus.textContent = '';
+        historyMoreButton.hidden = true;
+        return;
+      }
+      historyMoreButton.hidden = !state.historyNextBefore;
+      historyMoreButton.disabled = !!state.historyLoadingMore || !!state.historyLoading || !!state.undoPreview || !!state.undoPreviewing || !!state.undoApplying || !!state.undoOutcomeUncertain;
+      historyMoreButton.textContent = state.historyLoadingMore ? 'Loading older changes…' : 'Load older changes';
+      if (state.historyLoading) historyStatus.textContent = 'Loading recent account-plan changes…';
+      else if (state.historyError) historyStatus.textContent = state.historyError.message;
+      else if (!state.historyEntries.length) historyStatus.textContent = 'No confirmed account-plan changes are available to review.';
+      else historyStatus.textContent = `Showing ${state.historyEntries.length} recent account change${state.historyEntries.length === 1 ? '' : 's'}.`;
+      historyStatus.setAttribute('role', state.historyError ? 'alert' : 'status');
+      const typeLabel = { move: 'Move', outfit_attachment: 'Outfit attached', undo: 'Undo' };
+      state.historyEntries.forEach((entry, index) => {
+        const row = el('li', undefined, 'owned-plan-history-entry');
+        const metadata = el('p', `${typeLabel[entry.proposal_type]} · revision ${entry.applied_revision} · ${entry.change_count} changed item${entry.change_count === 1 ? '' : 's'} · ${formatTime(entry.created_at)}`, 'calendar-caption');
+        row.append(metadata);
+        if (entry.undoable && index === 0 && state.historyRevision === state.selectedPlan.revision) {
+          const button = el('button', state.undoPreviewing ? 'Preparing undo preview…' : 'Preview undo of latest change', 'secondary-button');
+          button.type = 'button';
+          button.disabled = !!state.undoPreviewing || !!state.undoApplying || !!state.undoPreview || !!state.undoOutcomeUncertain || !!state.selecting;
+          button.setAttribute('aria-label', `Preview undo of latest change at revision ${entry.applied_revision}`);
+          button.setAttribute('data-undo-source', entry.proposal_id);
+          button.addEventListener('click', () => controller?.previewUndo(entry.proposal_id).catch(() => {}));
+          row.append(button);
+        } else if (entry.proposal_type === 'undo') {
+          row.append(el('span', 'Undo entries cannot themselves be undone.', 'calendar-caption'));
+        }
+        historyList.append(row);
+      });
+      if (state.undoPreviewing) historyStatus.textContent = 'Preparing a read-only undo preview. Nothing has been applied.';
+      if (state.undoApplying) historyStatus.textContent = 'Saving the explicitly confirmed undo to your account…';
+      if (state.notice && /undo/i.test(state.notice)) historyStatus.textContent = state.notice;
+      renderUndoPreview(state);
+    }
+
     function render(state) {
+      const priorUndoUi = previousUndoUi;
       list.replaceChildren();
       detail.replaceChildren();
       if (state.status === 'unauthenticated') {
@@ -273,7 +373,8 @@
         empty: 'No saved account plans were found for this sign-in.',
         error: state.notice || state.error?.message || 'Saved account plans could not be loaded. Try again.',
         unauthenticated: state.error?.message || 'Sign in again to view account plans.',
-        selection: state.applying ? 'Saving this confirmed account-plan move…'
+        selection: state.undoApplying ? 'Saving the explicitly confirmed account-plan undo…'
+          : state.applying ? 'Saving this confirmed account-plan move…'
           : state.attachingOutfit ? 'Saving the confirmed outfit to the account plan…'
             : state.outfitLoading ? 'Loading or refreshing the account wardrobe…'
               : state.selecting ? 'Opening or refreshing the selected account plan…'
@@ -286,23 +387,23 @@
       if (state.status === 'error' || state.status === 'unauthenticated' || state.error) status.setAttribute('role', 'alert');
       else status.setAttribute('role', 'status');
       const createLocked = !!state.createPreview || !!state.creating || !!state.createOutcomeUncertain;
-      loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
-      wardrobeButton.disabled = state.outfitLoading || state.attachingOutfit || state.previewing || state.applying || !!state.previewProposal || !!state.outfitPreview || state.applyOutcomeUncertain || state.outfitOutcomeUncertain || createLocked;
+      loadButton.disabled = state.status === 'loading' || state.previewing || state.applying || state.undoApplying || !!state.previewProposal || !!state.undoPreview || state.applyOutcomeUncertain || state.undoOutcomeUncertain || createLocked;
+      wardrobeButton.disabled = state.outfitLoading || state.attachingOutfit || state.previewing || state.applying || state.undoApplying || !!state.previewProposal || !!state.undoPreview || state.undoOutcomeUncertain || !!state.outfitPreview || state.applyOutcomeUncertain || state.outfitOutcomeUncertain || createLocked;
       wardrobeButton.textContent = state.wardrobe
         ? `Refresh account wardrobe${state.wardrobeStale ? ' (out of date)' : ` · revision ${state.wardrobe.revision}`}`
         : state.outfitLoading ? 'Loading account wardrobe…' : 'Load account wardrobe';
       moreButton.hidden = !state.nextAfter;
-      moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
+      moreButton.disabled = !!state.loadingMore || state.previewing || state.applying || state.undoApplying || !!state.previewProposal || !!state.undoPreview || state.undoOutcomeUncertain || state.applyOutcomeUncertain || createLocked;
       if (state.loadingMore) moreButton.textContent = 'Loading…';
       else moreButton.textContent = 'Load more plans';
-      dateInput.disabled = state.selecting || state.previewing || state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
+      dateInput.disabled = state.selecting || state.previewing || state.applying || state.undoApplying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
       const hasPlans = (state.plans || []).length > 0;
       const accountListLoaded = state.status === 'empty' || state.status === 'ready' || state.status === 'selection';
       createSection.hidden = !accountListLoaded && !state.createPreview;
       document.getElementById('owned-plan-create-title').textContent = hasPlans
         ? 'Create another account plan'
         : 'Create your first account plan';
-      const formLocked = createLocked || !!state.selecting || !!state.previewing || !!state.applying;
+      const formLocked = createLocked || !!state.selecting || !!state.previewing || !!state.applying || !!state.undoPreview || !!state.undoApplying || !!state.undoOutcomeUncertain;
       for (const field of [createTitle, createKind, createStart, createEnd, createFixed]) field.disabled = formLocked;
       createButton.disabled = formLocked;
       createButton.textContent = state.creating ? 'Preparing account-plan preview…' : 'Preview new account plan';
@@ -314,7 +415,7 @@
         button.type = 'button';
         button.className = 'owned-plan-choice';
         button.setAttribute('aria-pressed', String(state.selectedPlan?.plan_id === plan.plan_id));
-        button.disabled = !!state.selecting || !!state.previewing || !!state.applying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
+        button.disabled = !!state.selecting || !!state.previewing || !!state.applying || !!state.undoApplying || !!state.previewProposal || state.applyOutcomeUncertain || createLocked;
         button.addEventListener('click', () => controller.selectPlan(plan.plan_id).catch(() => {}));
         item.append(button);
         list.append(item);
@@ -338,6 +439,31 @@
         if (outfitPreview) detail.append(outfitPreview);
       }
 
+      renderHistory(state);
+
+      // The history list is rebuilt on every state update. Preserve a clear
+      // keyboard focus path while the trigger is replaced, then move focus into
+      // the new preview. Escape/cancel returns focus to the same history entry.
+      if (state.undoPreviewing && !priorUndoUi.previewing) historyStatus.focus({ preventScroll: true });
+      else if (state.undoPreview && !priorUndoUi.preview) {
+        const heading = undoPreviewContainer.querySelector('#owned-plan-undo-title');
+        heading?.focus({ preventScroll: true });
+      } else if (priorUndoUi.previewing && !state.undoPreviewing && !state.undoPreview) {
+        historyStatus.focus({ preventScroll: true });
+      } else if (priorUndoUi.applying && !state.undoApplying && state.undoOutcomeUncertain) {
+        historyStatus.focus({ preventScroll: true });
+      } else if (priorUndoUi.preview && !state.undoPreview && priorUndoUi.planId === state.selectedPlan?.plan_id) {
+        if (/undo preview canceled/i.test(state.notice || '')) focusUndoTrigger(priorUndoUi.sourceId);
+        else historyStatus.focus({ preventScroll: true });
+      }
+      previousUndoUi = {
+        preview: state.undoPreview,
+        previewing: !!state.undoPreviewing,
+        applying: !!state.undoApplying,
+        sourceId: state.undoSourceId || priorUndoUi.sourceId,
+        planId: state.selectedPlan?.plan_id || priorUndoUi.planId,
+      };
+
       if (state.createSaved && state.createSaved.plan_id !== focusedCreatedPlan && state.selectedPlan?.plan_id === state.createSaved.plan_id) {
         focusedCreatedPlan = state.createSaved.plan_id;
         const heading = detail.querySelector('h3');
@@ -351,6 +477,10 @@
     function hideAndClearAccountPlans(message) {
       list.replaceChildren();
       detail.replaceChildren();
+      historyList.replaceChildren();
+      undoPreviewContainer.replaceChildren();
+      historyStatus.textContent = '';
+      historyMoreButton.hidden = true;
       createPreview.replaceChildren();
       resetCreateForm();
       status.textContent = '';
@@ -398,6 +528,7 @@
     loadButton.addEventListener('click', () => controller?.refresh().catch(() => {}));
     wardrobeButton.addEventListener('click', () => controller?.loadWardrobe().catch(() => {}));
     moreButton.addEventListener('click', () => controller?.loadMore().catch(() => {}));
+    historyMoreButton.addEventListener('click', () => controller?.loadHistoryMore().catch(() => {}));
     createForm.addEventListener('submit', event => {
       event.preventDefault();
       try {
@@ -420,7 +551,17 @@
       const selectedPlanId = controller?.getState().selectedPlan?.plan_id;
       if (selectedPlanId) controller.selectPlan(selectedPlanId).catch(() => {});
     });
-    window.addEventListener('lifeplanner:session-changed', connectSession);
+    window.addEventListener('lifeplanner:session-changed', () => {
+      // A replacement session must never inherit the previous session's
+      // rendered plan, history, or undo recovery details, even briefly while
+      // the new API client is being constructed.
+      controller?.destroy();
+      controller = null;
+      focusedCreatedPlan = null;
+      previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
+      hideAndClearAccountPlans('Sign-in changed; account plans are hidden until this session reloads them.');
+      connectSession();
+    });
     connectSession();
   }
 
