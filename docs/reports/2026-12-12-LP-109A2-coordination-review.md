@@ -30,4 +30,8 @@ The account browser depends on a future host-provided session token callback. Th
 
 ## Constraints
 
-LP-109A1 is merged and supplies the server endpoints. No production identity host is configured. No provider call, key use, spend, purchase, or deployment is in scope. GitHub was reachable for the read-only open-PR/main-head check after network escalation. Source commit `f143ba7` is pushed and PR [#104](https://github.com/skylart2025S/Life-Planner/pull/104) is open. Current-head CI is pending, so the PR is not yet merge-ready.
+LP-109A1 is merged and supplies the server endpoints. No production identity host is configured. No provider call, key use, spend, purchase, or deployment is in scope. GitHub was reachable for the read-only open-PR/main-head check after network escalation. Source commit `f143ba7` was pushed and PR [#104](https://github.com/skylart2025S/Life-Planner/pull/104) was open at the time of this initial review.
+
+## Final integration follow-up
+
+Updated 2026-12-12 after observing the final PR head and merged-main workflow. PR #104's final head was `decf58beaa02a786860f225f9e3fcf164a4a20a1`; both required Foundation checks passed (runs [48923907507](https://github.com/skylart2025S/Life-Planner/actions/runs/48923907507) and [48923911927](https://github.com/skylart2025S/Life-Planner/actions/runs/48923911927)). PR #104 merged normally as `8f929cc0536055c1986fbbf3bed331f0e116a21d`. The merged-main Foundation workflow initially failed because Chrome did not expose its debugging endpoint on the first browser test; inspection found no failing app assertion, and attempt 2 passed the entire job, including all 15 serialized browser journeys: [run 48924166867](https://github.com/skylart2025S/Life-Planner/actions/runs/48924166867). The exact evidence is in the [post-merge verification report](2026-12-12-LP-109A2-merge-verification.md). This closes LP-109A2; identity hosting, live AI, and launch readiness remain separate gaps.
