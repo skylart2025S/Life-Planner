@@ -14,13 +14,18 @@ import re
 import unicodedata
 from uuid import uuid4
 
-from life_planner.planning import Change, PlanItem, Planner, Proposal, utc
+from life_planner.planning import (Change, MealSnapshot, MealSnapshotIngredient,
+                                   PlanItem, Planner, Proposal, utc)
 from life_planner.outfit_snapshot import (
     OutfitSnapshot,
     OutfitSnapshotPiece,
     build_outfit_snapshot,
 )
 from life_planner.outfit_recommendation import InvalidRecommendation
+from life_planner.meal_recommendation import (
+    IngredientSnapshot, MealCandidate, MealRecommendation, RecipeSnapshot,
+    InvalidMealRecommendation, validate_meal_recommendations,
+)
 
 
 class StaleProposalError(ValueError):
@@ -106,6 +111,12 @@ class MealCandidateContext:
 class OutfitAttachmentResult:
     applied_revision: int
     snapshot: OutfitSnapshot
+
+
+@dataclass(frozen=True)
+class MealAttachmentResult:
+    applied_revision: int
+    snapshot: MealSnapshot
 
 
 class StaleWardrobeError(ValueError):
@@ -377,11 +388,89 @@ def _decode_outfit_snapshot(value: dict | None) -> OutfitSnapshot | None:
                           value["outfit_id"], value["name"], tuple(pieces))
 
 
+def _encode_meal_snapshot(snapshot: MealSnapshot | None) -> dict | None:
+    if snapshot is None:
+        return None
+    return {
+        "recipe_id": snapshot.recipe_id,
+        "recipe_revision": snapshot.recipe_revision,
+        "recipe_source_revision": snapshot.recipe_source_revision,
+        "name": snapshot.name,
+        "ingredients": [{"id": item.id, "name": item.name}
+                        for item in snapshot.ingredients],
+        "cuisine": snapshot.cuisine,
+        "dietary_tags": list(snapshot.dietary_tags),
+    }
+
+
+def _decode_meal_snapshot(value: dict | None) -> MealSnapshot | None:
+    """Strictly decode a snapshot of explicitly entered, unverified recipe facts."""
+    if value is None:
+        return None
+    expected = {"recipe_id", "recipe_revision", "recipe_source_revision", "name",
+                "ingredients", "cuisine", "dietary_tags"}
+    if (type(value) is not dict or set(value) != expected
+            or type(value["recipe_id"]) is not str
+            or _RECIPE_ID_PATTERN.fullmatch(value["recipe_id"]) is None
+            or type(value["recipe_revision"]) is not int
+            or not 0 <= value["recipe_revision"] <= 2**63 - 1
+            or type(value["recipe_source_revision"]) is not int
+            or not 0 <= value["recipe_source_revision"] <= 2**63 - 1
+            or type(value["name"]) is not str
+            or not 1 <= len(value["name"]) <= 120
+            or value["name"] != value["name"].strip()
+            or type(value["ingredients"]) is not list
+            or not 1 <= len(value["ingredients"]) <= 50
+            or (value["cuisine"] is not None and type(value["cuisine"]) is not str)
+            or type(value["dietary_tags"]) is not list
+            or len(value["dietary_tags"]) > 50):
+        raise ValueError("Invalid persisted meal snapshot")
+
+    def valid_text(text, maximum):
+        if (type(text) is not str or not 1 <= len(text) <= maximum
+                or text != text.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in text)):
+            return False
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    if (not valid_text(value["name"], 120)
+            or (value["cuisine"] is not None and not valid_text(value["cuisine"], 80))):
+        raise ValueError("Invalid persisted meal snapshot")
+    ingredients = []
+    ids, names = set(), set()
+    for item in value["ingredients"]:
+        if (type(item) is not dict or set(item) != {"id", "name"}
+                or type(item["id"]) is not str
+                or _RECIPE_ID_PATTERN.fullmatch(item["id"]) is None
+                or not valid_text(item["name"], 100)):
+            raise ValueError("Invalid persisted meal snapshot")
+        normalized = _normalize_pantry_name(item["name"])
+        if item["id"] in ids or normalized in names:
+            raise ValueError("Invalid persisted meal snapshot")
+        ids.add(item["id"])
+        names.add(normalized)
+        ingredients.append(MealSnapshotIngredient(item["id"], item["name"]))
+    if any(not valid_text(tag, 100) for tag in value["dietary_tags"]):
+        raise ValueError("Invalid persisted meal snapshot")
+    normalized_tags = [_normalize_pantry_name(tag) for tag in value["dietary_tags"]]
+    if len(set(normalized_tags)) != len(normalized_tags):
+        raise ValueError("Invalid persisted meal snapshot")
+    return MealSnapshot(value["recipe_id"], value["recipe_revision"],
+                        value["recipe_source_revision"], value["name"],
+                        tuple(ingredients), value["cuisine"],
+                        tuple(value["dietary_tags"]))
+
+
 def _encode_item(item: PlanItem) -> dict:
     return {"id": item.id, "user_id": item.user_id, "title": item.title, "kind": item.kind,
             "start": utc(item.start).isoformat(), "end": utc(item.end).isoformat(),
             "linked_to": item.linked_to, "fixed": item.fixed,
-            "outfit_snapshot": _encode_outfit_snapshot(item.outfit_snapshot)}
+            "outfit_snapshot": _encode_outfit_snapshot(item.outfit_snapshot),
+            "meal_snapshot": _encode_meal_snapshot(item.meal_snapshot)}
 
 
 def _encode_changes(changes: tuple[Change, ...]) -> list[dict]:
@@ -393,7 +482,8 @@ def _decode_item(value: dict) -> PlanItem:
     return PlanItem(**{**value, "start": datetime.fromisoformat(value["start"]),
                        "end": datetime.fromisoformat(value["end"]),
                        "outfit_snapshot": _decode_outfit_snapshot(
-                           value.get("outfit_snapshot"))})
+                           value.get("outfit_snapshot")),
+                       "meal_snapshot": _decode_meal_snapshot(value.get("meal_snapshot"))})
 
 
 def _decode_changes(value, *, owner: str | None = None) -> tuple[Change, ...]:
@@ -462,10 +552,12 @@ class PostgresPlanner:
     @staticmethod
     def _items(connection, scope: tuple[str, str]) -> tuple[PlanItem, ...]:
         rows = connection.execute("""SELECT item_id AS id, user_id, title, kind,
-            start_at AS start, end_at AS end, linked_to, fixed, outfit_snapshot FROM lp_items
+            start_at AS start, end_at AS end, linked_to, fixed, outfit_snapshot,
+            meal_snapshot FROM lp_items
             WHERE user_id = %s AND plan_id = %s ORDER BY start_at, item_id""", scope).fetchall()
         return tuple(PlanItem(**{**row, "outfit_snapshot":
-                                 _decode_outfit_snapshot(row["outfit_snapshot"])})
+                                 _decode_outfit_snapshot(row["outfit_snapshot"]),
+                                 "meal_snapshot": _decode_meal_snapshot(row["meal_snapshot"])})
                      for row in rows)
 
     @staticmethod
@@ -1019,6 +1111,168 @@ class PostgresPlanner:
                  _jsonb(outbox_payload)))
             return OutfitAttachmentResult(applied_revision, snapshot)
 
+    @staticmethod
+    def _lock_meal_candidate_context(connection, user_id: str) -> MealCandidateContext:
+        """Lock all owner meal-input roots in a stable order before reading facts."""
+        connection.execute("""INSERT INTO lp_account_pantry (user_id, revision)
+            VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+        connection.execute("""INSERT INTO lp_account_preferences (user_id, revision)
+            VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+        connection.execute("""INSERT INTO lp_account_recipes (user_id, revision)
+            VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+        # Writers update one root at a time. Keeping this order makes the
+        # multi-root attachment serializable with each owner resource update.
+        for table in ("lp_account_pantry", "lp_account_preferences", "lp_account_recipes"):
+            connection.execute(f"SELECT revision FROM {table} WHERE user_id = %s FOR UPDATE",
+                               (user_id,)).fetchone()
+        return MealCandidateContext(
+            PostgresPlanner._pantry_snapshot(connection, user_id),
+            PostgresPlanner._preferences_snapshot(connection, user_id),
+            PostgresPlanner._recipe_catalog_snapshot(connection, user_id),
+        )
+
+    @staticmethod
+    def _build_meal_snapshot(context: MealCandidateContext,
+                             recipe_id: str) -> MealSnapshot:
+        """Resolve one selected recipe through the same deterministic eligibility rules."""
+        ingredient_catalog = {}
+        source_recipes = []
+        for recipe in context.recipes.recipes:
+            for ingredient in recipe["ingredients"]:
+                ingredient_catalog[ingredient["id"]] = ingredient
+            source_recipes.append({
+                "id": recipe["id"],
+                "revision": context.recipes.revision,
+                "name": recipe["name"],
+                "ingredient_ids": [item["id"] for item in recipe["ingredients"]],
+                "cuisine": recipe["cuisine"],
+                "dietary_tags": recipe["dietary_tags"],
+            })
+        source = RecipeSnapshot(context.recipes.revision,
+                                tuple(ingredient_catalog.values()), tuple(source_recipes))
+        selection = [{"recipe_id": recipe_id,
+                      "recipe_revision": context.recipes.revision,
+                      "recipe_source_revision": context.recipes.revision}]
+        eligible = validate_meal_recommendations(
+            IngredientSnapshot(context.pantry.revision, context.pantry.ingredients),
+            context.preferences, source, selection)
+        if (not isinstance(eligible, MealRecommendation) or len(eligible.candidates) != 1
+                or eligible.candidates[0].id != recipe_id):
+            # Clarification deliberately maps to a closed failure: uncertain
+            # allergy or preference matching never becomes a meal attachment.
+            raise ValueError("Selected recipe is not eligible in current meal context")
+        candidate = eligible.candidates[0]
+        return MealSnapshot(
+            recipe_id=candidate.id,
+            recipe_revision=candidate.recipe_revision,
+            recipe_source_revision=eligible.recipe_source_revision,
+            name=candidate.name,
+            ingredients=tuple(MealSnapshotIngredient(item.id, item.name)
+                              for item in candidate.ingredients),
+            cuisine=candidate.cuisine,
+            dietary_tags=candidate.dietary_tags,
+        )
+
+    def attach_meal(self, user_id: str, plan_id: str, item_id: str, recipe_id: str, *,
+                    expected_plan_revision: int, pantry_revision: int,
+                    preferences_revision: int, recipe_revision: int,
+                    idempotency_key: str, confirmed: bool = False) -> MealAttachmentResult:
+        """Attach one exact currently eligible owner recipe with immutable history."""
+        scope = self._scope(user_id, plan_id)
+        if confirmed is not True:
+            raise ValueError("Confirmation is required")
+        for value in (expected_plan_revision, pantry_revision,
+                      preferences_revision, recipe_revision):
+            if type(value) is not int or not 0 <= value <= 2**63 - 1:
+                raise ValueError("Invalid meal attachment revision")
+        _required(item_id, "Item ID")
+        if type(recipe_id) is not str or _RECIPE_ID_PATTERN.fullmatch(recipe_id) is None:
+            raise ValueError("Invalid recipe ID")
+        if (not isinstance(idempotency_key, str)
+                or re.fullmatch(r"[\x21-\x7e]{1,128}", idempotency_key) is None):
+            raise ValueError("Invalid idempotency key")
+
+        request_payload = {
+            "operation": "meal_attachment",
+            "item_id": item_id,
+            "recipe_id": recipe_id,
+            "expected_plan_revision": expected_plan_revision,
+            "pantry_revision": pantry_revision,
+            "preferences_revision": preferences_revision,
+            "recipe_revision": recipe_revision,
+        }
+        with self._connect() as connection:
+            plan_revision = self._lock(connection, scope)
+            prior = connection.execute("""SELECT r.proposal_id, r.applied_revision,
+                o.event_type, o.payload FROM lp_receipts r
+                JOIN lp_outbox o USING (user_id, plan_id, proposal_id)
+                WHERE r.user_id = %s AND r.plan_id = %s AND r.idempotency_key = %s""",
+                (*scope, idempotency_key)).fetchone()
+            if prior is not None:
+                payload = prior["payload"]
+                if (prior["event_type"] != "plan.meal_attached"
+                        or not isinstance(payload, dict)
+                        or any(payload.get(key) != value
+                               for key, value in request_payload.items())):
+                    raise ValueError("Idempotency key is already bound to another operation")
+                snapshot = _decode_meal_snapshot(payload.get("snapshot"))
+                if snapshot is None:
+                    raise ValueError("Invalid persisted meal attachment")
+                return MealAttachmentResult(prior["applied_revision"], snapshot)
+
+            if plan_revision != expected_plan_revision:
+                raise StaleProposalError("Stale plan; reload before attaching a meal")
+
+            context = self._lock_meal_candidate_context(connection, user_id)
+            if context.pantry.revision != pantry_revision:
+                raise StalePantryError("Stale pantry; reload before attaching a meal")
+            if context.preferences.revision != preferences_revision:
+                raise StalePreferencesError("Stale preferences; reload before attaching a meal")
+            if context.recipes.revision != recipe_revision:
+                raise StaleRecipesError("Stale recipes; reload before attaching a meal")
+
+            current_items = self._items(connection, scope)
+            before = next((item for item in current_items if item.id == item_id), None)
+            if before is None:
+                raise KeyError("Plan item not found")
+            if before.kind != "meal":
+                raise ValueError("A meal snapshot can only be attached to a meal item")
+
+            try:
+                snapshot = self._build_meal_snapshot(context, recipe_id)
+            except InvalidMealRecommendation as error:
+                raise ValueError("Selected recipe is not eligible in current meal context") from error
+            after = replace(before, meal_snapshot=snapshot)
+            proposal_id = str(uuid4())
+            changes = (Change(before, after),)
+            connection.execute("""INSERT INTO lp_proposals
+                (user_id, plan_id, proposal_id, base_revision, changes, explanation, proposal_type)
+                VALUES (%s, %s, %s, %s, %s, %s, 'meal_attachment')""",
+                (*scope, proposal_id, plan_revision, _jsonb(_encode_changes(changes)),
+                 "Attach the selected eligible recipe from the current account meal context."))
+            connection.execute("""UPDATE lp_items SET meal_snapshot = %s
+                WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
+                (_jsonb(_encode_meal_snapshot(snapshot)), *scope, item_id))
+            applied_revision = plan_revision + 1
+            connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
+                               (applied_revision, *scope))
+            connection.execute("""INSERT INTO lp_changes
+                (user_id, plan_id, proposal_id, applied_revision, changes, idempotency_key)
+                VALUES (%s, %s, %s, %s, %s, %s)""",
+                (*scope, proposal_id, applied_revision, _jsonb(_encode_changes(changes)),
+                 idempotency_key))
+            self._record_receipt(connection, scope, idempotency_key, proposal_id,
+                                 applied_revision)
+            outbox_payload = {**request_payload, "proposal_id": proposal_id,
+                              "applied_revision": applied_revision,
+                              "snapshot": _encode_meal_snapshot(snapshot)}
+            connection.execute("""INSERT INTO lp_outbox
+                (user_id, plan_id, proposal_id, event_id, event_type, payload)
+                VALUES (%s, %s, %s, %s, %s, %s)""",
+                (*scope, proposal_id, str(uuid4()), "plan.meal_attached",
+                 _jsonb(outbox_payload)))
+            return MealAttachmentResult(applied_revision, snapshot)
+
     def propose_move(self, user_id: str, plan_id: str, item_id: str, new_start: datetime, *,
                      expected_revision: object = _EXPECTED_REVISION_OMITTED) -> Proposal:
         scope = self._scope(user_id, plan_id)
@@ -1063,7 +1317,7 @@ class PostgresPlanner:
             raise ValueError("Persisted undo history does not match the plan revision")
         if latest["proposal_type"] == "undo":
             raise UndoConflictError("Undoing an undo is not supported")
-        if latest["proposal_type"] not in ("move", "outfit_attachment"):
+        if latest["proposal_type"] not in ("move", "outfit_attachment", "meal_attachment"):
             raise ValueError("Invalid persisted change type")
         linked = connection.execute("""SELECT 1 FROM lp_undo_links
             WHERE user_id = %s AND plan_id = %s AND source_proposal_id = %s""",
@@ -1120,9 +1374,9 @@ class PostgresPlanner:
             if row is None:
                 raise KeyError("Proposal not found")
             proposal_type = row.get("proposal_type", "move")
-            if proposal_type not in ("move", "undo", "outfit_attachment"):
+            if proposal_type not in ("move", "undo", "outfit_attachment", "meal_attachment"):
                 raise ValueError("Invalid persisted proposal type")
-            if proposal_type == "outfit_attachment":
+            if proposal_type in ("outfit_attachment", "meal_attachment"):
                 raise ValueError("Proposal is not a scheduling move")
             receipt = connection.execute("""SELECT proposal_id, applied_revision FROM lp_receipts
                 WHERE user_id = %s AND plan_id = %s AND idempotency_key = %s""",
@@ -1157,11 +1411,13 @@ class PostgresPlanner:
                 raise ValueError("Proposal no longer matches the plan")
             for change in validated.changes:
                 connection.execute("""UPDATE lp_items SET start_at = %s, end_at = %s,
-                    outfit_snapshot = %s
+                    outfit_snapshot = %s, meal_snapshot = %s
                     WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
                     (utc(change.after.start), utc(change.after.end),
                      _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
                      if change.after.outfit_snapshot is not None else None,
+                     _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
+                     if change.after.meal_snapshot is not None else None,
                      *scope, change.after.id))
             applied_revision = revision + 1
             connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
@@ -1199,12 +1455,14 @@ class PostgresPlanner:
         for change in changes:
             connection.execute("""UPDATE lp_items SET title = %s, kind = %s,
                     start_at = %s, end_at = %s, linked_to = %s, fixed = %s,
-                    outfit_snapshot = %s
+                    outfit_snapshot = %s, meal_snapshot = %s
                 WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
                 (change.after.title, change.after.kind, utc(change.after.start),
                  utc(change.after.end), change.after.linked_to, change.after.fixed,
                  _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
                  if change.after.outfit_snapshot is not None else None,
+                 _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
+                 if change.after.meal_snapshot is not None else None,
                  *scope, change.after.id))
 
         applied_revision = revision + 1

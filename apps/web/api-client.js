@@ -153,12 +153,13 @@ function validTime(value) {
     && hour <= 23 && minute <= 59 && second <= 59 && Number.isFinite(Date.parse(value));
 }
 function validateItem(value) {
-  hasKeys(value, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed'], ['outfit_snapshot']);
+  hasKeys(value, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed'], ['outfit_snapshot', 'meal_snapshot']);
   if (!validId(value.id) || typeof value.title !== 'string' || value.title.length < 1 || value.title.length > 200
       || typeof value.kind !== 'string' || value.kind.length < 1 || value.kind.length > 32
       || !validTime(value.start) || !validTime(value.end) || Date.parse(value.end) <= Date.parse(value.start)
       || !(value.linked_to === null || validId(value.linked_to)) || typeof value.fixed !== 'boolean') responseFailure();
   if (value.outfit_snapshot !== undefined && value.outfit_snapshot !== null) validateOutfitSnapshot(value.outfit_snapshot);
+  if (value.meal_snapshot !== undefined && value.meal_snapshot !== null) validateMealSnapshot(value.meal_snapshot);
 }
 function validatePlan(value) {
   hasKeys(value, ['plan_id', 'revision', 'items']);
@@ -455,6 +456,38 @@ function validateMealCandidates(value) {
   }
   return value;
 }
+function validateMealSnapshot(value, expectedRecipeRevision) {
+  hasKeys(value, ['recipe_id', 'recipe_revision', 'recipe_source_revision', 'name', 'ingredients', 'cuisine', 'dietary_tags']);
+  if (typeof value.recipe_id !== 'string' || !PANTRY_ID_RE.test(value.recipe_id) ||
+      !validRevision(value.recipe_revision) || !validRevision(value.recipe_source_revision) ||
+      (expectedRecipeRevision !== undefined && (value.recipe_revision !== expectedRecipeRevision ||
+        value.recipe_source_revision !== expectedRecipeRevision)) ||
+      typeof value.name !== 'string' || !value.name.trim() || value.name !== value.name.trim() || value.name.length > 120 ||
+      PANTRY_CONTROL_RE.test(value.name) || hasUnpairedSurrogate(value.name) ||
+      !(value.cuisine === null || (typeof value.cuisine === 'string' && value.cuisine.length > 0 &&
+        value.cuisine.length <= 80 && value.cuisine === value.cuisine.trim() &&
+        !PANTRY_CONTROL_RE.test(value.cuisine) && !hasUnpairedSurrogate(value.cuisine))) ||
+      !Array.isArray(value.ingredients) || value.ingredients.length < 1 ||
+      value.ingredients.length > MAX_RECIPE_INGREDIENTS || !Array.isArray(value.dietary_tags) ||
+      value.dietary_tags.length > MAX_DIETARY_TAGS) responseFailure();
+  const ids = new Set();
+  for (const ingredient of value.ingredients) {
+    validateRecipeIngredient(ingredient);
+    if (ids.has(ingredient.id)) responseFailure();
+    ids.add(ingredient.id);
+  }
+  for (const tag of value.dietary_tags) {
+    if (typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || tag.length > 100 ||
+        PANTRY_CONTROL_RE.test(tag) || hasUnpairedSurrogate(tag)) responseFailure();
+  }
+  return value;
+}
+function validateMealAttachment(value, expectedRecipeRevision) {
+  hasKeys(value, ['plan_id', 'item_id', 'applied_revision', 'snapshot']);
+  if (!validId(value.plan_id) || !validId(value.item_id) ||
+      !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
+  validateMealSnapshot(value.snapshot, expectedRecipeRevision);
+}
 function validateOutfitRecommendations(value) {
   if (value && value.type === 'clarification') {
     hasKeys(value, ['type', 'question', 'wardrobe_revision', 'preference_revision']);
@@ -561,7 +594,7 @@ function validateHistory(value) {
     if (!validId(entry.proposal_id) || ids.has(entry.proposal_id) ||
         !Number.isSafeInteger(entry.applied_revision) || entry.applied_revision < 1 ||
         entry.applied_revision >= previousRevision || entry.applied_revision > value.revision ||
-        !validTime(entry.created_at) || !['move', 'outfit_attachment', 'undo'].includes(entry.proposal_type) ||
+        !validTime(entry.created_at) || !['move', 'outfit_attachment', 'meal_attachment', 'undo'].includes(entry.proposal_type) ||
         !Number.isSafeInteger(entry.change_count) || entry.change_count < 1 || entry.change_count > 500 ||
         typeof entry.undoable !== 'boolean' ||
         (entry.undoable && (entry.proposal_type === 'undo' || entry.applied_revision !== value.revision))) responseFailure();
@@ -607,6 +640,7 @@ function validateResult(kind, value) {
       if (!validId(value.plan_id) || !validId(value.item_id) || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 1) responseFailure();
       validateOutfitSnapshot(value.snapshot);
       break;
+    case 'meal-attachment': validateMealAttachment(value); break;
     case 'outfit-recommendations': validateOutfitRecommendations(value); break;
     case 'chat':
       if (value && value.type === 'clarification') {
@@ -984,6 +1018,38 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
         method: 'PUT', body: { outfit_id: selection.outfit_id, occasion: selection.occasion,
           expected_plan_revision: expectedPlanRevision, expected_wardrobe_revision: expectedWardrobeRevision, confirmed: true },
         idempotencyKey, signal, expected: 'outfit-attachment',
+      });
+    },
+    /** Attach an explicitly selected deterministic recipe to an account meal item.
+     * Only the recipe ID and reviewed account revisions are sent; the server builds
+     * the immutable snapshot from its current owner-scoped recipe catalog.
+     */
+    attachMeal(planId, itemId, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['recipeId', 'expectedPlanRevision', 'pantryRevision',
+            'preferencesRevision', 'recipeRevision', 'confirmed', 'idempotencyKey', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid meal confirmation is required.', { kind: 'request' });
+      }
+      const { recipeId, expectedPlanRevision, pantryRevision, preferencesRevision, recipeRevision,
+        confirmed, idempotencyKey, signal } = options;
+      if (confirmed !== true) throw new ApiClientError('Explicit confirmation is required to attach a meal.', { kind: 'consent' });
+      if (typeof recipeId !== 'string' || !PANTRY_ID_RE.test(recipeId) ||
+          !Number.isSafeInteger(expectedPlanRevision) || expectedPlanRevision < 0 || expectedPlanRevision >= Number.MAX_SAFE_INTEGER ||
+          !validRevision(pantryRevision) || !validRevision(preferencesRevision) || !validRevision(recipeRevision) ||
+          typeof idempotencyKey !== 'string' || !/^[\x21-\x7e]{1,128}$/.test(idempotencyKey)) {
+        throw new ApiClientError('Reload the account plan and meal context before attaching a recipe.', { kind: 'request' });
+      }
+      const plan = safeIdentifier(planId, 'plan identifier');
+      const item = safeIdentifier(itemId, 'plan item identifier');
+      return request(`/v1/plans/${plan}/items/${item}/meal`, {
+        method: 'PUT', body: { recipe_id: recipeId, expected_plan_revision: expectedPlanRevision,
+          pantry_revision: pantryRevision, preferences_revision: preferencesRevision,
+          recipe_revision: recipeRevision, confirmed: true },
+        idempotencyKey, signal, expected: 'meal-attachment',
+      }).then(value => {
+        validateMealAttachment(value, recipeRevision);
+        if (value.plan_id !== planId || value.item_id !== itemId) responseFailure();
+        return value;
       });
     },
   });

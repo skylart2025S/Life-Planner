@@ -58,6 +58,7 @@
     let hadConnectedSession = false;
     let focusedCreatedPlan = null;
     let previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
+    let previousMealUi = { preview: null, itemId: null, planId: null };
     historyStatus.tabIndex = -1;
 
     function resetCreateForm() {
@@ -88,8 +89,45 @@
       const row = el('li');
       row.append(el('strong', event.title));
       row.append(el('span', `${event.kind} · ${formatTime(event.start)}–${formatTime(event.end)}`));
+      if (event.meal_snapshot) {
+        row.append(el('span', `Recorded meal: ${event.meal_snapshot.name} · ${event.meal_snapshot.ingredients.map(ingredient => ingredient.name).join(' · ')}`));
+        row.append(el('span', 'Owner-entered recipe facts are unverified and are not allergy-safety guidance.', 'calendar-caption'));
+      }
       if (event.outfit_snapshot) {
         row.append(el('span', `Recorded outfit: ${event.outfit_snapshot.name} · ${event.outfit_snapshot.items.map(piece => piece.name).join(' · ')}`));
+      }
+      if (event.kind === 'meal') {
+        const candidates = state.mealCandidates?.itemId === event.id ? state.mealCandidates : null;
+        const form = el('form', undefined, 'owned-plan-meal-form');
+        const locked = !!state.mealLoading || !!state.attachingMeal || !!state.mealPreview || !!state.mealOutcomeUncertain ||
+          !!state.selecting || !!state.previewing || !!state.applying || !!state.undoApplying || !!state.undoPreview ||
+          !!state.previewProposal || !!state.outfitPreview || !!state.attachingOutfit;
+        if (candidates?.type === 'recommendations') {
+          const recipeLabel = el('label', 'Choose an eligible account recipe to review');
+          const recipe = el('select'); recipe.id = `owned-plan-meal-choice-${event.id}`;
+          const placeholder = el('option', 'Choose a recipe'); placeholder.value = ''; recipe.append(placeholder);
+          for (const candidate of candidates.candidates) {
+            const option = el('option', candidate.name); option.value = candidate.recipe_id; recipe.append(option);
+          }
+          recipeLabel.htmlFor = recipe.id;
+          const submit = el('button', state.mealPreview?.itemId === event.id ? 'Preview ready' : 'Review this recipe', 'secondary-button');
+          submit.type = 'submit';
+          submit.id = `owned-plan-meal-review-${event.id}`;
+          recipe.disabled = submit.disabled = locked;
+          form.append(recipeLabel, recipe, submit);
+          form.addEventListener('submit', submitEvent => {
+            submitEvent.preventDefault();
+            controller?.previewMeal(event.id, recipe.value);
+          });
+        } else {
+          const button = el('button', state.mealLoading && !candidates ? 'Checking account meal context…' : 'Find eligible account recipes', 'secondary-button');
+          button.type = 'button'; button.disabled = locked;
+          button.addEventListener('click', () => controller?.loadMealCandidates(event.id).catch(() => {}));
+          form.append(button);
+          if (candidates?.type === 'clarification') form.append(el('p', candidates.question, 'calendar-caption'));
+        }
+        form.append(el('p', 'Candidate matching uses the signed-in account’s saved pantry, meal preferences, and recipe catalog. Recipe notes are user-entered and unverified; this does not check package labels, cross-contact, or allergy safety.', 'calendar-caption'));
+        row.append(form);
       }
       if (state.wardrobe && !state.wardrobeStale) {
         const form = el('form', undefined, 'owned-plan-outfit-form');
@@ -227,6 +265,40 @@
       return section;
     }
 
+    function renderMealPreview(state) {
+      const preview = state.mealPreview;
+      if (!preview) return null;
+      const section = el('section', undefined, 'owned-plan-preview owned-plan-meal-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-meal-preview-title');
+      const event = state.selectedPlan?.items.find(candidate => candidate.id === preview.itemId);
+      const heading = el('h4', 'Review account meal attachment');
+      heading.id = 'owned-plan-meal-preview-title';
+      heading.tabIndex = -1;
+      section.append(heading);
+      section.append(el('p', 'This exact recipe snapshot will be saved to the selected meal event only after you confirm. Canceling performs no account write; the device calendar is untouched.', 'calendar-caption'));
+      section.append(el('p', `Plan revision ${preview.planRevision} · pantry revision ${preview.pantryRevision} · meal preferences revision ${preview.preferencesRevision} · recipe catalog revision ${preview.recipeRevision}`, 'calendar-caption'));
+      section.append(el('strong', event?.title || 'Selected meal event'));
+      section.append(el('h5', preview.snapshot.name));
+      if (preview.snapshot.cuisine) section.append(el('p', `Cuisine: ${preview.snapshot.cuisine}`, 'calendar-caption'));
+      const ingredients = el('ul');
+      for (const ingredient of preview.snapshot.ingredients) ingredients.append(el('li', ingredient.name));
+      section.append(el('strong', 'Recorded ingredients'), ingredients);
+      if (preview.snapshot.dietary_tags.length) section.append(el('p', `Recipe tags: ${preview.snapshot.dietary_tags.join(' · ')}`, 'calendar-caption'));
+      section.append(el('p', 'These are owner-entered, unverified recipe facts. They do not establish that a meal is safe for allergies or dietary needs. Verify ingredients and labels independently.', 'calendar-caption'));
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.mealOutcomeUncertain ? 'Retry same save safely' : 'Confirm and save meal to account plan', 'primary-button');
+      confirm.type = 'button'; confirm.disabled = !!state.attachingMeal || !!state.selecting;
+      confirm.addEventListener('click', () => controller?.confirmMeal({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel meal preview', 'cancel-button'); cancel.type = 'button';
+      cancel.disabled = !!state.attachingMeal || !!state.mealOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        if (controller?.cancelMealPreview()) status.textContent = 'Meal preview canceled. The account plan was not changed.';
+      });
+      actions.append(confirm, cancel); section.append(actions);
+      if (state.mealOutcomeUncertain) section.append(el('p', 'The save result is uncertain. Retry the same confirmation; it reuses the original idempotency key.', 'calendar-caption'));
+      return section;
+    }
+
     function renderCreatePreview(state) {
       const preview = state.createPreview;
       createPreview.replaceChildren();
@@ -331,7 +403,7 @@
       else if (!state.historyEntries.length) historyStatus.textContent = 'No confirmed account-plan changes are available to review.';
       else historyStatus.textContent = `Showing ${state.historyEntries.length} recent account change${state.historyEntries.length === 1 ? '' : 's'}.`;
       historyStatus.setAttribute('role', state.historyError ? 'alert' : 'status');
-      const typeLabel = { move: 'Move', outfit_attachment: 'Outfit attached', undo: 'Undo' };
+      const typeLabel = { move: 'Move', outfit_attachment: 'Outfit attached', meal_attachment: 'Meal attached', undo: 'Undo' };
       state.historyEntries.forEach((entry, index) => {
         const row = el('li', undefined, 'owned-plan-history-entry');
         const metadata = el('p', `${typeLabel[entry.proposal_type]} · revision ${entry.applied_revision} · ${entry.change_count} changed item${entry.change_count === 1 ? '' : 's'} · ${formatTime(entry.created_at)}`, 'calendar-caption');
@@ -357,6 +429,7 @@
 
     function render(state) {
       const priorUndoUi = previousUndoUi;
+      const priorMealUi = previousMealUi;
       list.replaceChildren();
       detail.replaceChildren();
       if (state.status === 'unauthenticated') {
@@ -375,12 +448,15 @@
         unauthenticated: state.error?.message || 'Sign in again to view account plans.',
         selection: state.undoApplying ? 'Saving the explicitly confirmed account-plan undo…'
           : state.applying ? 'Saving this confirmed account-plan move…'
-          : state.attachingOutfit ? 'Saving the confirmed outfit to the account plan…'
-            : state.outfitLoading ? 'Loading or refreshing the account wardrobe…'
+        : state.attachingOutfit ? 'Saving the confirmed outfit to the account plan…'
+          : state.attachingMeal ? 'Saving the explicitly confirmed meal to your account plan…'
+            : state.mealLoading ? 'Loading your account meal context and eligible recipes…'
+              : state.outfitLoading ? 'Loading or refreshing the account wardrobe…'
               : state.selecting ? 'Opening or refreshing the selected account plan…'
               : state.previewing ? 'Requesting a move preview from the account service…'
                 : state.applyOutcomeUncertain ? 'The apply result is uncertain; retry the same confirmation.'
                   : state.outfitOutcomeUncertain ? 'The outfit attachment result is uncertain; retry the same confirmation.'
+                    : state.mealOutcomeUncertain ? 'The meal save result is uncertain; retry the same confirmation.'
                 : state.error?.message || state.notice || 'Choose a plan to see its events.'
       };
       status.textContent = messages[state.status] || 'Account plans are read-only here.';
@@ -437,6 +513,8 @@
         if (preview) detail.append(preview);
         const outfitPreview = renderOutfitPreview(state);
         if (outfitPreview) detail.append(outfitPreview);
+        const mealPreview = renderMealPreview(state);
+        if (mealPreview) detail.append(mealPreview);
       }
 
       renderHistory(state);
@@ -456,12 +534,23 @@
         if (/undo preview canceled/i.test(state.notice || '')) focusUndoTrigger(priorUndoUi.sourceId);
         else historyStatus.focus({ preventScroll: true });
       }
+      if (state.mealPreview && !priorMealUi.preview) {
+        detail.querySelector('#owned-plan-meal-preview-title')?.focus({ preventScroll: true });
+      } else if (priorMealUi.preview && !state.mealPreview &&
+          priorMealUi.planId === state.selectedPlan?.plan_id && /meal preview canceled/i.test(state.notice || '')) {
+        document.getElementById(`owned-plan-meal-review-${priorMealUi.itemId}`)?.focus({ preventScroll: true });
+      }
       previousUndoUi = {
         preview: state.undoPreview,
         previewing: !!state.undoPreviewing,
         applying: !!state.undoApplying,
         sourceId: state.undoSourceId || priorUndoUi.sourceId,
         planId: state.selectedPlan?.plan_id || priorUndoUi.planId,
+      };
+      previousMealUi = {
+        preview: state.mealPreview,
+        itemId: state.mealPreview?.itemId || priorMealUi.itemId,
+        planId: state.selectedPlan?.plan_id || priorMealUi.planId,
       };
 
       if (state.createSaved && state.createSaved.plan_id !== focusedCreatedPlan && state.selectedPlan?.plan_id === state.createSaved.plan_id) {
@@ -559,6 +648,7 @@
       controller = null;
       focusedCreatedPlan = null;
       previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
+      previousMealUi = { preview: null, itemId: null, planId: null };
       hideAndClearAccountPlans('Sign-in changed; account plans are hidden until this session reloads them.');
       connectSession();
     });
