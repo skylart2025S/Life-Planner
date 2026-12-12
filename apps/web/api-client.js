@@ -545,6 +545,31 @@ function validateProposal(value) {
     validateItem(change.before); validateItem(change.after);
   }
 }
+function validateUndoProposal(value) {
+  validateProposal(value);
+  if (value.changes.length < 1 || !value.explanation.trim()) responseFailure();
+}
+function validateHistory(value) {
+  hasKeys(value, ['plan_id', 'revision', 'entries', 'next_before']);
+  if (!validId(value.plan_id) || !validRevision(value.revision) || !Array.isArray(value.entries) ||
+      value.entries.length > 20 || !(value.next_before === null ||
+        (Number.isSafeInteger(value.next_before) && value.next_before > 0 && value.next_before <= 2 ** 63 - 1))) responseFailure();
+  const ids = new Set();
+  let previousRevision = Number.MAX_SAFE_INTEGER;
+  for (const entry of value.entries) {
+    hasKeys(entry, ['proposal_id', 'applied_revision', 'created_at', 'proposal_type', 'change_count', 'undoable']);
+    if (!validId(entry.proposal_id) || ids.has(entry.proposal_id) ||
+        !Number.isSafeInteger(entry.applied_revision) || entry.applied_revision < 1 ||
+        entry.applied_revision >= previousRevision || entry.applied_revision > value.revision ||
+        !validTime(entry.created_at) || !['move', 'outfit_attachment', 'undo'].includes(entry.proposal_type) ||
+        !Number.isSafeInteger(entry.change_count) || entry.change_count < 1 || entry.change_count > 500 ||
+        typeof entry.undoable !== 'boolean' ||
+        (entry.undoable && (entry.proposal_type === 'undo' || entry.applied_revision !== value.revision))) responseFailure();
+    previousRevision = entry.applied_revision;
+    ids.add(entry.proposal_id);
+  }
+  if (value.next_before !== null && (!value.entries.length || value.next_before !== value.entries.at(-1).applied_revision)) responseFailure();
+}
 function validateResult(kind, value) {
   switch (kind) {
     case 'page':
@@ -558,11 +583,13 @@ function validateResult(kind, value) {
       break;
     case 'plan': validatePlan(value); break;
     case 'proposal': validateProposal(value); break;
+    case 'undo-proposal': validateUndoProposal(value); break;
     case 'apply':
       hasKeys(value, ['plan_id', 'proposal_id', 'applied_revision']);
       if (!validId(value.plan_id) || !validId(value.proposal_id)
           || !Number.isSafeInteger(value.applied_revision) || value.applied_revision < 0) responseFailure();
       break;
+    case 'history': validateHistory(value); break;
     case 'wardrobe': validateWardrobe(value); break;
     case 'preferences': validatePreferences(value); break;
     case 'pantry': validatePantry(value); break;
@@ -704,6 +731,30 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
     readPlan(planId, { from, to, signal } = {}) {
       const id = safeIdentifier(planId, 'plan identifier');
       return request(`/v1/plans/${id}`, { query: { from, to }, signal, expected: 'plan' });
+    },
+    /** @returns {Promise<{plan_id: string, revision: number, entries: object[], next_before: number|null}>} */
+    readHistory(planId, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => !['limit', 'before', 'signal'].includes(key))) {
+        throw new ApiClientError('A valid bounded history page is required.', { kind: 'request' });
+      }
+      const { limit = 10, before, signal } = options;
+      const id = safeIdentifier(planId, 'plan identifier');
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20 ||
+          !(before === undefined || (Number.isSafeInteger(before) && before > 0 && before <= 2 ** 63 - 1))) {
+        throw new ApiClientError('A valid bounded history page is required.', { kind: 'request' });
+      }
+      return request(`/v1/plans/${id}/history`, { query: { limit, before }, signal, expected: 'history' });
+    },
+    /** The service derives the inverse from immutable account history. This sends no mutation data. */
+    previewUndo(planId, options = {}) {
+      if (!options || typeof options !== 'object' || Array.isArray(options) ||
+          Object.keys(options).some(key => key !== 'signal')) {
+        throw new ApiClientError('A valid undo preview request is required.', { kind: 'request' });
+      }
+      const { signal } = options;
+      const id = safeIdentifier(planId, 'plan identifier');
+      return request(`/v1/plans/${id}/undo`, { method: 'POST', body: {}, signal, expected: 'undo-proposal' });
     },
     /** @returns {Promise<Plan>} */
     createPlan(planId, plan, { signal } = {}) {

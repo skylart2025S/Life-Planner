@@ -2,7 +2,7 @@
 'use strict';
 
 // Browser/controller for plans already owned by the signed-in account, including
-// server-backed previews and explicitly confirmed moves. Authentication and token
+// server-backed previews and explicitly confirmed changes. Authentication and token
 // refresh belong to the injected API client and caller.
 const PAGE_SIZE = 20;
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -18,6 +18,7 @@ const SAFE_ERRORS = Object.freeze({
   savedReload: 'The move was saved to your account, but the selected plan could not be reloaded. Reopen the plan to check its latest state; the move will not be applied again.',
   savedReloadAuth: 'The move was saved to your account, but your sign-in ended before the plan could be reloaded. Sign in again to verify the latest state; the move will not be applied again.',
   outfitSavedReload: 'The outfit was attached to your account plan, but the latest plan could not be reloaded. Reopen it to verify; the outfit will not be attached again.',
+  undoSavedReload: 'The undo was saved to your account, but the latest plan could not be reloaded. Reopen it to verify; the undo will not be applied again.',
   createConflict: 'A plan with this identifier already exists with different contents. Nothing was overwritten.',
   createUncertain: 'The create result is uncertain. Retry to check the account plan before sending the same create again.',
 });
@@ -105,6 +106,40 @@ function normalizePage(page) {
     }
   }
   return { plans, nextAfter: page.next_after };
+}
+
+function normalizeHistoryPage(page, expectedPlanId, requestedLimit = 20) {
+  if (!isRecord(page) || Object.keys(page).sort().join('|') !== 'entries|next_before|plan_id|revision' ||
+      page.plan_id !== expectedPlanId || !Number.isSafeInteger(page.revision) || page.revision < 0 ||
+      !Array.isArray(page.entries) || page.entries.length > requestedLimit ||
+      !(page.next_before === null || (Number.isSafeInteger(page.next_before) && page.next_before > 0 && page.next_before <= 2 ** 63 - 1))) {
+    throw Object.assign(new Error('Invalid account history page.'), { kind: 'response' });
+  }
+  const seen = new Set();
+  let priorRevision = Number.MAX_SAFE_INTEGER;
+  const entries = page.entries.map(entry => {
+    const required = ['proposal_id', 'applied_revision', 'created_at', 'proposal_type', 'change_count', 'undoable'];
+    if (!isRecord(entry) || Object.keys(entry).sort().join('|') !== required.sort().join('|') ||
+        !validId(entry.proposal_id) || seen.has(entry.proposal_id) ||
+        !Number.isSafeInteger(entry.applied_revision) || entry.applied_revision < 1 ||
+        entry.applied_revision >= priorRevision || entry.applied_revision > page.revision ||
+        !validRfc3339(entry.created_at) || !['move', 'outfit_attachment', 'undo'].includes(entry.proposal_type) ||
+        !Number.isSafeInteger(entry.change_count) || entry.change_count < 1 || entry.change_count > 500 ||
+        typeof entry.undoable !== 'boolean' ||
+        (entry.undoable && (entry.proposal_type === 'undo' || entry.applied_revision !== page.revision))) {
+      throw Object.assign(new Error('Invalid account history entry.'), { kind: 'response' });
+    }
+    seen.add(entry.proposal_id);
+    priorRevision = entry.applied_revision;
+    return Object.freeze({ proposal_id: entry.proposal_id, applied_revision: entry.applied_revision,
+      created_at: entry.created_at, proposal_type: entry.proposal_type,
+      change_count: entry.change_count, undoable: entry.undoable });
+  });
+  if (page.next_before !== null && (!entries.length || page.next_before !== entries.at(-1).applied_revision)) {
+    throw Object.assign(new Error('Invalid account history cursor.'), { kind: 'response' });
+  }
+  return Object.freeze({ plan_id: page.plan_id, revision: page.revision,
+    entries: Object.freeze(entries), next_before: page.next_before });
 }
 
 function normalizePlan(plan, expectedId) {
@@ -260,6 +295,47 @@ function normalizeProposal(proposal, plan, itemId, newStart) {
   });
 }
 
+function normalizeUndoProposal(proposal, plan) {
+  if (!isRecord(proposal) || Object.keys(proposal).sort().join('|') !== 'base_revision|changes|explanation|plan_id|proposal_id' ||
+      proposal.plan_id !== plan.plan_id || proposal.base_revision !== plan.revision || !validId(proposal.proposal_id) ||
+      !Array.isArray(proposal.changes) || proposal.changes.length < 1 || proposal.changes.length > 500 ||
+      typeof proposal.explanation !== 'string' || proposal.explanation.length < 1 || proposal.explanation.length > 1000) {
+    throw Object.assign(new Error('Invalid undo preview.'), { kind: 'response' });
+  }
+  const seen = new Set();
+  const changes = proposal.changes.map(change => {
+    if (!isRecord(change) || Object.keys(change).sort().join('|') !== 'after|before' ||
+        !isRecord(change.before) || !isRecord(change.after)) {
+      throw Object.assign(new Error('Invalid undo preview.'), { kind: 'response' });
+    }
+    for (const item of [change.before, change.after]) {
+      const allowed = ['end', 'fixed', 'id', 'kind', 'linked_to', 'outfit_snapshot', 'start', 'title'];
+      if (Object.keys(item).some(key => !allowed.includes(key)) ||
+          ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed'].some(key => !Object.hasOwn(item, key))) {
+        throw Object.assign(new Error('Invalid undo preview.'), { kind: 'response' });
+      }
+    }
+    const before = normalizePlan({ plan_id: plan.plan_id, revision: plan.revision, items: [change.before] }, plan.plan_id).items[0];
+    const after = normalizePlan({ plan_id: plan.plan_id, revision: plan.revision, items: [change.after] }, plan.plan_id).items[0];
+    if (before.id !== after.id || seen.has(before.id) || JSON.stringify(before) === JSON.stringify(after)) {
+      throw Object.assign(new Error('Invalid undo preview.'), { kind: 'response' });
+    }
+    if (before.title !== after.title || before.kind !== after.kind || before.linked_to !== after.linked_to ||
+        before.fixed !== after.fixed) {
+      throw Object.assign(new Error('Invalid undo preview.'), { kind: 'response' });
+    }
+    const current = plan.items.find(item => item.id === before.id);
+    if (current && JSON.stringify(current) !== JSON.stringify(before)) {
+      throw Object.assign(new Error('The selected plan changed before it could be previewed.'), { kind: 'conflict' });
+    }
+    seen.add(before.id);
+    return Object.freeze({ before, after });
+  });
+  return Object.freeze({ plan_id: proposal.plan_id, proposal_id: proposal.proposal_id,
+    base_revision: proposal.base_revision, changes: Object.freeze(changes),
+    explanation: proposal.explanation.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '') });
+}
+
 function makeConfirmationKey(createKey) {
   let key;
   try { key = createKey(); } catch { key = null; }
@@ -287,6 +363,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
   let activeController = null;
   let pendingApplyKey = null;
   let applyOutcomeUncertain = false;
+  let pendingUndoKey = null;
+  let undoOutcomeUncertain = false;
   let pendingOutfitKey = null;
   let outfitOutcomeUncertain = false;
   let state = Object.freeze({
@@ -294,6 +372,17 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     plans: Object.freeze([]),
     nextAfter: null,
     selectedPlan: null,
+    historyEntries: Object.freeze([]),
+    historyRevision: null,
+    historyNextBefore: null,
+    historyLoading: false,
+    historyLoadingMore: false,
+    historyError: null,
+    undoSourceId: null,
+    undoPreview: null,
+    undoPreviewing: false,
+    undoApplying: false,
+    undoOutcomeUncertain: false,
     wardrobe: null,
     wardrobeStale: false,
     error: null,
@@ -349,10 +438,16 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     if (normalized.kind === 'auth') {
       pendingApplyKey = null;
       applyOutcomeUncertain = false;
+      pendingUndoKey = null;
+      undoOutcomeUncertain = false;
       pendingOutfitKey = null;
       outfitOutcomeUncertain = false;
       publish({
         status: 'unauthenticated', plans: [], nextAfter: null, selectedPlan: null,
+        historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+        historyLoading: false, historyLoadingMore: false, historyError: null,
+        undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false,
+        undoOutcomeUncertain: false,
         wardrobe: null, wardrobeStale: false, outfitPreview: null, outfitLoading: false,
         attachingOutfit: false, outfitOutcomeUncertain: false,
         moveDraft: null, previewProposal: null, previewing: false, applying: false,
@@ -366,6 +461,9 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
       ...prior,
       status: normalized.kind === 'auth' ? 'unauthenticated' : 'error',
       selectedPlan: null,
+      historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+      historyLoading: false, historyLoadingMore: false, historyError: null,
+      undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
       error: normalized,
       loadingMore: false,
       selecting: false,
@@ -380,6 +478,17 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
       ...state,
       status: 'selection',
       selectedPlan: plan,
+      historyEntries: Object.freeze([]),
+      historyRevision: null,
+      historyNextBefore: null,
+      historyLoading: false,
+      historyLoadingMore: false,
+      historyError: null,
+      undoSourceId: null,
+      undoPreview: null,
+      undoPreviewing: false,
+      undoApplying: false,
+      undoOutcomeUncertain: false,
       error,
       notice,
       selecting: false,
@@ -392,19 +501,57 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     };
   }
 
+  async function requestHistory(operation, planId, revision, { before, append = false } = {}) {
+    if (typeof apiClient.readHistory !== 'function') {
+      if (current(operation)) publish({ ...state, historyLoading: false, historyLoadingMore: false,
+        historyError: Object.freeze({ kind: 'response', message: SAFE_ERRORS.response }),
+        historyEntries: Object.freeze([]), historyNextBefore: null, historyRevision: null });
+      return false;
+    }
+    try {
+      const page = normalizeHistoryPage(await apiClient.readHistory(planId, { limit: 20, before, signal: operation.signal }), planId, 20);
+      if (!current(operation) || state.selectedPlan?.plan_id !== planId) return false;
+      if (page.revision !== revision) {
+        publish({ ...state, historyLoading: false, historyLoadingMore: false,
+          historyEntries: Object.freeze([]), historyNextBefore: null, historyRevision: null,
+          historyError: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        return false;
+      }
+      const previous = append && state.historyRevision === revision ? state.historyEntries : [];
+      const seen = new Set(previous.map(entry => entry.proposal_id));
+      const entries = [...previous, ...page.entries.filter(entry => !seen.has(entry.proposal_id))].slice(0, 100);
+      publish({ ...state, historyEntries: Object.freeze(entries), historyRevision: revision,
+        historyNextBefore: entries.length >= 100 ? null : page.next_before,
+        historyLoading: false, historyLoadingMore: false, historyError: null });
+      return true;
+    } catch (error) {
+      if (!current(operation)) return false;
+      if (safeError(error).kind === 'auth') return publishFailure(operation, error, { plans: [], nextAfter: null });
+      publish({ ...state, historyLoading: false, historyLoadingMore: false,
+        historyError: safeError(error), historyNextBefore: null });
+      return false;
+    }
+  }
+
   async function refresh() {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.undoApplying || state.attachingOutfit || state.previewing || state.previewProposal || state.undoPreview || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
     const operation = startOperation();
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingUndoKey = null;
+    undoOutcomeUncertain = false;
     pendingOutfitKey = null;
     outfitOutcomeUncertain = false;
-    publish({ ...state, status: 'loading', plans: [], nextAfter: null, selectedPlan: null, error: null, loadingMore: false, selecting: false,
+    publish({ ...state, status: 'loading', plans: [], nextAfter: null, selectedPlan: null,
+      historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+      historyLoading: false, historyLoadingMore: false, historyError: null,
+      undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
+      error: null, loadingMore: false, selecting: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false, applyOutcomeUncertain: false });
     try {
       const page = normalizePage(await apiClient.listPlans({ limit: PAGE_SIZE, after: undefined, signal: operation.signal }));
       if (!current(operation)) return false;
-      publish({ status: page.plans.length ? 'ready' : 'empty', plans: page.plans, nextAfter: page.nextAfter, selectedPlan: null, error: null, loadingMore: false, selecting: false });
+      publish({ ...state, status: page.plans.length ? 'ready' : 'empty', plans: page.plans, nextAfter: page.nextAfter, selectedPlan: null, error: null, loadingMore: false, selecting: false });
       return true;
     } catch (error) {
       return publishFailure(operation, error, { plans: [], nextAfter: null });
@@ -489,9 +636,9 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
 
   async function previewCreate(draft) {
     if (!apiClient || typeof apiClient.createPlan !== 'function' || typeof apiClient.readPlan !== 'function' ||
-        destroyed || state.creating || state.createPreview || state.createOutcomeUncertain || state.applying ||
+        destroyed || state.creating || state.createPreview || state.createOutcomeUncertain || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain ||
         state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview ||
-        applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+        applyOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
     let validated;
     try { validated = validatedCreateDraft(draft); }
     catch {
@@ -530,7 +677,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     }
     const preview = state.createPreview;
     if (!apiClient || typeof apiClient.createPlan !== 'function' || typeof apiClient.readPlan !== 'function' ||
-        destroyed || !preview || state.creating || state.applying || state.attachingOutfit ||
+        destroyed || !preview || state.creating || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.attachingOutfit ||
         state.previewing || !createPayloadMatches({ plan_id: preview.planId, revision: 0,
           items: [{ id: preview.itemId, title: preview.title, kind: preview.kind, start: preview.start,
             end: preview.end, linked_to: null, fixed: preview.fixed }] }, preview.planId, preview, preview.itemId)) return false;
@@ -569,7 +716,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
   }
 
   async function loadMore() {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
+    if (!apiClient || destroyed || state.applying || state.undoApplying || state.attachingOutfit || state.previewing || state.previewProposal || state.undoPreview || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain || !state.nextAfter || (state.status !== 'ready' && state.status !== 'empty' && state.status !== 'selection')) return false;
     const after = state.nextAfter;
     const priorPlans = state.plans;
     const selectedPlan = state.selectedPlan;
@@ -588,8 +735,22 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     } finally { finish(operation); }
   }
 
+  async function loadHistoryMore() {
+    const plan = state.selectedPlan;
+    const before = state.historyNextBefore;
+    if (!apiClient || typeof apiClient.readHistory !== 'function' || destroyed || !plan || before === null ||
+        state.historyLoading || state.historyLoadingMore || state.selecting || state.applying || state.undoApplying ||
+        state.previewing || state.previewProposal || state.undoPreview || state.outfitPreview || state.creating ||
+        state.createPreview || state.createOutcomeUncertain || applyOutcomeUncertain || undoOutcomeUncertain) return false;
+    const operation = startOperation();
+    publish({ ...state, historyLoadingMore: true, historyError: null });
+    const loaded = await requestHistory(operation, plan.plan_id, plan.revision, { before, append: true });
+    finish(operation);
+    return loaded;
+  }
+
   async function selectPlan(planId, suppliedRange) {
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.applying || state.undoApplying || state.attachingOutfit || state.previewing || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (!validId(planId) || !state.plans.some(plan => plan.plan_id === planId)) return false;
     let range;
     try {
@@ -602,14 +763,22 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     const operation = startOperation();
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingUndoKey = null;
+    undoOutcomeUncertain = false;
     pendingOutfitKey = null;
     outfitOutcomeUncertain = false;
     publish({ ...state, status: 'selection', selectedPlan: null, error: null, selecting: true, loadingMore: false,
+      historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+      historyLoading: false, historyLoadingMore: false, historyError: null,
+      undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false,
+      undoOutcomeUncertain: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false, applyOutcomeUncertain: false });
     try {
       const plan = normalizePlan(await apiClient.readPlan(planId, { from: range.from, to: range.to, signal: operation.signal }), planId);
       if (!current(operation)) return false;
-      publish({ ...state, status: 'selection', selectedPlan: plan, error: null, selecting: false, loadingMore: false });
+      publish({ ...state, status: 'selection', selectedPlan: plan, error: null, selecting: false, loadingMore: false,
+        historyLoading: true, historyError: null });
+      await requestHistory(operation, planId, plan.revision);
       return true;
     } catch (error) {
       return publishFailure(operation, error, { plans: state.plans, nextAfter: state.nextAfter });
@@ -617,7 +786,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
   }
 
   async function loadWardrobe() {
-    if (!apiClient || typeof apiClient.getWardrobe !== 'function' || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || typeof apiClient.getWardrobe !== 'function' || destroyed || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.attachingOutfit || state.previewing || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
     const operation = startOperation();
     pendingOutfitKey = null;
     outfitOutcomeUncertain = false;
@@ -640,7 +809,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
   async function previewOutfit(itemId, outfitId, occasion) {
     const plan = state.selectedPlan, wardrobe = state.wardrobe;
     if (!apiClient || typeof apiClient.attachOutfit !== 'function' || destroyed || !plan || !wardrobe || state.wardrobeStale ||
-        state.selecting || state.previewing || state.applying || state.attachingOutfit || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || outfitOutcomeUncertain) return false;
+        state.selecting || state.previewing || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.attachingOutfit || state.outfitLoading || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
     const item = plan.items.find(candidate => candidate.id === itemId);
     if (!item || !validId(itemId)) {
       publish({ ...state, error: Object.freeze({ kind: 'request', message: 'Choose an event in the selected account plan.' }) });
@@ -752,7 +921,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
 
   async function previewMove(itemId, newStart) {
     const plan = state.selectedPlan;
-    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || state.attachingOutfit || !plan || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (!apiClient || destroyed || state.selecting || state.previewing || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.attachingOutfit || !plan || state.previewProposal || state.outfitPreview || state.createPreview || state.creating || state.createOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (!validId(itemId) || !validRfc3339(newStart)) {
       publish({ ...state, error: Object.freeze({ kind: 'request', message: SAFE_ERRORS.request }) });
       return false;
@@ -804,18 +973,30 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
       if (!current(operation)) return false;
       pendingApplyKey = null;
       applyOutcomeUncertain = false;
+      pendingUndoKey = null;
+      undoOutcomeUncertain = false;
       publish(freshPlanState(plan, { error, notice }));
+      publish({ ...state, historyLoading: true });
+      await requestHistory(operation, planId, plan.revision);
       return true;
     } catch (readError) {
       if (!current(operation)) return false;
       if (notice) {
         pendingApplyKey = null;
         applyOutcomeUncertain = false;
+        pendingUndoKey = null;
+        undoOutcomeUncertain = false;
         const normalized = safeError(readError);
-        const message = normalized.kind === 'auth' ? SAFE_ERRORS.savedReloadAuth : SAFE_ERRORS.savedReload;
+        const undoReload = /^Undo saved/.test(notice || '');
+        const message = normalized.kind === 'auth'
+          ? (undoReload ? 'Undo was saved to your account, but sign-in ended before the latest plan and history could be reloaded. Sign in again to verify; the undo will not be applied again.' : SAFE_ERRORS.savedReloadAuth)
+          : (undoReload ? SAFE_ERRORS.undoSavedReload : SAFE_ERRORS.savedReload);
         if (normalized.kind === 'auth') {
           publish({
             status: 'unauthenticated', plans: [], nextAfter: null, selectedPlan: null,
+            historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+            historyLoading: false, historyLoadingMore: false, historyError: null,
+            undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
             moveDraft: null, previewProposal: null, previewing: false, applying: false,
             applyOutcomeUncertain: false, error: Object.freeze({ kind: 'auth', message }), notice: message,
             loadingMore: false, selecting: false,
@@ -823,6 +1004,9 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
         } else {
           publish({
             ...state, status: 'error', selectedPlan: null, moveDraft: null, previewProposal: null,
+            historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+            historyLoading: false, historyLoadingMore: false, historyError: null,
+            undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
             previewing: false, applying: false, applyOutcomeUncertain: false,
             error: Object.freeze({ kind: 'response', message }), notice: message,
             loadingMore: false, selecting: false,
@@ -834,8 +1018,124 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     }
   }
 
+  async function previewUndo(sourceProposalId) {
+    const plan = state.selectedPlan;
+    const latest = state.historyEntries[0];
+    if (!apiClient || typeof apiClient.previewUndo !== 'function' || destroyed || !plan || !latest ||
+        !validId(sourceProposalId) || latest.proposal_id !== sourceProposalId || latest.undoable !== true ||
+        state.historyRevision !== plan.revision || state.historyLoading || state.historyLoadingMore ||
+        state.selecting || state.applying || state.undoApplying || state.attachingOutfit || state.previewing ||
+        state.previewProposal || state.undoPreview || state.outfitPreview || state.createPreview || state.creating ||
+        applyOutcomeUncertain || undoOutcomeUncertain || outfitOutcomeUncertain) return false;
+    const operation = startOperation();
+    publish({ ...state, undoSourceId: sourceProposalId, undoPreview: null, undoPreviewing: true, error: null, notice: null });
+    try {
+      const proposal = normalizeUndoProposal(await apiClient.previewUndo(plan.plan_id, { signal: operation.signal }), plan);
+      if (!current(operation)) return false;
+      // The endpoint always derives the inverse of the latest committed change.
+      // Bind its returned proposal to the exact history row and revision that
+      // the user selected; never trust a client-provided inverse as authority.
+      if (state.historyRevision !== plan.revision || state.historyEntries[0]?.proposal_id !== sourceProposalId ||
+          !state.historyEntries[0]?.undoable || proposal.base_revision !== plan.revision) {
+        throw Object.assign(new Error('The selected plan changed before it could be previewed.'), { kind: 'conflict' });
+      }
+      pendingUndoKey = makeConfirmationKey(newKey);
+      undoOutcomeUncertain = false;
+      publish({ ...state, undoPreviewing: false, undoPreview: proposal, undoOutcomeUncertain: false, error: null });
+      return true;
+    } catch (error) {
+      if (!current(operation)) return false;
+      const normalized = safeError(error);
+      if (normalized.kind === 'conflict') {
+        pendingUndoKey = null;
+        undoOutcomeUncertain = false;
+        publish({ ...state, undoSourceId: null, undoPreview: null, undoPreviewing: false,
+          historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+          historyLoading: false, historyLoadingMore: false, historyError: null,
+          error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        await refreshSelected(operation, plan.plan_id, { error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        return false;
+      }
+      publish({ ...state, undoPreviewing: false, undoPreview: null, error: normalized });
+      return false;
+    } finally { finish(operation); }
+  }
+
+  function cancelUndoPreview() {
+    if (destroyed || state.undoApplying || state.undoPreviewing || undoOutcomeUncertain || !state.undoPreview) return false;
+    pendingUndoKey = null;
+    publish({ ...state, undoSourceId: null, undoPreview: null, error: null,
+      notice: 'Undo preview canceled. The saved account plan was not changed.' });
+    return true;
+  }
+
+  async function confirmUndo({ confirmed } = {}) {
+    if (confirmed !== true) {
+      publish({ ...state, error: Object.freeze({ kind: 'consent', message: 'Confirm the undo preview before applying it.' }) });
+      return false;
+    }
+    const proposal = state.undoPreview;
+    const plan = state.selectedPlan;
+    if (!apiClient || typeof apiClient.applyProposal !== 'function' || destroyed || state.undoApplying ||
+        state.undoPreviewing || !proposal || !plan || !pendingUndoKey) return false;
+    const latest = state.historyEntries[0];
+    if (proposal.plan_id !== plan.plan_id || proposal.base_revision !== plan.revision ||
+        state.historyRevision !== plan.revision || latest?.proposal_id !== state.undoSourceId || !latest?.undoable) {
+      const operation = startOperation();
+      pendingUndoKey = null;
+      undoOutcomeUncertain = false;
+      publish({ ...state, undoSourceId: null, undoPreview: null, undoApplying: false,
+        undoOutcomeUncertain: false, historyEntries: Object.freeze([]), historyRevision: null,
+        historyNextBefore: null, error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+      await refreshSelected(operation, plan.plan_id, { error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+      finish(operation);
+      return false;
+    }
+    const operation = startOperation();
+    const key = pendingUndoKey;
+    publish({ ...state, error: null, undoApplying: true, undoOutcomeUncertain: false });
+    try {
+      const applied = await apiClient.applyProposal(plan.plan_id, proposal.proposal_id, {
+        confirmed: true, idempotencyKey: key, signal: operation.signal,
+      });
+      if (!current(operation)) return false;
+      if (!isRecord(applied) || applied.plan_id !== plan.plan_id || applied.proposal_id !== proposal.proposal_id ||
+          !Number.isSafeInteger(applied.applied_revision) || applied.applied_revision <= proposal.base_revision) {
+        throw Object.assign(new Error('Invalid undo apply response.'), { kind: 'response' });
+      }
+      pendingUndoKey = null;
+      undoOutcomeUncertain = false;
+      publish({ ...state, selectedPlan: null, undoSourceId: null, undoPreview: null, undoApplying: false,
+        selecting: true, status: 'selection', error: null, undoOutcomeUncertain: false });
+      await refreshSelected(operation, plan.plan_id, { notice: 'Undo saved to your account and the latest plan and history were reloaded.' });
+      return true;
+    } catch (error) {
+      if (!current(operation)) return false;
+      const normalized = safeError(error);
+      if (normalized.kind === 'conflict') {
+        pendingUndoKey = null;
+        undoOutcomeUncertain = false;
+        publish({ ...state, selectedPlan: null, undoSourceId: null, undoPreview: null,
+          undoApplying: false, undoOutcomeUncertain: false,
+          historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+          error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        await refreshSelected(operation, plan.plan_id, { error: Object.freeze({ kind: 'conflict', message: SAFE_ERRORS.conflict }) });
+        return false;
+      }
+      if (normalized.kind === 'auth') {
+        pendingUndoKey = null;
+        undoOutcomeUncertain = false;
+        return publishFailure(operation, error, { plans: [], nextAfter: null });
+      }
+      undoOutcomeUncertain = true;
+      publish({ ...state, undoApplying: false, undoOutcomeUncertain: true, error: normalized,
+        notice: 'The undo result is uncertain. Retry the same confirmation to safely check its outcome.' });
+      return false;
+    } finally { finish(operation); }
+  }
+
   function cancelProposal() {
-    if (destroyed || state.applying || state.attachingOutfit || state.previewing) return false;
+    if (destroyed || state.applying || state.undoApplying || state.attachingOutfit || state.previewing) return false;
     // After an uncertain apply the same proposal/key must be replayed to learn
     // the original result. Do not discard that recovery handle accidentally.
     if (applyOutcomeUncertain) return false;
@@ -850,7 +1150,7 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
       publish({ ...state, error: Object.freeze({ kind: 'consent', message: SAFE_ERRORS.consent }) });
       return false;
     }
-    if (!apiClient || destroyed || state.applying || state.attachingOutfit || state.previewing || state.outfitPreview || !state.previewProposal
+    if (!apiClient || destroyed || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.attachingOutfit || state.previewing || state.outfitPreview || !state.previewProposal
         || !state.selectedPlan || !pendingApplyKey) return false;
     const proposal = state.previewProposal;
     const planId = state.selectedPlan.plan_id;
@@ -908,13 +1208,18 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
   }
 
   function clearSelection() {
-    if (destroyed || state.applying || state.attachingOutfit || state.previewing || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
+    if (destroyed || state.applying || state.undoApplying || state.attachingOutfit || state.previewing || state.creating || state.createOutcomeUncertain || applyOutcomeUncertain || outfitOutcomeUncertain) return false;
     if (activeController) activeController.abort();
     activeController = null;
     generation++;
     pendingApplyKey = null;
+    pendingUndoKey = null;
     pendingOutfitKey = null;
+    undoOutcomeUncertain = false;
     publish({ ...state, status: state.plans.length ? 'ready' : 'empty', selectedPlan: null, error: null, selecting: false, loadingMore: false,
+      historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+      historyLoading: false, historyLoadingMore: false, historyError: null,
+      undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
       moveDraft: null, previewProposal: null, previewing: false, applying: false,
       outfitPreview: null, outfitLoading: false, attachingOutfit: false, outfitOutcomeUncertain: false,
       applyOutcomeUncertain: false, createPreview: null, createOutcomeUncertain: false, createSaved: null });
@@ -926,6 +1231,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     destroyed = true;
     pendingApplyKey = null;
     applyOutcomeUncertain = false;
+    pendingUndoKey = null;
+    undoOutcomeUncertain = false;
     pendingOutfitKey = null;
     outfitOutcomeUncertain = false;
     generation++;
@@ -933,6 +1240,9 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     activeController = null;
     state = Object.freeze({
       status: 'unauthenticated', plans: Object.freeze([]), nextAfter: null, selectedPlan: null,
+      historyEntries: Object.freeze([]), historyRevision: null, historyNextBefore: null,
+      historyLoading: false, historyLoadingMore: false, historyError: null,
+      undoSourceId: null, undoPreview: null, undoPreviewing: false, undoApplying: false, undoOutcomeUncertain: false,
       wardrobe: null, wardrobeStale: false, error: Object.freeze({ kind: 'auth', message: SAFE_ERRORS.auth }),
       loadingMore: false, selecting: false, moveDraft: null, previewProposal: null, previewing: false,
       applying: false, applyOutcomeUncertain: false, createPreview: null, creating: false,
@@ -948,7 +1258,8 @@ function createController({ apiClient, getRange, onState, createIdempotencyKey, 
     try { onState(state); } catch { /* Ignore view errors. */ }
   }
 
-  return Object.freeze({ getState: () => state, refresh, loadMore, selectPlan, previewCreate, cancelCreate, confirmCreate, previewMove, cancelProposal, confirmProposal,
+  return Object.freeze({ getState: () => state, refresh, loadMore, loadHistoryMore, selectPlan, previewCreate, cancelCreate, confirmCreate, previewMove, cancelProposal, confirmProposal,
+    previewUndo, cancelUndoPreview, confirmUndo,
     loadWardrobe, previewOutfit, cancelOutfitPreview, confirmOutfit, clearSelection, destroy });
 }
 
