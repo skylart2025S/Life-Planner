@@ -30,4 +30,4 @@ The account browser depends on a future host-provided session token callback. Th
 
 ## Constraints
 
-LP-109A1 is merged and supplies the server endpoints. No production identity host is configured. No provider call, key use, spend, purchase, or deployment is in scope. GitHub was reachable for the read-only open-PR/main-head check after network escalation. Push, PR creation, and current-head CI still must be completed and recorded before this delivery is merge-ready.
+LP-109A1 is merged and supplies the server endpoints. No production identity host is configured. No provider call, key use, spend, purchase, or deployment is in scope. GitHub was reachable for the read-only open-PR/main-head check after network escalation. Source commit `f143ba7` is pushed and PR [#104](https://github.com/skylart2025S/Life-Planner/pull/104) is open. Current-head CI is pending, so the PR is not yet merge-ready.
