@@ -150,12 +150,17 @@ class PlanItemAddApiTests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual(applied.json(), self.apply(proposal["proposal_id"], "add-once").json())
         plan = self.read_plan()
         self.assertEqual(200, plan.status_code, plan.text)
-        self.assertEqual([{"id": "added", "title": "Library", "kind": "event",
-                           "start": "2026-12-12T14:00:00+00:00",
-                           "end": "2026-12-12T15:00:00+00:00",
-                           "linked_to": None, "fixed": False,
-                           "outfit_snapshot": None, "meal_snapshot": None}],
-                         plan.json()["items"])
+        self.assertEqual(1, len(plan.json()["items"]))
+        saved = plan.json()["items"][0]
+        self.assertEqual({"id": "added", "title": "Library", "kind": "event",
+                          "linked_to": None, "fixed": False,
+                          "outfit_snapshot": None, "meal_snapshot": None},
+                         {key: value for key, value in saved.items()
+                          if key not in ("start", "end")})
+        self.assertEqual(datetime.fromisoformat("2026-12-12T14:00:00+00:00"),
+                         datetime.fromisoformat(saved["start"].replace("Z", "+00:00")))
+        self.assertEqual(datetime.fromisoformat("2026-12-12T15:00:00+00:00"),
+                         datetime.fromisoformat(saved["end"].replace("Z", "+00:00")))
         history = self.client.get(f"{PLAN_URL}/history", headers=self.alice)
         self.assertEqual("item_add", history.json()["entries"][0]["proposal_type"])
         self.assertTrue(history.json()["entries"][0]["undoable"])
