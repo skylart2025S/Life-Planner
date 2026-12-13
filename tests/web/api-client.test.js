@@ -240,9 +240,9 @@ test('passes caller signals to fetch, avoids fetch for already aborted requests,
 test('reads and replaces an account wardrobe with fresh ephemeral tokens and exact revision contract', async () => {
   const account = { version: 1, revision: 2, garments: [], outfits: [] };
   const saved = { version: 1, revision: 3, garments: [
-    { id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'any', available: true },
-    { id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy', occasion: 'work', available: true },
-    { id: 'shoes-1', name: 'Shoes', category: 'shoes', color: 'Brown', occasion: 'any', available: true },
+    { id: 'shirt-1', name: 'Linen shirt', category: 'top', color: 'Cream', occasion: 'any', available: true, style_tags: ['linen'] },
+    { id: 'trouser-1', name: 'Trousers', category: 'bottom', color: 'Navy', occasion: 'work', available: true, style_tags: [] },
+    { id: 'shoes-1', name: 'Shoes', category: 'shoes', color: 'Brown', occasion: 'any', available: true, style_tags: [] },
   ], outfits: [{ id: 'outfit-1', name: 'Work outfit', items: { top: 'shirt-1', bottom: 'trouser-1', shoes: 'shoes-1' } }] };
   const calls = []; let tokenNumber = 0;
   const client = createApiClient({ getAccessToken: () => `ephemeral-${++tokenNumber}`,
@@ -266,6 +266,8 @@ test('strictly rejects malformed wardrobe responses and invalid writes before ne
   for (const wardrobe of [
     { version: 2, revision: 0, garments: [], outfits: [] },
     { version: 1, revision: 0, garments: [{ id: 'g', name: ' shirt', category: 'top', color: 'red', occasion: 'any', available: true }], outfits: [] },
+    { version: 1, revision: 0, garments: [{ id: 'g', name: 'shirt', category: 'top', color: 'red', occasion: 'any', available: true, style_tags: ['linen', 'LINEN'] }], outfits: [] },
+    { version: 1, revision: 0, garments: [{ id: 'g', name: 'shirt', category: 'top', color: 'red', occasion: 'any', available: true, style_tags: ['x'.repeat(41)] }], outfits: [] },
     { version: 1, revision: 0, garments: [{ id: 'g', name: 'shirt', category: 'top', color: 'red', occasion: 'any', available: true }], outfits: [{ id: 'o', name: 'bad outfit', items: { top: 'g', bottom: 'missing', shoes: 'missing' } }] },
   ]) {
     const { client } = harness(response(wardrobe));

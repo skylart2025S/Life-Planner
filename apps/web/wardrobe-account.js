@@ -10,7 +10,8 @@
   'use strict';
 
   function copyState(value) {
-    return { version: 1, revision: value.revision, garments: value.garments.map(g => ({ ...g })),
+    return { version: 1, revision: value.revision, garments: value.garments.map(g => ({ ...g,
+      style_tags: Array.isArray(g.style_tags) ? [...g.style_tags] : [] })),
       outfits: value.outfits.map(o => ({ ...o, items: { ...o.items } })) };
   }
   function mergeWardrobes(account, device, idFactory = () => globalThis.crypto.randomUUID()) {
@@ -22,7 +23,8 @@
     }
     const garmentIds = new Map(device.garments.map(g => [g.id, idFactory()]));
     const outfitIds = new Map(device.outfits.map(o => [o.id, idFactory()]));
-    const garments = [...account.garments.map(g => ({ ...g })), ...device.garments.map(g => ({ ...g, id: garmentIds.get(g.id) }))];
+    const garments = [...account.garments.map(g => ({ ...g, style_tags: Array.isArray(g.style_tags) ? [...g.style_tags] : [] })),
+      ...device.garments.map(g => ({ ...g, style_tags: Array.isArray(g.style_tags) ? [...g.style_tags] : [], id: garmentIds.get(g.id) }))];
     const outfits = [...account.outfits.map(o => ({ ...o, items: { ...o.items } })), ...device.outfits.map(o => ({
       ...o, id: outfitIds.get(o.id), items: Object.fromEntries(Object.entries(o.items).map(([slot, id]) => [slot, garmentIds.get(id)])),
     }))];
@@ -59,7 +61,7 @@
       return { recommendationBusy: false, recommendation: null, clarification: null,
         recommendationError: null, recommendationNotice: null };
     }
-    function fail(op, error) {
+    function fail(op, error, action = 'importing') {
       if (!current(op)) return false;
       const conflict = error?.status === 409 || error?.code === 'wardrobe_conflict';
       const unauthorized = error?.status === 401 || error?.kind === 'auth';
@@ -69,8 +71,8 @@
         preferences: unauthorized ? null : state.preferences,
         preview: conflict || unauthorized || sourceChanged ? null : state.preview,
         stale: conflict || (!unauthorized && !sourceChanged && state.busy && !!state.account) || state.stale,
-        error: error?.message || 'The account wardrobe could not be loaded.',
-        notice: unauthorized ? 'Your sign-in session ended. Sign in again to view account data.' : conflict ? 'The account wardrobe changed. Reload it before importing.' :
+        error: conflict ? null : error?.message || 'The account wardrobe could not be loaded.',
+        notice: unauthorized ? 'Your sign-in session ended. Sign in again to view account data.' : conflict ? `The account wardrobe changed. Reload it before ${action}.` :
           sourceChanged ? 'Device data changed. Preview the copy again before confirming.' : null });
       return false;
     }
@@ -88,6 +90,38 @@
           notice: `Account wardrobe and saved preferences loaded · wardrobe revision ${account.revision}. These remain separate from this device.` });
         return true;
       } catch (error) { return fail(op, error); }
+    }
+    async function saveGarment(draft) {
+      if (dead || !apiClient || !state.connected || !state.account || state.busy || state.recommendationBusy || state.stale) return false;
+      const D = globalThis.Wardrobe;
+      if (!D) return false;
+      let garment;
+      try {
+        const rawTags = Array.isArray(draft?.style_tags) ? draft.style_tags.join(',') : (draft?.style_tags || '');
+        garment = { ...draft, style_tags: D.parseStyleTags(rawTags) };
+        if (!garment.id) garment.id = typeof idFactory === 'function' ? idFactory() : globalThis.crypto.randomUUID();
+        D.validateGarment(garment);
+        const exists = state.account.garments.some(item => item.id === garment.id);
+        if (!exists && state.account.garments.length >= 200) throw new Error('The account wardrobe already has 200 clothes. Nothing was saved.');
+        const garments = exists
+          ? state.account.garments.map(item => item.id === garment.id ? garment : item)
+          : [...state.account.garments, garment];
+        var candidate = D.validate({ ...copyState(state.account), garments });
+      } catch (error) {
+        publish({ ...state, error: error?.message || 'Check the clothing details and try again.', notice: null });
+        return false;
+      }
+      const base = state.account;
+      const op = begin(); publish({ ...state, busy: true, error: null, notice: 'Saving this clothing item to the account wardrobe…' });
+      try {
+        const saved = await apiClient.putWardrobe({ garments: candidate.garments, outfits: candidate.outfits }, {
+          expectedRevision: base.revision, signal: op.signal,
+        });
+        if (!current(op)) return false;
+        publish({ ...state, busy: false, account: copyState(saved), preview: null, stale: false,
+          error: null, notice: 'Account clothing item saved. Your device wardrobe is unchanged.' });
+        return true;
+      } catch (error) { return fail(op, error, 'saving'); }
     }
     async function requestOutfitRecommendations(occasion, shareWardrobeWithAI) {
       if (dead || !apiClient || !state.connected || !state.account || !state.preferences || state.busy || state.stale ||
@@ -208,7 +242,7 @@
         notice: 'Sign-in is unavailable; account wardrobe data was cleared.' };
       onState(state);
     }
-    return Object.freeze({ getState: () => state, load, prepareImport, cancelImport, confirmImport,
+    return Object.freeze({ getState: () => state, load, saveGarment, prepareImport, cancelImport, confirmImport,
       requestOutfitRecommendations, cancelRecommendations, destroy });
   }
 
@@ -219,6 +253,13 @@
     const $ = id => document.getElementById(id);
     const status = $('account-wardrobe-status'), availability = $('account-wardrobe-availability');
     const controls = $('account-wardrobe-controls'), list = $('account-wardrobe-list'), preview = $('account-wardrobe-preview');
+    const garmentEditor = $('account-garment-editor'), garmentForm = $('account-garment-form');
+    const garmentFields = $('account-garment-fields'), garmentId = $('account-garment-id');
+    const garmentName = $('account-garment-name'), garmentCategory = $('account-garment-category');
+    const garmentColor = $('account-garment-color'), garmentOccasion = $('account-garment-occasion');
+    const garmentStyleTags = $('account-garment-style-tags'), garmentAvailable = $('account-garment-available');
+    const garmentTitle = $('account-garment-editor-title'), garmentSave = $('account-garment-save');
+    const garmentCancel = $('account-garment-cancel');
     const load = $('account-wardrobe-load'), importButton = $('account-wardrobe-import');
     const confirm = $('account-wardrobe-confirm'), cancel = $('account-wardrobe-cancel'), reload = $('account-wardrobe-reload');
     const recommendationPanel = $('account-outfit-recommendations'), recommendationForm = $('account-ai-form');
@@ -234,6 +275,12 @@
       availability.hidden = s.connected;
       if (!s.connected) availability.textContent = s.notice || 'Sign-in is unavailable. No account wardrobe is shown.';
       controls.hidden = !s.connected;
+      garmentEditor.hidden = !s.account;
+      garmentFields.disabled = !s.account || s.busy || s.recommendationBusy || s.stale;
+      garmentCancel.hidden = !garmentId.value;
+      garmentSave.disabled = !s.account || s.busy || s.recommendationBusy || s.stale;
+      garmentTitle.textContent = garmentId.value ? 'Edit account clothing' : 'Add account clothing';
+      garmentSave.textContent = garmentId.value ? 'Save clothing changes' : 'Add clothing';
       list.replaceChildren(); preview.replaceChildren();
       recommendationDisclosure.replaceChildren(); recommendationResults.replaceChildren();
       recommendationPanel.hidden = !s.connected || !s.account || s.stale || s.busy;
@@ -243,7 +290,14 @@
         list.append(safe('h3', `Account wardrobe · revision ${s.account.revision}`));
         list.append(safe('p', `${s.account.garments.length} clothes · ${s.account.outfits.length} outfits`));
         const ul = document.createElement('ul');
-        for (const garment of s.account.garments) ul.append(safe('li', `${garment.name} · ${garment.color} · ${garment.category}`));
+        for (const garment of s.account.garments) {
+          const row = document.createElement('li');
+          const tags = garment.style_tags?.length ? ` · Style: ${garment.style_tags.join(', ')}` : ' · No style tags';
+          row.append(safe('span', `${garment.name} · ${garment.color} · ${garment.category}${tags}`));
+          const edit = safe('button', 'Edit'); edit.type = 'button'; edit.className = 'account-garment-edit'; edit.dataset.garmentId = garment.id;
+          edit.disabled = s.busy || s.recommendationBusy || s.stale;
+          row.append(edit); ul.append(row);
+        }
         for (const outfit of s.account.outfits) ul.append(safe('li', `Outfit: ${outfit.name}`));
         list.append(ul);
       } else if (s.connected && !s.busy) list.append(safe('p', 'No account wardrobe has been loaded yet.'));
@@ -311,6 +365,7 @@
       consent.disabled = s.recommendationBusy;
     }
     function disconnect() {
+      resetGarmentForm();
       controller?.destroy(); controller = null;
       consent.checked = false; occasion.value = '';
       const session = window.LifePlannerSessionProvider;
@@ -337,6 +392,39 @@
       }
     }
     load.addEventListener('click', () => { consent.checked = false; controller?.load().catch(() => {}); });
+    function resetGarmentForm() {
+      garmentForm.reset(); garmentId.value = ''; garmentAvailable.checked = true;
+      garmentCategory.value = 'top'; garmentOccasion.value = 'any';
+      garmentCancel.hidden = true; garmentTitle.textContent = 'Add account clothing'; garmentSave.textContent = 'Add clothing';
+    }
+    function editGarment(garment) {
+      garmentId.value = garment.id; garmentName.value = garment.name; garmentCategory.value = garment.category;
+      garmentColor.value = garment.color; garmentOccasion.value = garment.occasion;
+      garmentStyleTags.value = (garment.style_tags || []).join(', '); garmentAvailable.checked = garment.available;
+      garmentCancel.hidden = false; garmentTitle.textContent = 'Edit account clothing'; garmentSave.textContent = 'Save clothing changes';
+      garmentName.focus();
+    }
+    list.addEventListener('click', event => {
+      const button = event.target.closest('button.account-garment-edit');
+      if (!button || !controller) return;
+      const garment = controller.getState().account?.garments.find(item => item.id === button.dataset.garmentId);
+      if (garment) editGarment(garment);
+    });
+    garmentForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (!controller) return;
+      const D = window.Wardrobe;
+      let styleTags;
+      try { styleTags = D.parseStyleTags(garmentStyleTags.value); }
+      catch (error) {
+        status.textContent = error.message; status.dataset.error = 'true'; return;
+      }
+      const draft = { id: garmentId.value || undefined, name: garmentName.value.trim(),
+        category: garmentCategory.value, color: garmentColor.value.trim(), occasion: garmentOccasion.value,
+        available: garmentAvailable.checked, style_tags: styleTags };
+      if (await controller.saveGarment(draft)) resetGarmentForm();
+    });
+    garmentCancel.addEventListener('click', () => { resetGarmentForm(); status.textContent = 'Edit canceled. The account wardrobe is unchanged.'; status.dataset.error = 'false'; });
     importButton.addEventListener('click', () => controller?.prepareImport().catch(() => {}));
     cancel.addEventListener('click', () => controller?.cancelImport());
     confirm.addEventListener('click', () => $('account-wardrobe-dialog').showModal());
@@ -345,7 +433,7 @@
       $('account-wardrobe-dialog').close();
       await controller?.confirmImport();
     });
-    reload.addEventListener('click', () => { consent.checked = false; controller?.load().catch(() => {}); });
+    reload.addEventListener('click', () => { resetGarmentForm(); consent.checked = false; controller?.load().catch(() => {}); });
     occasion.addEventListener('change', () => controller && render(controller.getState()));
     consent.addEventListener('change', () => controller && render(controller.getState()));
     recommendationForm.addEventListener('submit', async event => {

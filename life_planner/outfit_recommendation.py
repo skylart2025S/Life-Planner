@@ -5,8 +5,9 @@ bounded set of candidates from an already owner-scoped wardrobe snapshot, then
 validates a ranker's candidate IDs against that exact snapshot revision.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
+import unicodedata
 from typing import Mapping, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -79,13 +80,13 @@ def _text(value, maximum: int, label: str) -> str:
 
 
 def _saved_color_preferences(snapshot) -> tuple[int, tuple[str, ...]]:
-    """Validate the saved wardrobe preference group and deduplicate colors.
+    """Validate saved preference fields and return only color data for the provider."""
+    revision, colors, _styles = _saved_wardrobe_preferences(snapshot)
+    return revision, colors
 
-    Storage permits a case-only duplicate to be saved, so collapse it here
-    before scoring. Keep the original strings for provenance/debugging; matching
-    uses their casefolded values. Styles are validated as part of the persisted
-    group but never used because garments have no style metadata.
-    """
+
+def _saved_wardrobe_preferences(snapshot) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
+    """Validate preference values using exact, case-folded duplicate semantics."""
     revision = getattr(snapshot, "revision", None)
     wardrobe = getattr(snapshot, "wardrobe", None)
     if type(revision) is not int or not 0 <= revision <= 2**63 - 1:
@@ -114,7 +115,38 @@ def _saved_color_preferences(snapshot) -> tuple[int, tuple[str, ...]]:
                 seen.add(folded)
                 unique.append(value)
         validated[key] = tuple(unique)
-    return revision, validated["preferred_colors"]
+    return revision, validated["preferred_colors"], validated["preferred_styles"]
+
+
+def _garment_style_tags(snapshot) -> dict[str, frozenset[str]]:
+    """Validate internal garment tags without adding them to ranker candidates."""
+    if (not isinstance(getattr(snapshot, "garments", None), (list, tuple))
+            or len(snapshot.garments) > 200):
+        raise InvalidRecommendation("Invalid wardrobe style snapshot")
+    result = {}
+    for garment in snapshot.garments:
+        if not isinstance(garment, Mapping):
+            raise InvalidRecommendation("Invalid wardrobe style snapshot")
+        identifier = garment.get("id")
+        tags = garment.get("style_tags", [])
+        if (type(identifier) is not str or not _ID.fullmatch(identifier)
+                or identifier in result or not isinstance(tags, list) or len(tags) > 10):
+            raise InvalidRecommendation("Invalid wardrobe style snapshot")
+        validated = set()
+        for tag in tags:
+            if (type(tag) is not str or not 1 <= len(tag) <= 40 or tag != tag.strip()
+                    or any(unicodedata.category(char) in {"Cc", "Cs"} for char in tag)):
+                raise InvalidRecommendation("Invalid wardrobe style snapshot")
+            try:
+                tag.encode("utf-8")
+            except UnicodeEncodeError:
+                raise InvalidRecommendation("Invalid wardrobe style snapshot") from None
+            folded = tag.casefold()
+            if folded in validated:
+                raise InvalidRecommendation("Invalid wardrobe style snapshot")
+            validated.add(folded)
+        result[identifier] = frozenset(validated)
+    return result
 
 
 def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str, preferences=None):
@@ -134,11 +166,14 @@ def build_outfit_candidates(snapshot: "WardrobeSnapshot", occasion: str, prefere
     if len(snapshot.garments) > 200 or len(snapshot.outfits) > 100:
         raise InvalidRecommendation("Wardrobe exceeds supported bounds")
 
+    _garment_style_tags(snapshot)
     garments = {}
     for garment in snapshot.garments:
         if not isinstance(garment, Mapping):
             raise InvalidRecommendation("Invalid garment")
-        if set(garment) != {"id", "name", "category", "color", "occasion", "available"}:
+        if (set(garment) not in (
+                {"id", "name", "category", "color", "occasion", "available"},
+                {"id", "name", "category", "color", "occasion", "available", "style_tags"})):
             raise InvalidRecommendation("Invalid garment fields")
         identifier = _text(garment["id"], 64, "garment ID")
         if not _ID.fullmatch(identifier) or identifier in garments:
@@ -270,3 +305,44 @@ def validate_outfit_selection(candidate_set: OutfitCandidateSet, selection: Mapp
         preference_revision,
         candidate_set.provenance,
     )
+
+
+def rank_selected_outfits_by_styles(recommendation: OutfitRecommendation,
+                                   wardrobe_snapshot: "WardrobeSnapshot",
+                                   preferences) -> OutfitRecommendation:
+    """Apply saved exact style matches *after* validating provider-selected IDs.
+
+    This operates on the selected shortlist only. Style tags and preferred styles
+    remain outside OutfitCandidateSet, so neither candidate order nor provider
+    request data can reveal them. Python's stable sort preserves provider order
+    for ties; empty preferences or untagged wardrobes preserve it exactly.
+    """
+    if not isinstance(recommendation, OutfitRecommendation):
+        raise InvalidRecommendation("Invalid validated outfit selection")
+    if preferences is None:
+        return recommendation
+    revision, _colors, preferred_styles = _saved_wardrobe_preferences(preferences)
+    if (recommendation.preference_revision is not None
+            and recommendation.preference_revision != revision):
+        raise InvalidRecommendation("Preferences changed; rebuild candidates")
+    if type(getattr(wardrobe_snapshot, "revision", None)) is not int:
+        raise InvalidRecommendation("Invalid wardrobe style snapshot")
+    if wardrobe_snapshot.revision != recommendation.wardrobe_revision:
+        raise InvalidRecommendation("Wardrobe changed; rebuild candidates")
+    if not preferred_styles or not recommendation.candidates:
+        return recommendation
+
+    tags_by_garment = _garment_style_tags(wardrobe_snapshot)
+    wanted = {style.casefold() for style in preferred_styles}
+    scores = {}
+    for candidate in recommendation.candidates:
+        candidate_tags = set()
+        for piece in candidate.items:
+            tags = tags_by_garment.get(piece.id)
+            if tags is None:
+                raise InvalidRecommendation("Selected outfit references an unknown garment")
+            candidate_tags.update(tags)
+        scores[candidate.id] = len(wanted & candidate_tags)
+
+    return replace(recommendation, candidates=tuple(
+        sorted(recommendation.candidates, key=lambda candidate: scores[candidate.id], reverse=True)))

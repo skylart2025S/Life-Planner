@@ -7,6 +7,7 @@
   const KEY = 'life-planner.wardrobe.v1';
   const CATEGORIES = ['top', 'bottom', 'one-piece', 'shoes', 'layer'];
   const OCCASIONS = ['casual', 'work', 'workout', 'any'];
+  const MAX_STYLE_TAGS = 10, MAX_STYLE_TAG_LENGTH = 40;
   const SLOTS = { top: 'top', bottom: 'bottom', onePiece: 'one-piece', shoes: 'shoes', layer: 'layer' };
   function fail(message) { throw new Error(message); }
   function object(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -14,14 +15,53 @@
     if (!object(value) || Object.keys(value).sort().join('|') !== keys.slice().sort().join('|')) fail('Invalid record fields.');
   }
   function text(value, max, label) {
-    if (typeof value !== 'string' || !value.trim() || value !== value.trim() || value.length > max || /[\u0000-\u001f\u007f]/.test(value)) fail(`${label} must contain 1–${max} characters, without control characters.`);
+    if (typeof value !== 'string' || !value.trim() || value !== value.trim() || value.length > max || /[\u0000-\u001f\u007f-\u009f]/.test(value)) fail(`${label} must contain 1–${max} characters, without control characters.`);
     return value;
+  }
+  // Python's casefold() is used by the service contract. Normalize common
+  // case-fold differences not covered by JS lowercasing (notably sharp-s,
+  // long s, ligatures, and final sigma). Do not compatibility-normalize:
+  // those distinctions remain meaningful to the service's exact style match.
+  function styleTagKey(value) {
+    return value.toLowerCase()
+      .replace(/\u00df/g, 'ss').replace(/\u03c2/g, '\u03c3').replace(/\u017f/g, 's')
+      .replace(/\ufb00/g, 'ff').replace(/\ufb01/g, 'fi').replace(/\ufb02/g, 'fl')
+      .replace(/\ufb03/g, 'ffi').replace(/\ufb04/g, 'ffl').replace(/\ufb05|\ufb06/g, 'st');
+  }
+  function validateStyleTags(tags) {
+    if (!Array.isArray(tags) || tags.length > MAX_STYLE_TAGS) fail(`Add no more than ${MAX_STYLE_TAGS} style tags.`);
+    const seen = new Set();
+    for (const tag of tags) {
+      text(tag, MAX_STYLE_TAG_LENGTH, 'Style tag');
+      const key = styleTagKey(tag);
+      if (seen.has(key)) fail('Style tags must be unique, ignoring case.');
+      seen.add(key);
+    }
+    return tags;
+  }
+  function parseStyleTags(value) {
+    if (typeof value !== 'string') fail('Style tags must be entered as comma-separated text.');
+    const tags = [], seen = new Set();
+    for (const raw of value.split(',')) {
+      const tag = raw.trim();
+      if (!tag) continue;
+      text(tag, MAX_STYLE_TAG_LENGTH, 'Style tag');
+      const key = styleTagKey(tag);
+      if (seen.has(key)) continue;
+      seen.add(key); tags.push(tag);
+      if (tags.length > MAX_STYLE_TAGS) fail(`Add no more than ${MAX_STYLE_TAGS} style tags.`);
+    }
+    return tags;
   }
   function id(value) { if (typeof value !== 'string' || !/^[a-zA-Z0-9-]{1,64}$/.test(value)) fail('Invalid record ID.'); }
   function validateGarment(g) {
-    exact(g, ['id', 'name', 'category', 'color', 'occasion', 'available']);
+    // `style_tags` was added after device wardrobes were already in use.
+    // Accept the old shape here and migrate it to [] when read from storage.
+    if (!object(g) || !(['available|category|color|id|name|occasion', 'available|category|color|id|name|occasion|style_tags']
+      .includes(Object.keys(g).sort().join('|')))) fail('Invalid record fields.');
     id(g.id); text(g.name, 80, 'Item name'); text(g.color, 40, 'Color');
     if (!CATEGORIES.includes(g.category) || !OCCASIONS.includes(g.occasion) || typeof g.available !== 'boolean') fail('Choose a valid category, occasion and availability.');
+    if (Object.hasOwn(g, 'style_tags')) validateStyleTags(g.style_tags);
     return g;
   }
   function validateOutfit(outfit, garments) {
@@ -131,7 +171,10 @@
       const token = raw();
       try {
         if (token !== null && token.length > 300000) fail('Saved data is too large.');
-        return { token, state: token === null ? empty() : validate(JSON.parse(token)) };
+        const parsed = token === null ? empty() : JSON.parse(token);
+        if (Array.isArray(parsed?.garments)) parsed.garments = parsed.garments.map(g =>
+          Object.hasOwn(g || {}, 'style_tags') ? g : { ...g, style_tags: [] });
+        return { token, state: validate(parsed) };
       } catch (_) {
         const error = new Error('Saved wardrobe data is unreadable or unsupported. It has not been changed. Clear this wardrobe only if you no longer need its saved items.');
         error.token = token; throw error;
@@ -154,5 +197,6 @@
     }
     return { read, write, clear };
   }
-  return { KEY, CATEGORIES, OCCASIONS, SLOTS, empty, validate, validateGarment, validateOutfit, updateGarment, deleteGarment, saveOutfit, suggestOutfits, createStore };
+  return { KEY, CATEGORIES, OCCASIONS, SLOTS, MAX_STYLE_TAGS, MAX_STYLE_TAG_LENGTH, empty, validate, validateGarment,
+    validateStyleTags, parseStyleTags, styleTagKey, validateOutfit, updateGarment, deleteGarment, saveOutfit, suggestOutfits, createStore };
 });

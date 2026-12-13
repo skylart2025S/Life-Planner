@@ -36,6 +36,7 @@ from life_planner.intent_handoff import persist_validated_move
 from life_planner.openai_intent import OpenAIIntentProvider
 from life_planner.outfit_recommendation import (InvalidRecommendation, MissingOutfitContext,
                                                  build_outfit_candidates,
+                                                 rank_selected_outfits_by_styles,
                                                  validate_outfit_selection)
 from life_planner.meal_recommendation import (IngredientSnapshot, RecipeSnapshot,
                                                InvalidMealRecommendation, MissingMealContext,
@@ -109,6 +110,11 @@ def _meal_snapshot_response(snapshot):
                             for ingredient in snapshot.ingredients],
             "cuisine": snapshot.cuisine,
             "dietary_tags": list(snapshot.dietary_tags)}
+
+
+def _wardrobe_garment_response(garment):
+    """Emit the strict current contract while upgrading legacy in-memory rows."""
+    return {**garment, "style_tags": garment.get("style_tags", [])}
 
 
 def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
@@ -415,7 +421,8 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
             raise APIError(400, "invalid_request", "Wardrobe does not accept query parameters")
         snapshot = storage_call("wardrobe_read", storage.read_wardrobe, user_id)
         return {"version": 1, "revision": snapshot.revision,
-                "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
+                "garments": [_wardrobe_garment_response(item) for item in snapshot.garments],
+                "outfits": list(snapshot.outfits)}
 
     @app.post("/v1/wardrobe/outfit-recommendations",
               response_model=OutfitRecommendationResponse | OutfitRecommendationClarificationResponse,
@@ -467,6 +474,10 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
                 "preference_revision": candidate_set.preference_revision,
                 "candidate_ids": candidate_ids,
             })
+            # Provider output is validated before any style-based local ordering.
+            # The private style snapshot is not part of candidate_set or response.
+            recommendation = rank_selected_outfits_by_styles(
+                recommendation, wardrobe, preferences)
         except Exception:
             raise APIError(503, "ai_unavailable",
                            "AI outfit recommendations are temporarily unavailable") from None
@@ -486,17 +497,29 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
                                   "name": piece.name, "color": piece.color}
                                  for piece in candidate.items]}
                       for candidate in recommendation.candidates]
+        if preferences.wardrobe["preferred_styles"]:
+            color_basis = ("using your saved preferred colors" if candidate_set.preferred_colors
+                           else "from your saved account wardrobe")
+            provenance = (
+                f"OpenAI ranked eligible outfits {color_basis}; the service then prioritized "
+                "exact saved style-tag matches locally. Style tags were not shared with OpenAI. "
+                "Review and select an outfit; nothing was added to a plan."
+            )
+        elif candidate_set.preferred_colors:
+            provenance = (
+                "OpenAI ranked eligible outfits from your saved account wardrobe using your saved preferred colors. "
+                "Review and select an outfit; nothing was added to a plan."
+            )
+        else:
+            provenance = (
+                "OpenAI ranked eligible outfits from your saved account wardrobe. No preferred colors are saved. "
+                "Review and select an outfit; nothing was added to a plan."
+            )
         return {"type": "recommendations",
                 "wardrobe_revision": recommendation.wardrobe_revision,
                 "preference_revision": recommendation.preference_revision,
                 "candidates": candidates,
-                "provenance": (
-                    "OpenAI ranked eligible outfits from your saved account wardrobe using your saved preferred colors. "
-                    "Review and select an outfit; nothing was added to a plan."
-                    if candidate_set.preferred_colors else
-                    "OpenAI ranked eligible outfits from your saved account wardrobe. No preferred colors are saved. "
-                    "Review and select an outfit; nothing was added to a plan."
-                )}
+                "provenance": provenance}
 
     @app.put("/v1/wardrobe", response_model=WardrobeResponse,
              description="Atomically replace the authenticated owner's wardrobe if the supplied revision matches.",
@@ -508,14 +531,16 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
         try:
             snapshot = storage_call("wardrobe_put", storage.put_wardrobe, user_id,
                                     body.expected_revision,
-                                    [garment.model_dump() for garment in body.garments],
+                                    [garment.model_dump(exclude_defaults=True)
+                                     for garment in body.garments],
                                     [{**outfit.model_dump(), "items": dict(outfit.items)}
                                      for outfit in body.outfits])
         except StaleWardrobeError:
             raise APIError(409, "wardrobe_conflict",
                            "The wardrobe changed. Reload before saving again") from None
         return {"version": 1, "revision": snapshot.revision,
-                "garments": list(snapshot.garments), "outfits": list(snapshot.outfits)}
+                "garments": [_wardrobe_garment_response(item) for item in snapshot.garments],
+                "outfits": list(snapshot.outfits)}
 
     @app.get("/v1/preferences", response_model=PreferencesResponse,
              description="Read only explicitly saved preferences for the authenticated owner.")

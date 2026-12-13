@@ -62,10 +62,31 @@
       <div id="account-wardrobe-controls" hidden>
         <div class="account-actions"><button id="account-wardrobe-load" class="primary" type="button">Load account wardrobe</button><button id="account-wardrobe-reload" type="button" hidden>Reload account wardrobe</button></div>
         <p id="account-wardrobe-status" role="status" aria-live="polite"></p>
+        <section id="account-garment-editor" class="account-garment-editor" aria-labelledby="account-garment-editor-title" hidden>
+          <h3 id="account-garment-editor-title">Add account clothing</h3>
+          <p>Style tags are private to your account wardrobe. They are not shared with OpenAI. Add up to 10 comma-separated tags, such as “minimal, linen”.</p>
+          <form id="account-garment-form">
+            <input id="account-garment-id" type="hidden">
+            <fieldset id="account-garment-fields">
+              <label for="account-garment-name">Clothing name</label><input id="account-garment-name" maxlength="80" required autocomplete="off">
+              <label for="account-garment-category">Category</label><select id="account-garment-category" required>
+                <option value="top">Top</option><option value="bottom">Bottom</option><option value="one-piece">One piece</option><option value="shoes">Shoes</option><option value="layer">Layer</option>
+              </select>
+              <label for="account-garment-color">Color</label><input id="account-garment-color" maxlength="40" required autocomplete="off">
+              <label for="account-garment-occasion">Occasion</label><select id="account-garment-occasion" required>
+                <option value="any">Any occasion</option><option value="casual">Casual</option><option value="work">Work</option><option value="workout">Workout</option>
+              </select>
+              <label for="account-garment-style-tags">Style tags (optional)</label><input id="account-garment-style-tags" maxlength="410" autocomplete="off" aria-describedby="account-garment-style-help">
+              <span id="account-garment-style-help" class="helper">Comma-separated; up to 10 tags, 40 characters each. Duplicate tags are combined.</span>
+              <label class="account-garment-available"><input id="account-garment-available" type="checkbox" checked> Available to wear</label>
+              <div class="account-actions"><button id="account-garment-save" class="primary" type="submit">Add clothing</button><button id="account-garment-cancel" type="button" hidden>Cancel edit</button></div>
+            </fieldset>
+          </form>
+        </section>
         <div id="account-wardrobe-list" aria-label="Account wardrobe items"></div>
         <section id="account-outfit-recommendations" class="account-ai-recommendations" aria-labelledby="account-ai-title" hidden>
           <h3 id="account-ai-title">AI outfit recommendations</h3>
-          <p>With your permission for each request, the app sends the selected occasion to its server. If eligible saved outfits exist, the server sends OpenAI their opaque outfit IDs (so a result can be matched to your saved outfits), outfit and garment names, categories and colors, plus your saved preferred colors, for ranking. If none are eligible, it can return a clarification without sending wardrobe details to OpenAI. A recommendation request may incur OpenAI usage charges. Your device wardrobe and plan or calendar events are not sent. Recommendations are for review only; nothing is saved, changed, or attached.</p>
+          <p>With your permission for each request, the app sends the selected occasion to its server. If eligible saved outfits exist, the server sends OpenAI their opaque outfit IDs (so a result can be matched to your saved outfits), outfit and garment names, categories and colors, plus your saved preferred colors, for ranking. If none are eligible, it can return a clarification without sending wardrobe details to OpenAI. Account garment style tags are not sent to OpenAI. Saved preferred styles are used only by the service to reorder the provider-selected shortlist after ranking; they are not sent to OpenAI. A recommendation request may incur OpenAI usage charges. Your device wardrobe and plan or calendar events are not sent. Recommendations are for review only; nothing is saved, changed, or attached.</p>
           <form id="account-ai-form">
             <label for="account-ai-occasion">Occasion</label>
             <select id="account-ai-occasion" required>
