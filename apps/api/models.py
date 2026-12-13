@@ -65,6 +65,37 @@ class CreatePlan(StrictModel):
     items: Annotated[list[ItemInput], Field(max_length=500)]
 
 
+class AddPlanItemInput(StrictModel):
+    """One complete root item; fields are mandatory and cannot carry snapshots."""
+
+    id: Identifier
+    title: Annotated[str, Field(strict=True, min_length=1, max_length=200)]
+    kind: Annotated[str, Field(strict=True, min_length=1, max_length=32)]
+    start: Timestamp
+    end: Timestamp
+    linked_to: None
+    fixed: StrictBool
+
+    @field_validator("title", "kind")
+    @classmethod
+    def database_text(cls, value):
+        if "\x00" in value:
+            raise ValueError("Text cannot contain NUL")
+        return value
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.end <= self.start:
+            raise ValueError("End must follow start")
+        return self
+
+
+class AddPlanItemProposalRequest(StrictModel):
+    type: Literal["add_item"]
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    item: AddPlanItemInput
+
+
 class MoveRequest(StrictModel):
     type: Literal["move_item"]
     item_id: Identifier
@@ -199,15 +230,15 @@ class PlanListResponse(StrictModel):
 
 
 class ChangeResponse(StrictModel):
-    before: ItemResponse
-    after: ItemResponse
+    before: ItemResponse | None
+    after: ItemResponse | None
 
 
 class PlanHistoryEntryResponse(StrictModel):
     proposal_id: Identifier
     applied_revision: Annotated[int, Field(strict=True, ge=1)]
     created_at: datetime
-    proposal_type: Literal["move", "outfit_attachment", "meal_attachment", "undo"]
+    proposal_type: Literal["move", "outfit_attachment", "meal_attachment", "item_add", "undo"]
     change_count: Annotated[int, Field(strict=True, ge=1, le=500)]
     undoable: StrictBool
 

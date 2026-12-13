@@ -59,8 +59,15 @@ class PlanItem:
 
 @dataclass(frozen=True)
 class Change:
-    before: PlanItem
-    after: PlanItem
+    before: PlanItem | None
+    after: PlanItem | None
+
+    def __post_init__(self):
+        if self.before is None and self.after is None:
+            raise ValueError("A change must contain a before or after item")
+        if (self.before is not None and self.after is not None
+                and self.before.id != self.after.id):
+            raise ValueError("A change must preserve the item ID")
 
 
 @dataclass(frozen=True)
@@ -111,13 +118,64 @@ class Planner:
         return self.items
 
     def _validate_changes(self, changes: tuple[Change, ...]):
-        moving = {change.before.id for change in changes}
-        unchanged = [item for item in self.items if item.id not in moving]
-        moved = [change.after for change in changes]
-        for index, item in enumerate(moved):
-            for other in unchanged + moved[index + 1:]:
+        if not isinstance(changes, tuple) or not changes:
+            raise ValueError("At least one change is required")
+        current = self._items
+        affected_ids = set()
+        before_ids = set()
+        after_items = []
+        for change in changes:
+            if not isinstance(change, Change):
+                raise ValueError("Invalid change")
+            before, after = change.before, change.after
+            identifier = before.id if before is not None else after.id
+            if identifier in affected_ids:
+                raise ValueError("An item may only appear once in a change")
+            affected_ids.add(identifier)
+            if before is not None:
+                before_ids.add(before.id)
+                if current.get(before.id) != before:
+                    raise ValueError("The item changed before this proposal was applied")
+            if after is None:
+                # Only a root can be removed; deleting a parent with dependents
+                # would invalidate the remaining plan.
+                if any(item.linked_to == before.id for item in self.items):
+                    raise ValueError("An item with linked preparations cannot be removed")
+            else:
+                if after.user_id != self._user_id:
+                    raise PermissionError("Plan ownership mismatch")
+                if before is None and after.id in current:
+                    raise ValueError("A new item ID must be unused")
+                if before is None and after.linked_to is not None:
+                    raise ValueError("A new item must be a root item")
+                after_items.append(after)
+
+        unchanged = [item for item in self.items if item.id not in before_ids]
+        for index, item in enumerate(after_items):
+            for other in unchanged + after_items[index + 1:]:
                 if utc(item.start) < utc(other.end) and utc(other.start) < utc(item.end):
                     raise ValueError(f"Schedule conflict between {item.id} and {other.id}")
+
+    def propose_add_item(self, user_id: str, item: PlanItem, *,
+                         expected_revision: int | None = None) -> Proposal:
+        """Create an inert proposal for one new, conflict-free root item."""
+        self._authorize(user_id)
+        if (expected_revision is not None
+                and (type(expected_revision) is not int or expected_revision != self.revision)):
+            raise ValueError("Stale proposal; generate a fresh proposal")
+        if not isinstance(item, PlanItem) or item.user_id != self._user_id:
+            raise PermissionError("Plan ownership mismatch")
+        if len(self._items) >= 500:
+            raise ValueError("A plan may contain at most 500 items")
+        if (item.linked_to is not None or item.outfit_snapshot is not None
+                or item.meal_snapshot is not None):
+            raise ValueError("A new item must be an unlinked root without snapshots")
+        changes = (Change(None, item),)
+        self._validate_changes(changes)
+        proposal = Proposal(str(uuid4()), user_id, self.revision, changes,
+                            "Add one root item after explicit confirmation.")
+        self._proposals[proposal.id] = proposal
+        return proposal
 
     def propose_move(self, user_id: str, item_id: str, new_start: datetime) -> Proposal:
         self._authorize(user_id)
@@ -148,7 +206,10 @@ class Planner:
         self._validate_changes(proposal.changes)
         updated = dict(self._items)
         for change in proposal.changes:
-            updated[change.after.id] = change.after
+            if change.after is None:
+                del updated[change.before.id]
+            else:
+                updated[change.after.id] = change.after
         self._items = updated
         self._revision += 1
         self._applied[proposal_id] = self.revision
