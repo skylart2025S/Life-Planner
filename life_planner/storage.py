@@ -1423,7 +1423,8 @@ class PostgresPlanner:
                     raise ValueError("Invalid persisted item-add history")
                 current = current_by_id.get(change.after.id)
                 if current is None or current != change.after:
-                    raise ValueError("Persisted change does not match the current plan")
+                    raise UndoConflictError(
+                        "The added item changed before undo")
                 inverse.append(Change(current, None))
             else:
                 if change.before is None or change.after is None:

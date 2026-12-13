@@ -120,13 +120,19 @@ class PlanItemAddApiTests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual(201, preview.status_code, preview.text)
         proposal = preview.json()
         self.assertEqual(0, proposal["base_revision"])
-        self.assertEqual([{"before": None,
-                           "after": {"id": "added", "title": "Library", "kind": "event",
-                                     "start": "2026-12-12T14:00:00+00:00",
-                                     "end": "2026-12-12T15:00:00+00:00",
-                                     "linked_to": None, "fixed": False,
-                                     "outfit_snapshot": None, "meal_snapshot": None}}],
-                         proposal["changes"])
+        self.assertEqual(1, len(proposal["changes"]))
+        change = proposal["changes"][0]
+        self.assertIsNone(change["before"])
+        added = change["after"]
+        self.assertEqual({"id": "added", "title": "Library", "kind": "event",
+                          "linked_to": None, "fixed": False,
+                          "outfit_snapshot": None, "meal_snapshot": None},
+                         {key: value for key, value in added.items()
+                          if key not in ("start", "end")})
+        self.assertEqual(datetime.fromisoformat("2026-12-12T14:00:00+00:00"),
+                         datetime.fromisoformat(added["start"].replace("Z", "+00:00")))
+        self.assertEqual(datetime.fromisoformat("2026-12-12T15:00:00+00:00"),
+                         datetime.fromisoformat(added["end"].replace("Z", "+00:00")))
         after_preview = self.effects()
         for table in ("lp_plans", "lp_items", "lp_changes", "lp_receipts", "lp_outbox"):
             self.assertEqual(before[table], after_preview[table])
@@ -239,6 +245,19 @@ class PlanItemAddApiTests(SignedIdentityFixture, unittest.TestCase):
         self.assertEqual(200, self.apply(preview["proposal_id"], "add").status_code)
         with self.psycopg.connect(self.dsn) as connection:
             connection.execute("UPDATE lp_items SET title = 'Changed elsewhere' "
+                               "WHERE user_id = %s AND plan_id = %s AND item_id = 'added'",
+                               (self.owner_id, PLAN_ID))
+        before = self.effects()
+        undo = self.client.post(f"{PLAN_URL}/undo", headers=self.alice, json={})
+        self.assertEqual(409, undo.status_code, undo.text)
+        self.assertEqual(before, self.effects())
+
+    def test_add_undo_fails_closed_if_created_item_is_missing(self):
+        self.create_plan()
+        preview = self.propose().json()
+        self.assertEqual(200, self.apply(preview["proposal_id"], "add").status_code)
+        with self.psycopg.connect(self.dsn) as connection:
+            connection.execute("DELETE FROM lp_items "
                                "WHERE user_id = %s AND plan_id = %s AND item_id = 'added'",
                                (self.owner_id, PLAN_ID))
         before = self.effects()
