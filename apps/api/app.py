@@ -27,6 +27,7 @@ from apps.api.models import (AddPlanItemProposalRequest, ApplyRequest, ApplyResp
                              OutfitRecommendationClarificationResponse,
                              PantryPutRequest, PantryResponse, WardrobePutRequest,
                              WardrobeResponse, RecipesPutRequest, RecipesResponse,
+                             RoutinesPutRequest, RoutinesResponse,
                              MealCandidateRequest, MealCandidatesResponse,
                              MealRankingRequest, MealRankingResponse,
                              MealCandidateClarificationResponse, parse_time)
@@ -47,7 +48,8 @@ from life_planner.planning import PlanItem, utc
 from life_planner.storage import (PostgresPlanner, StaleProposalError,
                                   StalePantryError, StalePreferencesError,
                                   StaleWardrobeError, StaleRecipesError,
-                                  UndoConflictError)
+                                  StaleRoutinesError, UndoConflictError,
+                                  _validate_weekly_routines)
 
 
 ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTERN)]
@@ -567,6 +569,38 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
                            "Preferences changed. Reload before saving again") from None
         return {"revision": snapshot.revision, "meal": snapshot.meal,
                 "wardrobe": snapshot.wardrobe}
+
+    @app.get("/v1/routines", response_model=RoutinesResponse,
+             description="Read only the authenticated owner's saved weekly routine definitions. "
+                         "This does not generate plan items, call an AI provider, or sync an external calendar.")
+    def read_routines(request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Routines do not accept query parameters")
+        snapshot = storage_call("routines_read", storage.read_routines, user_id)
+        return {"version": 1, "revision": snapshot.revision,
+                "routines": list(snapshot.routines)}
+
+    @app.put("/v1/routines", response_model=RoutinesResponse,
+             responses={409: {"model": ErrorResponse}},
+             description="Atomically replace the authenticated owner's complete weekly routine definitions "
+                         "at an expected revision. DST choices must match the rule's current wall-time options. "
+                         "No plan occurrences are generated and no external service is contacted.")
+    def write_routines(body: RoutinesPutRequest, request: Request,
+                       user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Routines do not accept query parameters")
+        try:
+            routines = _validate_weekly_routines(
+                [routine.model_dump(mode="json") for routine in body.routines])
+            snapshot = storage_call("routines_put", storage.put_routines, user_id,
+                                    body.expected_revision, routines)
+        except StaleRoutinesError:
+            raise APIError(409, "routines_conflict",
+                           "Weekly routines changed. Reload before saving again") from None
+        except ValueError:
+            raise APIError(400, "invalid_request", "Invalid weekly routine snapshot") from None
+        return {"version": 1, "revision": snapshot.revision,
+                "routines": list(snapshot.routines)}
 
     @app.get("/v1/pantry", response_model=PantryResponse,
              description="Read only explicit pantry facts saved for the authenticated owner.")

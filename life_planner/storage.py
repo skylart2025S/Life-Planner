@@ -7,12 +7,14 @@ The database role and DSN are trusted deployment configuration, not user input.
 """
 
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
+import json
 from pathlib import Path
 import re
 import unicodedata
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from life_planner.planning import (Change, MealSnapshot, MealSnapshotIngredient,
                                    PlanItem, Planner, Proposal, utc)
@@ -101,6 +103,12 @@ class RecipeCatalogSnapshot:
 
 
 @dataclass(frozen=True)
+class WeeklyRoutineSnapshot:
+    revision: int
+    routines: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
 class MealCandidateContext:
     pantry: PantrySnapshot
     preferences: PreferencesSnapshot
@@ -131,6 +139,10 @@ class StalePantryError(ValueError):
     """The pantry changed after the caller read its current revision."""
 
 
+class StaleRoutinesError(ValueError):
+    """The account routines changed after the caller read their revision."""
+
+
 class StaleRecipesError(ValueError):
     """The account recipes changed after the caller read their current revision."""
 
@@ -146,6 +158,201 @@ _PLAN_ITEM_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _WARDROBE_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
 _WARDROBE_CATEGORIES = frozenset(("top", "bottom", "one-piece", "shoes", "layer"))
 _WARDROBE_OCCASIONS = frozenset(("casual", "work", "workout", "any"))
+_ROUTINE_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
+_ROUTINE_KINDS = frozenset(("workout", "study", "meal", "clothing", "personal"))
+_ROUTINE_DATE_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
+_ROUTINE_TIME_PATTERN = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
+_ROUTINE_INSTANT_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
+_MAX_ACCOUNT_ROUTINES = 100
+_MAX_ROUTINE_OCCURRENCES = 256
+_MAX_ACTIVE_ROUTINE_OCCURRENCES = 500
+_MAX_ROUTINE_SNAPSHOT_BYTES = 500_000
+
+
+def _routine_date(value, label: str) -> date:
+    if type(value) is not str or _ROUTINE_DATE_PATTERN.fullmatch(value) is None:
+        raise ValueError(f"Invalid routine {label}")
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"Invalid routine {label}") from None
+    if parsed.isoformat() != value or not 2000 <= parsed.year <= 2100:
+        raise ValueError(f"Invalid routine {label}")
+    return parsed
+
+
+def _routine_instant_text(value: datetime) -> str:
+    utc_value = value.astimezone(timezone.utc)
+    return utc_value.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _routine_dst_options(rule: dict, date_value: date) -> tuple[set[str], bool]:
+    """Return explicit gap/fold instants; a normal wall time has no choices."""
+    try:
+        zone = ZoneInfo(rule["timeZone"])
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        raise ValueError("Invalid routine timezone") from None
+    hour, minute = (int(value) for value in rule["localStartTime"].split(":"))
+    wall = datetime(date_value.year, date_value.month, date_value.day, hour, minute)
+    candidates, in_range, shifted, shifted_in_range = set(), set(), set(), set()
+    for fold in (0, 1):
+        instant = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+        round_trip = instant.astimezone(zone).replace(tzinfo=None)
+        instant_text = _routine_instant_text(instant)
+        if round_trip == wall:
+            candidates.add(instant_text)
+            if 2000 <= instant.year <= 2100:
+                in_range.add(instant_text)
+        else:
+            shifted.add(instant_text)
+            if 2000 <= instant.year <= 2100:
+                shifted_in_range.add(instant_text)
+    if candidates:
+        # Ordinary local times produce the same instant for both folds and may
+        # not carry an invented resolution. Ambiguous folds have two options.
+        if len(candidates) > 1:
+            return in_range, True
+        return (in_range, False) if in_range else (set(), True)
+    # For a gap, fold=0/1 map to the explicit shift-forward/backward options
+    # produced by the device RecurrenceDomain. The client cannot assert either.
+    if len(shifted) != len(shifted_in_range):
+        return set(), True
+    return shifted_in_range, bool(shifted)
+
+
+def _validate_weekly_routines(value) -> list[dict]:
+    """Strictly validate the account-backed version-1 device routine shape."""
+    if type(value) is not list or len(value) > _MAX_ACCOUNT_ROUTINES:
+        raise ValueError("Routine collection supports at most 100 routines")
+    result, routine_ids = [], set()
+    active_resolved = 0
+    for item in value:
+        if type(item) is not dict or set(item) != {"rule", "paused", "choices", "skippedDates"}:
+            raise ValueError("Invalid weekly routine fields")
+        rule = item["rule"]
+        rule_keys = {"id", "title", "kind", "timeZone", "startDate", "endDate",
+                     "localStartTime", "durationMinutes", "weekdays"}
+        if type(rule) is not dict or set(rule) != rule_keys:
+            raise ValueError("Invalid weekly rule fields")
+        identifier = rule["id"]
+        if (type(identifier) is not str or _ROUTINE_ID_PATTERN.fullmatch(identifier) is None
+                or identifier in routine_ids):
+            raise ValueError("Duplicate or invalid routine ID")
+        title = rule["title"]
+        if (type(title) is not str or not 1 <= len(title) <= 200 or not title.strip()
+                or title != title.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in title)):
+            raise ValueError("Invalid routine title")
+        try:
+            title.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Invalid routine title") from None
+        if type(rule["kind"]) is not str or rule["kind"] not in _ROUTINE_KINDS:
+            raise ValueError("Invalid routine kind")
+        zone_name = rule["timeZone"]
+        if (type(zone_name) is not str or len(zone_name) > 128
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in zone_name)
+                or not (zone_name == "UTC" or "/" in zone_name)):
+            raise ValueError("Invalid routine timezone")
+        try:
+            ZoneInfo(zone_name)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("Invalid routine timezone") from None
+        start = _routine_date(rule["startDate"], "start date")
+        end = _routine_date(rule["endDate"], "end date")
+        if end < start or (end - start).days >= 366:
+            raise ValueError("Routine date range cannot exceed 366 days")
+        if type(rule["localStartTime"]) is not str or _ROUTINE_TIME_PATTERN.fullmatch(rule["localStartTime"]) is None:
+            raise ValueError("Invalid routine local time")
+        duration = rule["durationMinutes"]
+        if type(duration) is not int or not 1 <= duration <= 1440:
+            raise ValueError("Invalid routine duration")
+        weekdays = rule["weekdays"]
+        if (type(weekdays) is not list or not 1 <= len(weekdays) <= 7
+                or any(type(day) is not int or not 0 <= day <= 6 for day in weekdays)
+                or len(set(weekdays)) != len(weekdays)):
+            raise ValueError("Invalid routine weekdays")
+        weekdays = sorted(weekdays)
+        if type(item["paused"]) is not bool:
+            raise ValueError("Invalid routine pause state")
+
+        skipped_input = item["skippedDates"]
+        if type(skipped_input) is not list or len(skipped_input) > 366:
+            raise ValueError("A routine can have no more than 366 skipped dates")
+        skipped_dates = set()
+        for text in skipped_input:
+            skipped = _routine_date(text, "skipped date")
+            if (skipped < start or skipped > end or (skipped.weekday() + 1) % 7 not in weekdays
+                    or text in skipped_dates):
+                raise ValueError("Invalid or duplicate skipped routine date")
+            skipped_dates.add(text)
+
+        # Keep active rules within the browser v1 recurrence domain's per-rule
+        # expansion bound. That domain expands unresolved DST dates as well,
+        # so count all generated dates before resolution/choices. Device state
+        # validation exempts paused rules; preserve that round-trip behavior.
+        if not item["paused"]:
+            generated_count = 0
+            day = start
+            while day <= end:
+                if ((day.weekday() + 1) % 7 in weekdays
+                        and day.isoformat() not in skipped_dates):
+                    generated_count += 1
+                    if generated_count > _MAX_ROUTINE_OCCURRENCES:
+                        raise ValueError("Active routine rule exceeds 256 generated occurrences")
+                day += timedelta(days=1)
+
+        choices_input = item["choices"]
+        if type(choices_input) is not list or len(choices_input) > 366:
+            raise ValueError("A routine can have no more than 366 DST choices")
+        choices_by_date, choices = {}, []
+        normalized_rule = {**rule, "weekdays": weekdays}
+        for choice in choices_input:
+            if type(choice) is not dict or set(choice) != {"date", "instant"}:
+                raise ValueError("Invalid routine DST choice")
+            choice_date = _routine_date(choice["date"], "DST choice date")
+            instant = choice["instant"]
+            if (choice_date < start or choice_date > end or (choice_date.weekday() + 1) % 7 not in weekdays
+                    or type(instant) is not str or _ROUTINE_INSTANT_PATTERN.fullmatch(instant) is None
+                    or choice["date"] in choices_by_date):
+                raise ValueError("Invalid or duplicate routine DST choice")
+            try:
+                parsed_instant = datetime.strptime(instant, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                    tzinfo=timezone.utc)
+            except ValueError:
+                raise ValueError("Invalid routine DST choice instant") from None
+            if not 2000 <= parsed_instant.year <= 2100:
+                raise ValueError("Routine DST choice instant is outside the supported range")
+            allowed, unresolved = _routine_dst_options(normalized_rule, choice_date)
+            if not unresolved or instant not in allowed:
+                raise ValueError("Routine DST choice is not a valid option for its local time")
+            choices_by_date[choice["date"]] = instant
+            choices.append({"date": choice["date"], "instant": instant})
+
+        normalized = {"rule": normalized_rule, "paused": item["paused"],
+                      "choices": choices, "skippedDates": sorted(skipped_dates)}
+        if not item["paused"]:
+            day = start
+            while day <= end:
+                date_text = day.isoformat()
+                # Python Monday=0, device Sunday=0.
+                weekday = (day.weekday() + 1) % 7
+                if weekday in weekdays and date_text not in skipped_dates:
+                    allowed, unresolved = _routine_dst_options(normalized_rule, day)
+                    if not unresolved or choices_by_date.get(date_text) in allowed:
+                        active_resolved += 1
+                        if active_resolved > _MAX_ACTIVE_ROUTINE_OCCURRENCES:
+                            raise ValueError("Routine collection exceeds 500 active resolved occurrences")
+                day += timedelta(days=1)
+        routine_ids.add(identifier)
+        result.append(normalized)
+    try:
+        encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, UnicodeEncodeError):
+        raise ValueError("Invalid routine collection") from None
+    if len(encoded) > _MAX_ROUTINE_SNAPSHOT_BYTES:
+        raise ValueError("Routine collection exceeds 500 KB")
+    return result
 
 
 def _validate_wardrobe_style_tags(value) -> list[str]:
@@ -848,6 +1055,39 @@ class PostgresPlanner:
                 SET revision = %s, recipes = %s WHERE user_id = %s""",
                 (updated_revision, _jsonb(recipes), user_id))
         return RecipeCatalogSnapshot(updated_revision, tuple(recipes))
+
+    def read_routines(self, user_id: str) -> WeeklyRoutineSnapshot:
+        """Read only one authenticated owner's persisted weekly rules."""
+        _required(user_id, "User ID")
+        with self._connect() as connection:
+            connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = connection.execute("""SELECT revision, routines
+                FROM lp_account_weekly_routines WHERE user_id = %s""", (user_id,)).fetchone()
+            if row is None:
+                return WeeklyRoutineSnapshot(0, ())
+            routines = _validate_weekly_routines(row["routines"])
+            return WeeklyRoutineSnapshot(row["revision"], tuple(routines))
+
+    def put_routines(self, user_id: str, expected_revision: int,
+                     routines: list[dict]) -> WeeklyRoutineSnapshot:
+        """Atomically replace one owner's weekly rules after a revision check."""
+        _required(user_id, "User ID")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 2:
+            raise ValueError("Invalid routine revision")
+        routines = _validate_weekly_routines(routines)
+        with self._connect() as connection:
+            connection.execute("""INSERT INTO lp_account_weekly_routines (user_id, revision)
+                VALUES (%s, 0) ON CONFLICT (user_id) DO NOTHING""", (user_id,))
+            row = connection.execute("""SELECT revision FROM lp_account_weekly_routines
+                WHERE user_id = %s FOR UPDATE""", (user_id,)).fetchone()
+            revision = row["revision"]
+            if revision != expected_revision:
+                raise StaleRoutinesError("Stale routines; reload before saving")
+            updated_revision = revision + 1
+            connection.execute("""UPDATE lp_account_weekly_routines
+                SET revision = %s, routines = %s WHERE user_id = %s""",
+                (updated_revision, _jsonb(routines), user_id))
+        return WeeklyRoutineSnapshot(updated_revision, tuple(routines))
 
     def read_meal_candidate_context(self, user_id: str) -> MealCandidateContext:
         """Read pantry, saved preferences, and recipes in one owner-scoped snapshot."""
