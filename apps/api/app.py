@@ -14,7 +14,8 @@ from apps.api.auth import InvalidToken, TokenVerifier
 from apps.api.config import Settings
 from apps.api.errors import APIError, error_response, storage_call
 from apps.api.middleware import RequestBoundsMiddleware
-from apps.api.models import (ApplyRequest, ApplyResponse, ChatClarificationResponse,
+from apps.api.models import (AddPlanItemProposalRequest, ApplyRequest, ApplyResponse,
+                             ChatClarificationResponse,
                              AttachOutfitRequest, OutfitAttachmentResponse,
                              AttachMealRequest, MealAttachmentResponse,
                              ChatIntentRequest, ChatIntentResponse, ChatProposalResponse,
@@ -52,6 +53,8 @@ ResourceID = Annotated[str, Path(min_length=1, max_length=128, pattern=ID_PATTER
 
 
 def _item_response(item):
+    if item is None:
+        return None
     return {"id": item.id, "title": item.title, "kind": item.kind,
             "start": utc(item.start), "end": utc(item.end), "linked_to": item.linked_to,
             "fixed": item.fixed,
@@ -289,6 +292,36 @@ def create_app(settings: Settings, *, intent_provider=None, outfit_ranker=None,
         return {"plan_id": plan_id, "proposal_id": proposal.id, "base_revision": proposal.base_revision,
                 "changes": [{"before": _item_response(change.before), "after": _item_response(change.after)}
                             for change in proposal.changes], "explanation": proposal.explanation}
+
+    @app.post("/v1/plans/{plan_id}/proposals/items", status_code=201,
+              response_model=ProposalResponse,
+              description="Create an inert preview for adding one root calendar item. The item is "
+                          "stored only after the user confirms through the normal apply endpoint.")
+    def propose_add_item(plan_id: ResourceID, body: AddPlanItemProposalRequest,
+                         request: Request, user_id: str = Depends(owner)):
+        if request.query_params:
+            raise APIError(400, "invalid_request", "Item proposals do not accept query parameters")
+        item = PlanItem(id=body.item.id, user_id=user_id, title=body.item.title,
+                        kind=body.item.kind, start=body.item.start, end=body.item.end,
+                        linked_to=body.item.linked_to, fixed=body.item.fixed)
+        try:
+            proposal = storage_call(
+                "propose", storage.propose_add_item, user_id, plan_id, item,
+                expected_revision=body.expected_revision)
+        except StaleProposalError:
+            raise APIError(409, "plan_conflict",
+                           "The plan changed. Reload before adding an item") from None
+        except ValueError as error:
+            if str(error).startswith("Schedule conflict between "):
+                raise APIError(409, "plan_conflict",
+                               "The item conflicts with the current schedule") from None
+            raise APIError(400, "invalid_request", "Invalid calendar item") from None
+        return {"plan_id": plan_id, "proposal_id": proposal.id,
+                "base_revision": proposal.base_revision,
+                "changes": [{"before": _item_response(change.before),
+                             "after": _item_response(change.after)}
+                            for change in proposal.changes],
+                "explanation": proposal.explanation}
 
     @app.post("/v1/plans/{plan_id}/proposals/{proposal_id}/apply", response_model=ApplyResponse)
     def apply(plan_id: ResourceID, proposal_id: ResourceID, body: ApplyRequest,

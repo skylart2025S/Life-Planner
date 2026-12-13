@@ -142,6 +142,7 @@ _EMPTY_MEAL_PREFERENCES = {
 _EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
 _PANTRY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _RECIPE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PLAN_ITEM_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 
 def _normalize_pantry_name(value: str) -> str:
@@ -474,7 +475,8 @@ def _encode_item(item: PlanItem) -> dict:
 
 
 def _encode_changes(changes: tuple[Change, ...]) -> list[dict]:
-    return [{"before": _encode_item(change.before), "after": _encode_item(change.after)}
+    return [{"before": _encode_item(change.before) if change.before is not None else None,
+             "after": _encode_item(change.after) if change.after is not None else None}
             for change in changes]
 
 
@@ -486,30 +488,59 @@ def _decode_item(value: dict) -> PlanItem:
                        "meal_snapshot": _decode_meal_snapshot(value.get("meal_snapshot"))})
 
 
-def _decode_changes(value, *, owner: str | None = None) -> tuple[Change, ...]:
+def _decode_changes(value, *, owner: str | None = None,
+                    proposal_type: str | None = None) -> tuple[Change, ...]:
     try:
         if type(value) is not list or not 1 <= len(value) <= 500:
             raise ValueError("Invalid persisted changes")
-        changes = tuple(Change(_decode_item(entry["before"]), _decode_item(entry["after"]))
-                        for entry in value
-                        if type(entry) is dict and set(entry) == {"before", "after"})
-        if len(changes) != len(value):
-            raise ValueError("Invalid persisted changes")
+        if proposal_type is not None and proposal_type not in (
+                "move", "outfit_attachment", "meal_attachment", "item_add", "undo"):
+            raise ValueError("Invalid persisted proposal type")
+        decoded = []
+        for entry in value:
+            if type(entry) is not dict or set(entry) != {"before", "after"}:
+                raise ValueError("Invalid persisted changes")
+            before = None if entry["before"] is None else _decode_item(entry["before"])
+            after = None if entry["after"] is None else _decode_item(entry["after"])
+            if before is None and after is None:
+                raise ValueError("Invalid persisted changes")
+            if before is None and proposal_type != "item_add":
+                raise ValueError("Only item-add proposals may create an item")
+            if after is None and proposal_type != "undo":
+                raise ValueError("Only item-add undo may remove an item")
+            if proposal_type == "item_add" and (len(value) != 1 or before is not None
+                                                   or after is None or after.linked_to is not None):
+                raise ValueError("Invalid persisted item-add proposal")
+            if proposal_type == "undo" and after is None and (
+                    len(value) != 1 or before is None or before.linked_to is not None):
+                raise ValueError("Invalid persisted item-add undo")
+            if before is None and (
+                    _PLAN_ITEM_ID_PATTERN.fullmatch(after.id) is None
+                    or not 1 <= len(after.title) <= 200 or "\x00" in after.title
+                    or not 1 <= len(after.kind) <= 32 or "\x00" in after.kind
+                    or after.fixed not in (True, False)
+                    or after.outfit_snapshot is not None or after.meal_snapshot is not None):
+                raise ValueError("Invalid persisted created item")
+            if after is None and before is not None and before.linked_to is not None:
+                raise ValueError("Only an unlinked root item may be removed")
+            decoded.append(Change(before, after))
+        changes = tuple(decoded)
         item_ids = set()
         for change in changes:
-            if (change.before.id != change.after.id
-                    or change.before.id in item_ids
-                    or any(type(value) is not str or not value
-                           for item in (change.before, change.after)
-                           for value in (item.id, item.user_id, item.title, item.kind))
+            identifier = change.before.id if change.before is not None else change.after.id
+            items = tuple(item for item in (change.before, change.after) if item is not None)
+            if (identifier in item_ids
+                    or any(type(field) is not str or not field
+                           for item in items
+                           for field in (item.id, item.user_id, item.title, item.kind))
                     or any(item.linked_to is not None and type(item.linked_to) is not str
-                           for item in (change.before, change.after))
-                    or any(type(item.fixed) is not bool
-                           for item in (change.before, change.after))
-                    or (owner is not None and
-                        (change.before.user_id != owner or change.after.user_id != owner))):
+                           for item in items)
+                    or any(type(item.fixed) is not bool for item in items)
+                    or (owner is not None and any(item.user_id != owner for item in items))
+                    or (change.before is not None and change.after is not None
+                        and change.before.id != change.after.id)):
                 raise ValueError("Invalid persisted changes")
-            item_ids.add(change.before.id)
+            item_ids.add(identifier)
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid persisted changes") from error
     return changes
@@ -517,7 +548,8 @@ def _decode_changes(value, *, owner: str | None = None) -> tuple[Change, ...]:
 
 def _decode_proposal(row: dict) -> Proposal:
     try:
-        changes = _decode_changes(row["changes"], owner=row["user_id"])
+        changes = _decode_changes(row["changes"], owner=row["user_id"],
+                                  proposal_type=row.get("proposal_type", "move"))
     except (KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid persisted proposal") from error
     return Proposal(row["proposal_id"], row["user_id"], row["base_revision"], changes,
@@ -985,7 +1017,8 @@ class PostgresPlanner:
             for row in rows:
                 # Validate persisted history before exposing even metadata; do not
                 # return potentially large before/after snapshots from this route.
-                changes = _decode_changes(row["changes"], owner=user_id)
+                changes = _decode_changes(row["changes"], owner=user_id,
+                                          proposal_type=row["proposal_type"])
                 entries.append(PlanHistoryEntry(
                     proposal_id=row["proposal_id"],
                     applied_revision=row["applied_revision"],
@@ -1295,6 +1328,59 @@ class PostgresPlanner:
                  proposal.explanation))
             return proposal
 
+    def propose_add_item(self, user_id: str, plan_id: str, item: PlanItem, *,
+                         expected_revision: int) -> Proposal:
+        """Persist an inert preview for adding one conflict-free root item."""
+        scope = self._scope(user_id, plan_id)
+        if (type(expected_revision) is not int
+                or not 0 <= expected_revision <= 2**63 - 2):
+            raise ValueError("Invalid expected plan revision")
+        if (not isinstance(item, PlanItem) or item.user_id != user_id
+                or type(item.id) is not str
+                or _PLAN_ITEM_ID_PATTERN.fullmatch(item.id) is None
+                or type(item.title) is not str or not 1 <= len(item.title) <= 200
+                or "\x00" in item.title
+                or type(item.kind) is not str or not 1 <= len(item.kind) <= 32
+                or "\x00" in item.kind
+                or type(item.fixed) is not bool
+                or item.linked_to is not None
+                or item.outfit_snapshot is not None or item.meal_snapshot is not None):
+            raise ValueError("Invalid root plan item")
+        # PlanItem validates the aware time interval at construction; recheck at
+        # this storage boundary in case a foreign caller bypassed that contract.
+        utc(item.start)
+        utc(item.end)
+        if utc(item.end) <= utc(item.start):
+            raise ValueError("End must follow start")
+
+        with self._connect() as connection:
+            revision = self._lock(connection, scope)
+            if revision != expected_revision:
+                raise StaleProposalError("Stale proposal; reload before adding an item")
+            current_items = self._items(connection, scope)
+            if len(current_items) >= 500:
+                raise ValueError("A plan may contain at most 500 items")
+            if any(current.id == item.id for current in current_items):
+                raise ValueError("Item ID is already in use")
+            # Pending and undone additions retain immutable history; reusing one
+            # of those IDs would make a later undo ambiguous.
+            prior_id = connection.execute("""SELECT 1 FROM lp_proposals
+                WHERE user_id = %s AND plan_id = %s AND proposal_type = 'item_add'
+                  AND changes->0->'after'->>'id' = %s
+                LIMIT 1""", (*scope, item.id)).fetchone()
+            if prior_id is not None:
+                raise ValueError("Item ID was already used by an add proposal")
+
+            planner = Planner(user_id, list(current_items))
+            proposal = planner.propose_add_item(user_id, item)
+            proposal = replace(proposal, base_revision=revision)
+            connection.execute("""INSERT INTO lp_proposals
+                (user_id, plan_id, proposal_id, base_revision, changes, explanation, proposal_type)
+                VALUES (%s, %s, %s, %s, %s, %s, 'item_add')""",
+                (*scope, proposal.id, revision, _jsonb(_encode_changes(proposal.changes)),
+                 proposal.explanation))
+            return proposal
+
     @staticmethod
     def _latest_change(connection, scope: tuple[str, str]):
         return connection.execute("""SELECT c.proposal_id, c.applied_revision, c.changes,
@@ -1317,7 +1403,8 @@ class PostgresPlanner:
             raise ValueError("Persisted undo history does not match the plan revision")
         if latest["proposal_type"] == "undo":
             raise UndoConflictError("Undoing an undo is not supported")
-        if latest["proposal_type"] not in ("move", "outfit_attachment", "meal_attachment"):
+        if latest["proposal_type"] not in (
+                "move", "outfit_attachment", "meal_attachment", "item_add"):
             raise ValueError("Invalid persisted change type")
         linked = connection.execute("""SELECT 1 FROM lp_undo_links
             WHERE user_id = %s AND plan_id = %s AND source_proposal_id = %s""",
@@ -1325,22 +1412,43 @@ class PostgresPlanner:
         if linked is not None:
             raise UndoConflictError("The latest change has already been undone")
 
-        source = _decode_changes(latest["changes"], owner=scope[0])
+        source = _decode_changes(latest["changes"], owner=scope[0],
+                                 proposal_type=latest["proposal_type"])
         current_items = self._items(connection, scope)
         current_by_id = {item.id: item for item in current_items}
         inverse = []
         for change in source:
-            current = current_by_id.get(change.before.id)
-            if current is None or current != change.after:
-                raise ValueError("Persisted change does not match the current plan")
-            inverse.append(Change(current, change.before))
+            if latest["proposal_type"] == "item_add":
+                if change.before is not None or change.after is None:
+                    raise ValueError("Invalid persisted item-add history")
+                current = current_by_id.get(change.after.id)
+                if current is None or current != change.after:
+                    raise UndoConflictError(
+                        "The added item changed before undo")
+                inverse.append(Change(current, None))
+            else:
+                if change.before is None or change.after is None:
+                    raise ValueError("Invalid persisted change history")
+                current = current_by_id.get(change.before.id)
+                if current is None or current != change.after:
+                    raise ValueError("Persisted change does not match the current plan")
+                inverse.append(Change(current, change.before))
         inverse = tuple(inverse)
         # Validate the reconstructed result against the trusted current plan. Persisted
         # history and preview JSON never become an alternate scheduling authority.
         planner = Planner(scope[0], list(current_items))
-        planner._validate_changes(inverse)
+        try:
+            planner._validate_changes(inverse)
+        except ValueError as error:
+            # A later dependent item or conflicting current schedule makes undo
+            # unsafe; expose this as an expected plan conflict, not an API 500.
+            raise UndoConflictError("The change can no longer be safely undone") from error
         restored = {item.id: item for item in current_items}
-        restored.update({change.after.id: change.after for change in inverse})
+        for change in inverse:
+            if change.after is None:
+                restored.pop(change.before.id, None)
+            else:
+                restored[change.after.id] = change.after
         Planner(scope[0], list(restored.values()))
         return latest["proposal_id"], inverse
 
@@ -1374,7 +1482,8 @@ class PostgresPlanner:
             if row is None:
                 raise KeyError("Proposal not found")
             proposal_type = row.get("proposal_type", "move")
-            if proposal_type not in ("move", "undo", "outfit_attachment", "meal_attachment"):
+            if proposal_type not in (
+                    "move", "undo", "outfit_attachment", "meal_attachment", "item_add"):
                 raise ValueError("Invalid persisted proposal type")
             if proposal_type in ("outfit_attachment", "meal_attachment"):
                 raise ValueError("Proposal is not a scheduling move")
@@ -1398,27 +1507,49 @@ class PostgresPlanner:
             proposal = _decode_proposal(row)
             if proposal.base_revision != revision:
                 raise StaleProposalError("Stale proposal; generate a fresh proposal")
-            # Rebuild from current state: persisted JSON is never mutation authority.
-            roots = [change for change in proposal.changes if change.before.linked_to is None]
-            if len(roots) != 1:
-                raise ValueError("Invalid persisted proposal")
+            # Rebuild from current state: persisted JSON is never mutation
+            # authority. The plan row lock serializes proposal application.
             planner = Planner(user_id, list(self._items(connection, scope)))
-            try:
-                validated = planner.propose_move(user_id, roots[0].before.id, roots[0].after.start)
-            except KeyError as error:
-                raise ValueError("Proposal no longer matches the plan") from error
+            if proposal_type == "item_add":
+                if (len(proposal.changes) != 1
+                        or proposal.changes[0].before is not None
+                        or proposal.changes[0].after is None):
+                    raise ValueError("Invalid persisted item-add proposal")
+                validated = planner.propose_add_item(user_id, proposal.changes[0].after)
+                if validated.changes != proposal.changes:
+                    raise ValueError("Proposal no longer matches the plan")
+                item = validated.changes[0].after
+                connection.execute("""INSERT INTO lp_items
+                    (user_id, plan_id, item_id, title, kind, start_at, end_at,
+                     linked_to, fixed, outfit_snapshot, meal_snapshot)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NULL, NULL)""",
+                    (*scope, item.id, item.title, item.kind, utc(item.start),
+                     utc(item.end), item.linked_to, item.fixed))
+            else:
+                roots = [change for change in proposal.changes
+                         if change.before is not None and change.before.linked_to is None]
+                if len(roots) != 1 or roots[0].after is None:
+                    raise ValueError("Invalid persisted proposal")
+                try:
+                    validated = planner.propose_move(user_id, roots[0].before.id,
+                                                     roots[0].after.start)
+                except KeyError as error:
+                    raise ValueError("Proposal no longer matches the plan") from error
             if validated.changes != proposal.changes:
                 raise ValueError("Proposal no longer matches the plan")
-            for change in validated.changes:
-                connection.execute("""UPDATE lp_items SET start_at = %s, end_at = %s,
-                    outfit_snapshot = %s, meal_snapshot = %s
-                    WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
-                    (utc(change.after.start), utc(change.after.end),
-                     _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
-                     if change.after.outfit_snapshot is not None else None,
-                     _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
-                     if change.after.meal_snapshot is not None else None,
-                     *scope, change.after.id))
+            if proposal_type != "item_add":
+                for change in validated.changes:
+                    if change.after is None:
+                        raise ValueError("Invalid persisted move proposal")
+                    connection.execute("""UPDATE lp_items SET start_at = %s, end_at = %s,
+                        outfit_snapshot = %s, meal_snapshot = %s
+                        WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
+                        (utc(change.after.start), utc(change.after.end),
+                         _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
+                         if change.after.outfit_snapshot is not None else None,
+                         _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
+                         if change.after.meal_snapshot is not None else None,
+                         *scope, change.after.id))
             applied_revision = revision + 1
             connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",
                                (applied_revision, *scope))
@@ -1428,11 +1559,14 @@ class PostgresPlanner:
                 (*scope, proposal_id, applied_revision, _jsonb(_encode_changes(validated.changes)),
                  idempotency_key))
             self._record_receipt(connection, scope, idempotency_key, proposal_id, applied_revision)
+            event_payload = {"proposal_id": proposal_id, "revision": applied_revision}
+            if proposal_type == "item_add":
+                event_payload["change_type"] = "item_add"
             connection.execute("""INSERT INTO lp_outbox
                 (user_id, plan_id, proposal_id, event_id, event_type, payload)
                 VALUES (%s, %s, %s, %s, %s, %s)""",
                 (*scope, proposal_id, str(uuid4()), "plan.changed",
-                 _jsonb({"proposal_id": proposal_id, "revision": applied_revision})))
+                 _jsonb(event_payload)))
             return applied_revision
 
     def _apply_undo(self, connection, scope: tuple[str, str], revision: int,
@@ -1453,17 +1587,30 @@ class PostgresPlanner:
             raise ValueError("Persisted undo preview does not match current history")
 
         for change in changes:
-            connection.execute("""UPDATE lp_items SET title = %s, kind = %s,
-                    start_at = %s, end_at = %s, linked_to = %s, fixed = %s,
-                    outfit_snapshot = %s, meal_snapshot = %s
-                WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
-                (change.after.title, change.after.kind, utc(change.after.start),
-                 utc(change.after.end), change.after.linked_to, change.after.fixed,
-                 _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
-                 if change.after.outfit_snapshot is not None else None,
-                 _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
-                 if change.after.meal_snapshot is not None else None,
-                 *scope, change.after.id))
+            if change.after is None:
+                if change.before is None:
+                    raise ValueError("Invalid persisted undo proposal")
+                deleted = connection.execute("""DELETE FROM lp_items
+                    WHERE user_id = %s AND plan_id = %s AND item_id = %s
+                      AND title = %s AND kind = %s AND start_at = %s AND end_at = %s
+                      AND linked_to IS NULL AND fixed = %s
+                      AND outfit_snapshot IS NULL AND meal_snapshot IS NULL""",
+                    (*scope, change.before.id, change.before.title, change.before.kind,
+                     utc(change.before.start), utc(change.before.end), change.before.fixed))
+                if deleted.rowcount != 1:
+                    raise UndoConflictError("The added item changed before undo")
+            else:
+                connection.execute("""UPDATE lp_items SET title = %s, kind = %s,
+                        start_at = %s, end_at = %s, linked_to = %s, fixed = %s,
+                        outfit_snapshot = %s, meal_snapshot = %s
+                    WHERE user_id = %s AND plan_id = %s AND item_id = %s""",
+                    (change.after.title, change.after.kind, utc(change.after.start),
+                     utc(change.after.end), change.after.linked_to, change.after.fixed,
+                     _jsonb(_encode_outfit_snapshot(change.after.outfit_snapshot))
+                     if change.after.outfit_snapshot is not None else None,
+                     _jsonb(_encode_meal_snapshot(change.after.meal_snapshot))
+                     if change.after.meal_snapshot is not None else None,
+                     *scope, change.after.id))
 
         applied_revision = revision + 1
         connection.execute("UPDATE lp_plans SET revision = %s WHERE user_id = %s AND plan_id = %s",

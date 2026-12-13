@@ -59,6 +59,7 @@
     let focusedCreatedPlan = null;
     let previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
     let previousMealUi = { preview: null, itemId: null, planId: null };
+    let previousAddItemUi = { preview: false, planId: null };
     historyStatus.tabIndex = -1;
 
     function resetCreateForm() {
@@ -85,6 +86,65 @@
       catch { return ''; }
     }
 
+    function defaultAppendTimes() {
+      const date = dateInput.value || localDateValue(new Date());
+      const start = new Date(`${date}T12:00:00`);
+      const end = new Date(start.getTime() + 60 * 60 * 1000);
+      return { start: localDateTimeValue(start), end: localDateTimeValue(end) };
+    }
+
+    function renderAddItemForm(state) {
+      const form = el('form', undefined, 'owned-plan-append-form');
+      form.setAttribute('aria-labelledby', 'owned-plan-append-title');
+      const heading = el('h4', 'Add an event to this account plan');
+      heading.id = 'owned-plan-append-title';
+      form.append(heading, el('p', 'This adds one event to the selected saved account plan. Choose a time inside the displayed week, review the server proposal, then confirm. The device calendar is unchanged.', 'calendar-caption'));
+      const draft = state.addItemDraft;
+      const defaults = defaultAppendTimes();
+      const titleLabel = el('label', 'Event title');
+      const title = el('input'); title.id = 'owned-plan-add-item-title'; title.type = 'text'; title.maxLength = 200;
+      title.required = true; title.autocomplete = 'off'; title.value = draft?.title || '';
+      titleLabel.htmlFor = title.id;
+      const kindLabel = el('label', 'Category');
+      const kind = el('select'); kind.id = 'owned-plan-add-item-kind';
+      for (const [value, label] of [['personal', 'Personal'], ['workout', 'Workout'], ['study', 'Focus'], ['meal', 'Meal'], ['clothing', 'Clothing']]) {
+        const option = el('option', label); option.value = value; kind.append(option);
+      }
+      kind.value = draft?.kind || 'personal'; kindLabel.htmlFor = kind.id;
+      const startLabel = el('label', 'Starts');
+      const start = el('input'); start.id = 'owned-plan-add-item-start'; start.type = 'datetime-local'; start.required = true;
+      start.min = '2000-01-01T00:00'; start.max = '2100-12-31T23:59'; start.value = draft ? eventTime(draft.start) : defaults.start;
+      startLabel.htmlFor = start.id;
+      const endLabel = el('label', 'Ends');
+      const end = el('input'); end.id = 'owned-plan-add-item-end'; end.type = 'datetime-local'; end.required = true;
+      end.min = '2000-01-01T00:00'; end.max = '2100-12-31T23:59'; end.value = draft ? eventTime(draft.end) : defaults.end;
+      endLabel.htmlFor = end.id;
+      const fixedLabel = el('label', 'Keep this event at its saved time');
+      const fixed = el('input'); fixed.id = 'owned-plan-add-item-fixed'; fixed.type = 'checkbox'; fixed.checked = !!draft?.fixed;
+      fixedLabel.htmlFor = fixed.id;
+      const button = el('button', state.addItemDraft && state.previewing ? 'Requesting event preview…' : 'Review event to add', 'secondary-button');
+      button.id = 'owned-plan-add-item-review'; button.type = 'submit';
+      const locked = !!state.previewing || !!state.previewProposal || !!state.applying || !!state.undoApplying ||
+        !!state.undoPreview || !!state.undoOutcomeUncertain || !!state.outfitPreview || !!state.mealPreview ||
+        !!state.attachingOutfit || !!state.attachingMeal || !!state.mealLoading || !!state.createPreview || !!state.creating;
+      for (const field of [title, kind, start, end, fixed, button]) field.disabled = locked;
+      form.append(titleLabel, title, kindLabel, kind, startLabel, start, endLabel, end, fixedLabel, fixed, button);
+      form.addEventListener('submit', submitEvent => {
+        submitEvent.preventDefault();
+        try {
+          const submittedStart = window.CalendarDomain.localToISO(start.value);
+          const submittedEnd = window.CalendarDomain.localToISO(end.value);
+          if (Date.parse(submittedEnd) <= Date.parse(submittedStart)) throw new Error('Choose an end time after the start time.');
+          controller?.previewAddItem({ title: title.value.trim(), kind: kind.value,
+            start: submittedStart, end: submittedEnd, fixed: fixed.checked }).catch(() => {});
+        } catch (error) {
+          status.textContent = error?.message || 'Choose valid start and end times.';
+          status.setAttribute('role', 'alert');
+        }
+      });
+      return form;
+    }
+
     function eventRow(event, state) {
       const row = el('li');
       row.append(el('strong', event.title));
@@ -99,7 +159,7 @@
       if (event.kind === 'meal') {
         const candidates = state.mealCandidates?.itemId === event.id ? state.mealCandidates : null;
         const form = el('form', undefined, 'owned-plan-meal-form');
-        const locked = !!state.mealLoading || !!state.attachingMeal || !!state.mealPreview || !!state.mealOutcomeUncertain ||
+        const locked = !!state.addItemDraft || !!state.mealLoading || !!state.attachingMeal || !!state.mealPreview || !!state.mealOutcomeUncertain ||
           !!state.selecting || !!state.previewing || !!state.applying || !!state.undoApplying || !!state.undoPreview ||
           !!state.previewProposal || !!state.outfitPreview || !!state.attachingOutfit;
         if (candidates?.type === 'recommendations') {
@@ -150,7 +210,7 @@
         outfitLabel.htmlFor = outfit.id;
         const submit = el('button', state.outfitPreview?.itemId === event.id ? 'Preview ready' : 'Review outfit for this event', 'secondary-button');
         submit.type = 'submit';
-        const locked = state.outfitPreview || state.attachingOutfit || state.outfitLoading || state.selecting || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.previewProposal || state.previewing || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
+        const locked = state.addItemDraft || state.outfitPreview || state.attachingOutfit || state.outfitLoading || state.selecting || state.applying || state.undoApplying || state.undoPreview || state.undoOutcomeUncertain || state.previewProposal || state.previewing || state.applyOutcomeUncertain || state.outfitOutcomeUncertain;
         occasion.disabled = outfit.disabled = submit.disabled = !!locked || !state.wardrobe.outfits.length;
         form.append(occasionLabel, occasion, outfitLabel, outfit, submit);
         form.addEventListener('submit', submitEvent => {
@@ -174,7 +234,7 @@
         input.min = '2000-01-01T00:00';
         input.max = '2100-12-31T23:59';
         input.value = state.moveDraft?.itemId === event.id ? eventTime(state.moveDraft.newStart) : eventTime(event.start);
-        input.disabled = state.previewing || state.applying || !!state.previewProposal || state.selecting;
+        input.disabled = !!state.addItemDraft || state.previewing || state.applying || !!state.previewProposal || state.selecting;
         label.append(input);
         const button = el('button', state.previewing && state.moveDraft?.itemId === event.id ? 'Requesting preview…' : 'Preview this move', 'secondary-button');
         button.type = 'submit';
@@ -197,7 +257,7 @@
 
     function renderMovePreview(state) {
       const proposal = state.previewProposal;
-      if (!proposal) return null;
+      if (!proposal || state.addItemDraft) return null;
       const section = el('section', undefined, 'owned-plan-preview');
       section.setAttribute('aria-labelledby', 'owned-plan-preview-title');
       section.append(el('h4', 'Review this account-plan change', undefined));
@@ -233,6 +293,38 @@
         section.append(el('p', 'We could not confirm whether the server saved this move. Retry the same confirmation to safely check its result.', 'calendar-caption'));
       }
       section.append(actions);
+      return section;
+    }
+
+    function renderAddItemPreview(state) {
+      const proposal = state.previewProposal;
+      const draft = state.addItemDraft;
+      if (!proposal || !draft) return null;
+      const added = proposal.changes[0]?.after;
+      if (!added || proposal.changes[0]?.before !== null) return null;
+      const section = el('section', undefined, 'owned-plan-preview owned-plan-add-item-preview');
+      section.setAttribute('aria-labelledby', 'owned-plan-add-item-preview-title');
+      const heading = el('h4', 'Review the new account-plan event');
+      heading.id = 'owned-plan-add-item-preview-title'; heading.tabIndex = -1;
+      section.append(heading);
+      section.append(el('p', 'This is the exact server proposal for one new event. Nothing changes until you explicitly confirm it.', 'calendar-caption'));
+      section.append(el('p', `Proposal ${proposal.proposal_id} · plan revision ${proposal.base_revision}`, 'calendar-caption'));
+      section.append(el('strong', added.title));
+      section.append(el('span', `${added.kind} · ${formatTime(added.start)}–${formatTime(added.end)}`));
+      section.append(el('p', `Event reference: ${added.id} · ${added.fixed ? 'fixed time' : 'time may be moved later'}`, 'calendar-caption'));
+      section.append(el('p', proposal.explanation, 'calendar-caption'));
+      section.append(el('p', 'Confirming applies this proposal to the selected saved account plan only. The calendar stored on this device is untouched.', 'calendar-caption'));
+      const actions = el('div', undefined, 'owned-plan-preview-actions');
+      const confirm = el('button', state.applyOutcomeUncertain ? 'Check account plan and retry safely' : 'Confirm and add event to account plan', 'primary-button');
+      confirm.type = 'button'; confirm.disabled = !!state.applying || !!state.selecting;
+      confirm.addEventListener('click', () => controller?.confirmProposal({ confirmed: true }).catch(() => {}));
+      const cancel = el('button', 'Cancel event preview', 'cancel-button'); cancel.type = 'button';
+      cancel.disabled = !!state.applying || !!state.applyOutcomeUncertain;
+      cancel.addEventListener('click', () => {
+        if (controller?.cancelProposal()) status.textContent = 'Event preview canceled. The saved account plan was not changed.';
+      });
+      actions.append(confirm, cancel); section.append(actions);
+      if (state.applyOutcomeUncertain) section.append(el('p', 'The result is uncertain. Retry first reads the account plan and looks for this exact event; only if the plan is unchanged and the event is absent will it replay the original proposal with the same idempotency key.', 'calendar-caption'));
       return section;
     }
 
@@ -403,7 +495,7 @@
       else if (!state.historyEntries.length) historyStatus.textContent = 'No confirmed account-plan changes are available to review.';
       else historyStatus.textContent = `Showing ${state.historyEntries.length} recent account change${state.historyEntries.length === 1 ? '' : 's'}.`;
       historyStatus.setAttribute('role', state.historyError ? 'alert' : 'status');
-      const typeLabel = { move: 'Move', outfit_attachment: 'Outfit attached', meal_attachment: 'Meal attached', undo: 'Undo' };
+      const typeLabel = { move: 'Move', item_add: 'Event added', outfit_attachment: 'Outfit attached', meal_attachment: 'Meal attached', undo: 'Undo' };
       state.historyEntries.forEach((entry, index) => {
         const row = el('li', undefined, 'owned-plan-history-entry');
         const metadata = el('p', `${typeLabel[entry.proposal_type]} · revision ${entry.applied_revision} · ${entry.change_count} changed item${entry.change_count === 1 ? '' : 's'} · ${formatTime(entry.created_at)}`, 'calendar-caption');
@@ -430,6 +522,7 @@
     function render(state) {
       const priorUndoUi = previousUndoUi;
       const priorMealUi = previousMealUi;
+      const priorAddItemUi = previousAddItemUi;
       list.replaceChildren();
       detail.replaceChildren();
       if (state.status === 'unauthenticated') {
@@ -447,13 +540,13 @@
         error: state.notice || state.error?.message || 'Saved account plans could not be loaded. Try again.',
         unauthenticated: state.error?.message || 'Sign in again to view account plans.',
         selection: state.undoApplying ? 'Saving the explicitly confirmed account-plan undo…'
-          : state.applying ? 'Saving this confirmed account-plan move…'
+          : state.applying ? state.addItemDraft ? 'Saving the confirmed event to this account plan…' : 'Saving this confirmed account-plan move…'
         : state.attachingOutfit ? 'Saving the confirmed outfit to the account plan…'
           : state.attachingMeal ? 'Saving the explicitly confirmed meal to your account plan…'
             : state.mealLoading ? 'Loading your account meal context and eligible recipes…'
               : state.outfitLoading ? 'Loading or refreshing the account wardrobe…'
               : state.selecting ? 'Opening or refreshing the selected account plan…'
-              : state.previewing ? 'Requesting a move preview from the account service…'
+              : state.previewing ? state.addItemDraft ? 'Requesting a server preview for the new event…' : 'Requesting a move preview from the account service…'
                 : state.applyOutcomeUncertain ? 'The apply result is uncertain; retry the same confirmation.'
                   : state.outfitOutcomeUncertain ? 'The outfit attachment result is uncertain; retry the same confirmation.'
                     : state.mealOutcomeUncertain ? 'The meal save result is uncertain; retry the same confirmation.'
@@ -479,7 +572,7 @@
       document.getElementById('owned-plan-create-title').textContent = hasPlans
         ? 'Create another account plan'
         : 'Create your first account plan';
-      const formLocked = createLocked || !!state.selecting || !!state.previewing || !!state.applying || !!state.undoPreview || !!state.undoApplying || !!state.undoOutcomeUncertain;
+      const formLocked = createLocked || !!state.addItemDraft || !!state.selecting || !!state.previewing || !!state.applying || !!state.undoPreview || !!state.undoApplying || !!state.undoOutcomeUncertain;
       for (const field of [createTitle, createKind, createStart, createEnd, createFixed]) field.disabled = formLocked;
       createButton.disabled = formLocked;
       createButton.textContent = state.creating ? 'Preparing account-plan preview…' : 'Preview new account plan';
@@ -509,6 +602,9 @@
           detail.append(events);
         }
         if (state.previewing) detail.append(el('p', 'Preparing a server-validated preview. The account plan has not changed.', 'calendar-caption'));
+        detail.append(renderAddItemForm(state));
+        const addItemPreview = renderAddItemPreview(state);
+        if (addItemPreview) detail.append(addItemPreview);
         const preview = renderMovePreview(state);
         if (preview) detail.append(preview);
         const outfitPreview = renderOutfitPreview(state);
@@ -540,6 +636,13 @@
           priorMealUi.planId === state.selectedPlan?.plan_id && /meal preview canceled/i.test(state.notice || '')) {
         document.getElementById(`owned-plan-meal-review-${priorMealUi.itemId}`)?.focus({ preventScroll: true });
       }
+      const hasAddItemPreview = !!state.previewProposal && !!state.addItemDraft;
+      if (hasAddItemPreview && !priorAddItemUi.preview) {
+        detail.querySelector('#owned-plan-add-item-preview-title')?.focus({ preventScroll: true });
+      } else if (priorAddItemUi.preview && !hasAddItemPreview &&
+          priorAddItemUi.planId === state.selectedPlan?.plan_id && /event addition canceled/i.test(state.notice || '')) {
+        document.getElementById('owned-plan-add-item-review')?.focus({ preventScroll: true });
+      }
       previousUndoUi = {
         preview: state.undoPreview,
         previewing: !!state.undoPreviewing,
@@ -551,6 +654,10 @@
         preview: state.mealPreview,
         itemId: state.mealPreview?.itemId || priorMealUi.itemId,
         planId: state.selectedPlan?.plan_id || priorMealUi.planId,
+      };
+      previousAddItemUi = {
+        preview: hasAddItemPreview,
+        planId: state.selectedPlan?.plan_id || priorAddItemUi.planId,
       };
 
       if (state.createSaved && state.createSaved.plan_id !== focusedCreatedPlan && state.selectedPlan?.plan_id === state.createSaved.plan_id) {
@@ -649,6 +756,7 @@
       focusedCreatedPlan = null;
       previousUndoUi = { preview: null, previewing: false, applying: false, sourceId: null, planId: null };
       previousMealUi = { preview: null, itemId: null, planId: null };
+      previousAddItemUi = { preview: false, planId: null };
       hideAndClearAccountPlans('Sign-in changed; account plans are hidden until this session reloads them.');
       connectSession();
     });

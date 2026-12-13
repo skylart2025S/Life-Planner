@@ -578,6 +578,36 @@ function validateProposal(value) {
     validateItem(change.before); validateItem(change.after);
   }
 }
+function validateAddItemProposal(value) {
+  hasKeys(value, ['plan_id', 'proposal_id', 'base_revision', 'changes', 'explanation']);
+  if (!validId(value.plan_id) || !validId(value.proposal_id) || !validRevision(value.base_revision) ||
+      !Array.isArray(value.changes) || value.changes.length !== 1 || typeof value.explanation !== 'string' ||
+      !value.explanation.trim() || value.explanation.length > 1000) responseFailure();
+  const change = value.changes[0];
+  hasKeys(change, ['before', 'after']);
+  if (change.before !== null || !change.after || typeof change.after !== 'object' || Array.isArray(change.after)) responseFailure();
+  hasKeys(change.after, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed', 'outfit_snapshot', 'meal_snapshot']);
+  validateItem(change.after);
+  if (change.after.linked_to !== null || change.after.outfit_snapshot != null || change.after.meal_snapshot != null) responseFailure();
+  return value;
+}
+function validateAddItemRequest(expectedRevision, item) {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision >= Number.MAX_SAFE_INTEGER ||
+      !item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new ApiClientError('A valid plan revision and event are required.', { kind: 'request' });
+  }
+  try {
+    hasKeys(item, ['id', 'title', 'kind', 'start', 'end', 'linked_to', 'fixed']);
+    validateItem(item);
+    if (item.linked_to !== null || Object.keys(item).length !== 7 || item.title !== item.title.trim() || item.kind !== item.kind.trim() ||
+        !Number.isFinite(Date.parse(item.end)) || Date.parse(item.end) <= Date.parse(item.start) ||
+        Date.parse(item.end) - Date.parse(item.start) > 31 * 24 * 60 * 60 * 1000) throw new Error('Invalid event');
+  } catch {
+    throw new ApiClientError('Provide one bounded standalone event to add to this account plan.', { kind: 'request' });
+  }
+  return { id: item.id, title: item.title, kind: item.kind, start: item.start, end: item.end,
+    linked_to: null, fixed: item.fixed };
+}
 function validateUndoProposal(value) {
   validateProposal(value);
   if (value.changes.length < 1 || !value.explanation.trim()) responseFailure();
@@ -594,7 +624,7 @@ function validateHistory(value) {
     if (!validId(entry.proposal_id) || ids.has(entry.proposal_id) ||
         !Number.isSafeInteger(entry.applied_revision) || entry.applied_revision < 1 ||
         entry.applied_revision >= previousRevision || entry.applied_revision > value.revision ||
-        !validTime(entry.created_at) || !['move', 'outfit_attachment', 'meal_attachment', 'undo'].includes(entry.proposal_type) ||
+        !validTime(entry.created_at) || !['move', 'item_add', 'outfit_attachment', 'meal_attachment', 'undo'].includes(entry.proposal_type) ||
         !Number.isSafeInteger(entry.change_count) || entry.change_count < 1 || entry.change_count > 500 ||
         typeof entry.undoable !== 'boolean' ||
         (entry.undoable && (entry.proposal_type === 'undo' || entry.applied_revision !== value.revision))) responseFailure();
@@ -616,6 +646,7 @@ function validateResult(kind, value) {
       break;
     case 'plan': validatePlan(value); break;
     case 'proposal': validateProposal(value); break;
+    case 'add-item-proposal': validateAddItemProposal(value); break;
     case 'undo-proposal': validateUndoProposal(value); break;
     case 'apply':
       hasKeys(value, ['plan_id', 'proposal_id', 'applied_revision']);
@@ -799,6 +830,21 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
     previewMove(planId, change, { signal } = {}) {
       const id = safeIdentifier(planId, 'plan identifier');
       return request(`/v1/plans/${id}/proposals`, { method: 'POST', body: change, signal, expected: 'proposal' });
+    },
+    /** Request a server-validated preview for appending one standalone event to an existing plan. */
+    previewAddItem(planId, expectedRevision, item, { signal } = {}) {
+      const id = safeIdentifier(planId, 'plan identifier');
+      const event = validateAddItemRequest(expectedRevision, item);
+      return request(`/v1/plans/${id}/proposals/items`, {
+        method: 'POST', body: { type: 'add_item', expected_revision: expectedRevision, item: event },
+        signal, expected: 'add-item-proposal',
+      }).then(proposal => {
+        const returned = proposal.changes[0].after;
+        if (proposal.plan_id !== planId || proposal.base_revision !== expectedRevision ||
+            Object.keys(event).some(key => returned[key] !== event[key]) ||
+            returned.linked_to !== null || returned.outfit_snapshot != null || returned.meal_snapshot != null) responseFailure();
+        return proposal;
+      });
     },
     /** @returns {Promise<ApplyResult>} */
     applyProposal(planId, proposalId, { confirmed, idempotencyKey, signal } = {}) {
