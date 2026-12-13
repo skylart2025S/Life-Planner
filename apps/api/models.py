@@ -8,7 +8,8 @@ import unicodedata
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictBool, field_validator, model_validator
+from pydantic import (BaseModel, BeforeValidator, ConfigDict, Field, StrictBool,
+                      StrictInt, field_validator, model_validator)
 
 from life_planner.planning import utc
 
@@ -406,6 +407,109 @@ class WardrobeResponse(StrictModel):
     revision: Annotated[int, Field(strict=True, ge=0)]
     garments: Annotated[list[WardrobeGarmentResponse], Field(max_length=200)]
     outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
+
+
+RoutineID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
+                                 pattern=r"^[A-Za-z0-9-]{1,64}$")]
+RoutineDate = Annotated[str, Field(strict=True, pattern=r"^\d{4}-\d{2}-\d{2}$")]
+RoutineKind = Literal["workout", "study", "meal", "clothing", "personal"]
+
+
+class WeeklyRoutineRule(StrictModel):
+    id: RoutineID
+    title: Annotated[str, Field(strict=True, min_length=1, max_length=200)]
+    kind: RoutineKind
+    timeZone: Annotated[str, Field(strict=True, min_length=1, max_length=128)]
+    startDate: RoutineDate
+    endDate: RoutineDate
+    localStartTime: Annotated[str, Field(strict=True, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
+    durationMinutes: Annotated[StrictInt, Field(ge=1, le=1440)]
+    weekdays: Annotated[list[StrictInt], Field(min_length=1, max_length=7)]
+
+    @field_validator("title")
+    @classmethod
+    def valid_title(cls, value):
+        if (value != value.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)):
+            raise ValueError("Title must be trimmed and contain no control characters")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Title must be valid text") from None
+        return value
+
+    @field_validator("timeZone")
+    @classmethod
+    def valid_time_zone(cls, value):
+        if value != "UTC" and "/" not in value:
+            raise ValueError("Use UTC or an IANA timezone such as America/New_York")
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("A supported IANA timezone is required") from None
+        return value
+
+    @model_validator(mode="after")
+    def valid_rule_dates_and_weekdays(self):
+        try:
+            start = datetime.strptime(self.startDate, "%Y-%m-%d").date()
+            end = datetime.strptime(self.endDate, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("Rule dates must be valid calendar dates") from None
+        if (start.isoformat() != self.startDate or end.isoformat() != self.endDate
+                or not 2000 <= start.year <= 2100 or not 2000 <= end.year <= 2100
+                or end < start or (end - start).days >= 366):
+            raise ValueError("Rule dates must be ordered and span no more than 366 days")
+        if (any(type(day) is not int or not 0 <= day <= 6 for day in self.weekdays)
+                or len(set(self.weekdays)) != len(self.weekdays)):
+            raise ValueError("Choose distinct weekdays from 0 through 6")
+        return self
+
+
+class WeeklyRoutineDSTChoice(StrictModel):
+    date: RoutineDate
+    instant: Annotated[str, Field(strict=True,
+        pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")]
+
+    @field_validator("date")
+    @classmethod
+    def valid_choice_date(cls, value):
+        try:
+            parsed = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            raise ValueError("Choice date must be a valid calendar date") from None
+        if parsed.isoformat() != value or not 2000 <= parsed.year <= 2100:
+            raise ValueError("Choice date is outside the supported range")
+        return value
+
+
+class WeeklyRoutine(StrictModel):
+    rule: WeeklyRoutineRule
+    paused: StrictBool
+    skippedDates: Annotated[list[RoutineDate], Field(max_length=366)]
+    choices: Annotated[list[WeeklyRoutineDSTChoice], Field(max_length=366)]
+
+
+class RoutinesPutRequest(StrictModel):
+    expected_revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 2)]
+    routines: Annotated[list[WeeklyRoutine], Field(max_length=100)]
+
+    @model_validator(mode="after")
+    def unique_routine_ids(self):
+        identifiers = [item.rule.id for item in self.routines]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("Routine IDs must be unique")
+        # Keep application/API semantics (especially exact DST option checks)
+        # centralized with storage reads and writes. Provider data is not used.
+        from life_planner.storage import _validate_weekly_routines
+        _validate_weekly_routines([item.model_dump(mode="json") for item in self.routines])
+        return self
+
+
+class RoutinesResponse(StrictModel):
+    version: Literal[1] = 1
+    revision: Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+    routines: Annotated[list[WeeklyRoutine], Field(max_length=100)]
 
 
 class OutfitRecommendationRequest(StrictModel):
