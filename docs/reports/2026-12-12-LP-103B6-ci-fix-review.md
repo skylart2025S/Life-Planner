@@ -28,3 +28,7 @@ File hashes reviewed:
 | `tests/test_plan_item_add_api.py` | `49241babbd2429070bb5b47ca14e237b498b422e24f692a850ef56b141af3654` |
 
 This review covers only the stated CI fix. It does not approve merge until required checks pass on the updated PR head, and does not authorize deployment or live AI activation.
+
+## Subsequent CI outcome
+
+The rerun on the reviewed fix head passed the modified-item and missing-item undo cases, but found a second test-only UTC string comparison in the GET-plan assertion. That assertion is corrected separately on the follow-up branch and awaits independent review and required CI. PR #108 was auto-merged while these checks were pending; both jobs then failed on that remaining assertion. The merge timing did not satisfy the project's check-before-merge gate. See the [delivery report](2026-12-12-LP-103B6-delivery.md) for the recovery state.
