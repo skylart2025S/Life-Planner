@@ -171,14 +171,30 @@ const WARDROBE_CATEGORIES = new Set(['top', 'bottom', 'one-piece', 'shoes', 'lay
 const WARDROBE_OCCASIONS = new Set(['casual', 'work', 'workout', 'any']);
 const OUTFIT_RECOMMENDATION_OCCASIONS = new Set(['casual', 'work', 'workout']);
 const WARDROBE_SLOTS = new Set(['top', 'bottom', 'onePiece', 'shoes', 'layer']);
+function wardrobeStyleTagKey(value) {
+  return value.toLowerCase().replace(/\u00df/g, 'ss').replace(/\u03c2/g, '\u03c3').replace(/\u017f/g, 's')
+    .replace(/\ufb00/g, 'ff').replace(/\ufb01/g, 'fi').replace(/\ufb02/g, 'fl')
+    .replace(/\ufb03/g, 'ffi').replace(/\ufb04/g, 'ffl').replace(/\ufb05|\ufb06/g, 'st');
+}
 function validateWardrobeGarment(value) {
-  hasKeys(value, ['id', 'name', 'category', 'color', 'occasion', 'available']);
+  hasKeys(value, ['id', 'name', 'category', 'color', 'occasion', 'available'], ['style_tags']);
   if (!/^[A-Za-z0-9-]{1,64}$/.test(value.id) || typeof value.name !== 'string' || !value.name.trim() ||
       value.name !== value.name.trim() || value.name.length > 80 || /[\u0000-\u001f\u007f]/.test(value.name) ||
       typeof value.color !== 'string' || !value.color.trim() || value.color !== value.color.trim() ||
       value.color.length > 40 || /[\u0000-\u001f\u007f]/.test(value.color) ||
       !WARDROBE_CATEGORIES.has(value.category) || !WARDROBE_OCCASIONS.has(value.occasion) ||
       typeof value.available !== 'boolean') responseFailure();
+  if (value.style_tags !== undefined) {
+    if (!Array.isArray(value.style_tags) || value.style_tags.length > 10) responseFailure();
+    const seen = new Set();
+    for (const tag of value.style_tags) {
+      if (typeof tag !== 'string' || !tag.trim() || tag !== tag.trim() || tag.length > 40 ||
+          /[\u0000-\u001f\u007f-\u009f]/.test(tag)) responseFailure();
+      const key = wardrobeStyleTagKey(tag);
+      if (seen.has(key)) responseFailure();
+      seen.add(key);
+    }
+  }
 }
 function validateWardrobeOutfit(value, garments) {
   hasKeys(value, ['id', 'name', 'items']);
@@ -213,7 +229,10 @@ function validateWardrobe(value) {
     if (outfits.has(outfit.id)) responseFailure();
     outfits.add(outfit.id);
   }
-  return value;
+  // Account rows written by this client always include tags. Accept an older
+  // response shape during rolling upgrades and normalize it at the boundary.
+  return { ...value, garments: value.garments.map(garment => ({ ...garment,
+    style_tags: garment.style_tags === undefined ? [] : [...garment.style_tags] })) };
 }
 const MEAL_PREFERENCE_FIELDS = ['allergies', 'dietary_restrictions', 'avoided_ingredients', 'preferred_cuisines'];
 const WARDROBE_PREFERENCE_FIELDS = ['preferred_colors', 'preferred_styles'];
@@ -911,8 +930,8 @@ function createApiClient({ getAccessToken, fetchImpl = globalThis.fetch, baseUrl
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || expectedRevision > Number.MAX_SAFE_INTEGER - 1) {
         throw new ApiClientError('A valid account wardrobe revision is required.', { kind: 'request' });
       }
-      const candidate = { version: 1, revision: expectedRevision, garments: wardrobe?.garments, outfits: wardrobe?.outfits };
-      validateWardrobe(candidate);
+      const candidate = validateWardrobe({ version: 1, revision: expectedRevision,
+        garments: wardrobe?.garments, outfits: wardrobe?.outfits });
       return request('/v1/wardrobe', { method: 'PUT', body: {
         expected_revision: expectedRevision, garments: candidate.garments, outfits: candidate.outfits,
       }, signal, expected: 'wardrobe' });

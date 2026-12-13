@@ -179,6 +179,8 @@ class ApplyRequest(StrictModel):
 WardrobeCategory = Literal["top", "bottom", "one-piece", "shoes", "layer"]
 WardrobeOccasion = Literal["casual", "work", "workout", "any"]
 WardrobeSlot = Literal["top", "bottom", "onePiece", "shoes", "layer"]
+WardrobeStyleTags = Annotated[list[Annotated[str, Field(strict=True, min_length=1, max_length=40)]],
+                              Field(max_length=10)]
 WardrobeID = Annotated[str, Field(strict=True, min_length=1, max_length=64,
                                   pattern=r"^[A-Za-z0-9-]{1,64}$")]
 OutfitOccasion = Literal["casual", "work", "workout"]
@@ -320,6 +322,9 @@ class WardrobeGarment(StrictModel):
     color: Annotated[str, Field(strict=True, min_length=1, max_length=40)]
     occasion: WardrobeOccasion
     available: StrictBool
+    # Optional on input for compatibility with older saved/browser records;
+    # always present in validated API responses.
+    style_tags: WardrobeStyleTags = Field(default_factory=list)
 
     @field_validator("name", "color")
     @classmethod
@@ -327,6 +332,23 @@ class WardrobeGarment(StrictModel):
         if value != value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError("Text must be trimmed and contain no control characters")
         return value
+
+    @field_validator("style_tags")
+    @classmethod
+    def valid_style_tags(cls, values):
+        if any(value != value.strip()
+               or any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)
+               for value in values):
+            raise ValueError("Style tags must be trimmed and contain no control characters")
+        folded = [value.casefold() for value in values]
+        if len(set(folded)) != len(folded):
+            raise ValueError("Style tags must be unique ignoring case")
+        return values
+
+
+class WardrobeGarmentResponse(WardrobeGarment):
+    """Response shape always includes the persisted tag list, including legacy []."""
+    style_tags: WardrobeStyleTags
 
 
 class WardrobeOutfit(StrictModel):
@@ -382,7 +404,7 @@ class WardrobePutRequest(StrictModel):
 class WardrobeResponse(StrictModel):
     version: Literal[1] = 1
     revision: Annotated[int, Field(strict=True, ge=0)]
-    garments: Annotated[list[WardrobeGarment], Field(max_length=200)]
+    garments: Annotated[list[WardrobeGarmentResponse], Field(max_length=200)]
     outfits: Annotated[list[WardrobeOutfit], Field(max_length=100)]
 
 

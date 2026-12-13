@@ -143,6 +143,77 @@ _EMPTY_WARDROBE_PREFERENCES = {"preferred_colors": [], "preferred_styles": []}
 _PANTRY_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _RECIPE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PLAN_ITEM_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_WARDROBE_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
+_WARDROBE_CATEGORIES = frozenset(("top", "bottom", "one-piece", "shoes", "layer"))
+_WARDROBE_OCCASIONS = frozenset(("casual", "work", "workout", "any"))
+
+
+def _validate_wardrobe_style_tags(value) -> list[str]:
+    """Validate explicit, bounded user tags without silently normalizing them.
+
+    Python's Unicode casefold is authoritative for app writes and reads. The
+    PostgreSQL lower() constraint is a secondary shape/duplicate guard and is
+    intentionally not treated as equivalent for every Unicode character.
+    """
+    if type(value) is not list or len(value) > 10:
+        raise ValueError("Garment supports at most 10 style tags")
+    validated = []
+    seen = set()
+    for tag in value:
+        if (type(tag) is not str or not 1 <= len(tag) <= 40
+                or tag != tag.strip()
+                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in tag)):
+            raise ValueError("Invalid wardrobe style tag")
+        try:
+            tag.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError("Invalid wardrobe style tag") from None
+        folded = tag.casefold()
+        if folded in seen:
+            raise ValueError("Duplicate wardrobe style tag")
+        seen.add(folded)
+        validated.append(tag)
+    return validated
+
+
+def _validate_wardrobe_garments(value) -> list[dict]:
+    """Validate storage writes too, including callers outside the HTTP layer.
+
+    Missing style_tags is accepted only for backward-compatible legacy records
+    and is materialized as an empty list before persistence.
+    """
+    if type(value) is not list or len(value) > 200:
+        raise ValueError("Wardrobe supports at most 200 garments")
+    fields = {"id", "name", "category", "color", "occasion", "available"}
+    ids = set()
+    result = []
+    for garment in value:
+        if (type(garment) is not dict
+                or not fields <= set(garment)
+                or set(garment) - fields - {"style_tags"}):
+            raise ValueError("Invalid wardrobe garment")
+        identifier = garment["id"]
+        name, category, color = garment["name"], garment["category"], garment["color"]
+        occasion, available = garment["occasion"], garment["available"]
+        if (type(identifier) is not str or _WARDROBE_ID_PATTERN.fullmatch(identifier) is None
+                or identifier in ids
+                or type(name) is not str or not 1 <= len(name) <= 80 or name != name.strip()
+                or type(color) is not str or not 1 <= len(color) <= 40 or color != color.strip()
+                or type(category) is not str or category not in _WARDROBE_CATEGORIES
+                or type(occasion) is not str or occasion not in _WARDROBE_OCCASIONS
+                or type(available) is not bool):
+            raise ValueError("Invalid wardrobe garment")
+        for text in (name, color):
+            if any(unicodedata.category(char) in {"Cc", "Cs"} for char in text):
+                raise ValueError("Invalid wardrobe garment text")
+            try:
+                text.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("Invalid wardrobe garment text") from None
+        tags = _validate_wardrobe_style_tags(garment.get("style_tags", []))
+        ids.add(identifier)
+        result.append({**garment, "style_tags": tags})
+    return result
 
 
 def _normalize_pantry_name(value: str) -> str:
@@ -595,8 +666,12 @@ class PostgresPlanner:
     @staticmethod
     def _wardrobe_snapshot(connection, user_id: str, revision: int) -> WardrobeSnapshot:
         garment_rows = connection.execute("""SELECT garment_id AS id, name, category,
-            color, occasion, available FROM lp_wardrobe_garments
+            color, occasion, available, style_tags FROM lp_wardrobe_garments
             WHERE user_id = %s ORDER BY ordinal""", (user_id,)).fetchall()
+        # Validate persisted JSON as well: migration constraints guard ordinary
+        # writes, while the application boundary must fail closed on corruption.
+        garment_rows = tuple({**row, "style_tags": _validate_wardrobe_style_tags(
+            row.get("style_tags", []))} for row in garment_rows)
         outfits = connection.execute("""SELECT outfit_id AS id, name
             FROM lp_wardrobe_outfits WHERE user_id = %s ORDER BY ordinal""",
             (user_id,)).fetchall()
@@ -657,6 +732,7 @@ class PostgresPlanner:
             raise ValueError("Wardrobe supports at most 200 garments")
         if not isinstance(outfits, list) or len(outfits) > 100:
             raise ValueError("Wardrobe supports at most 100 outfits")
+        garments = _validate_wardrobe_garments(garments)
         category_for_slot = {"top": "top", "bottom": "bottom", "onePiece": "one-piece",
                              "shoes": "shoes", "layer": "layer"}
         with self._connect() as connection:
@@ -675,10 +751,11 @@ class PostgresPlanner:
             connection.execute("DELETE FROM lp_wardrobe_garments WHERE user_id = %s", (user_id,))
             for ordinal, garment in enumerate(garments):
                 connection.execute("""INSERT INTO lp_wardrobe_garments
-                    (user_id, garment_id, ordinal, name, category, color, occasion, available)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (user_id, garment_id, ordinal, name, category, color, occasion, available, style_tags)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                     (user_id, garment["id"], ordinal, garment["name"], garment["category"],
-                     garment["color"], garment["occasion"], garment["available"]))
+                     garment["color"], garment["occasion"], garment["available"],
+                     _jsonb(garment["style_tags"])))
             for ordinal, outfit in enumerate(outfits):
                 connection.execute("""INSERT INTO lp_wardrobe_outfits
                     (user_id, outfit_id, ordinal, name) VALUES (%s, %s, %s, %s)""",

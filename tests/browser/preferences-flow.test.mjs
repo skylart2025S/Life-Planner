@@ -19,7 +19,8 @@ test('account preference editor loads explicitly, confirms revision-checked save
   assert.doesNotMatch(initialCopy, /Nothing entered here is sent to an AI or other provider/i,
     'the page must not imply preferred colors are never shared');
   assert.match(initialCopy, /For account outfit ranking, your saved preferred colors may be shared with OpenAI only after you give separate consent for that request/i);
-  assert.match(initialCopy, /Meal preferences and preferred styles are not currently used or shared by outfit ranking/i);
+  assert.match(initialCopy, /Meal preferences are not used for outfit ranking/i);
+  assert.match(initialCopy, /Saved preferred styles are used only by our service to reorder the model-selected shortlist and are not sent to OpenAI/i);
   assert.match(initialCopy, /Wardrobe outfit-ranking disclosure/i);
   assert.equal(await page.evaluate('document.querySelector(".intro a")?.getAttribute("href")'),
     'wardrobe.html#account-outfit-recommendations');
